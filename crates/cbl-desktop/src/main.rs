@@ -4,6 +4,7 @@ mod app;
 mod camera;
 pub mod gui;
 pub mod gui_state;
+mod profile;
 mod renderer;
 pub mod ui;
 mod world;
@@ -14,8 +15,10 @@ use winit::event_loop::{ControlFlow, EventLoop};
 
 fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
-    let event_loop = EventLoop::new()?;
+    profile::init();
+    let event_loop = EventLoop::<renderer::UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    event_loop.run_app(&mut app::App::default())?;
+    let mut app = app::App::new(event_loop.create_proxy());
+    event_loop.run_app(&mut app)?;
     Ok(())
 }

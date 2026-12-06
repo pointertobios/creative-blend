@@ -1,22 +1,34 @@
 //! Semantic world commands, camera state, and rendering.
 
+mod bvh;
 mod model;
 
 use std::{
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
     time::Duration,
 };
 
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
-use winit::window::Window;
+use winit::{event_loop::EventLoopProxy, window::Window};
 
-use crate::{camera::Camera, gui::GuiLayer, renderer::Renderer};
+use crate::{
+    camera::Camera,
+    gui::GuiLayer,
+    profile::profile_scope,
+    renderer::{Renderer, UserEvent},
+};
 
 use crate::renderer::path_tracer::{PathTracingSettings, TraceTriangle};
 #[cfg(test)]
 use model::EnvelopeModel;
 pub(crate) use model::{MeshModel, Model, Transform};
+
+use bvh::Aabb;
+pub(crate) use bvh::{NodeKind, Sbvh};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct DirectionalLight {
@@ -73,6 +85,25 @@ struct World {
     first_root: Option<EntityId>,
     light: DirectionalLight,
     revision: u64,
+    #[serde(skip)]
+    cached_geometry: WorldGeometry,
+}
+
+/// 世界空间三角形及其包围盒层次，按世界修订号缓存。
+struct WorldGeometry {
+    revision: Option<u64>,
+    triangles: Arc<[TraceTriangle]>,
+    bvh: Arc<Sbvh>,
+}
+
+impl Default for WorldGeometry {
+    fn default() -> Self {
+        Self {
+            revision: None,
+            triangles: Arc::from(Vec::new()),
+            bvh: Arc::default(),
+        }
+    }
 }
 
 impl World {
@@ -159,7 +190,8 @@ impl World {
     }
 
     fn trace_triangles(&self) -> Vec<TraceTriangle> {
-        self.mesh_instances()
+        let instances = profile_scope!("world.mesh_instances", { self.mesh_instances() });
+        instances
             .into_iter()
             .flat_map(|(id, transform)| {
                 let entity = &self.entities[id.index()];
@@ -185,6 +217,26 @@ impl World {
             })
             .collect()
     }
+
+    /// 返回与世界修订号匹配的三角形集合和 S-BVH；修订号未变时复用上次结果。
+    fn geometry(&mut self) -> &WorldGeometry {
+        if self.cached_geometry.revision != Some(self.revision) {
+            let triangles = profile_scope!("world.trace_triangles", { self.trace_triangles() });
+            let bvh = profile_scope!("world.build_bvh", {
+                Sbvh::build(triangles.iter().map(triangle_bounds))
+            });
+            self.cached_geometry = WorldGeometry {
+                revision: Some(self.revision),
+                triangles: Arc::from(triangles),
+                bvh: Arc::new(bvh),
+            };
+        }
+        &self.cached_geometry
+    }
+}
+
+fn triangle_bounds(triangle: &TraceTriangle) -> Aabb {
+    Aabb::from_points(triangle.vertices())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,8 +320,12 @@ impl WorldLayer {
         &mut self.camera
     }
 
-    pub fn initialize_renderer(&mut self, window: std::sync::Arc<Window>) {
-        self.renderer = Some(Renderer::new(window));
+    pub fn initialize_renderer(
+        &mut self,
+        window: std::sync::Arc<Window>,
+        event_loop_proxy: EventLoopProxy<UserEvent>,
+    ) {
+        self.renderer = Some(Renderer::new(window, event_loop_proxy));
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -281,14 +337,22 @@ impl WorldLayer {
 
     pub fn render(&mut self, gui: Option<&GuiLayer>, settings: PathTracingSettings) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.update_trace(
-                &self.camera,
-                self.world.revision,
-                self.world.trace_triangles(),
-                self.world.light,
-                settings,
-            );
-            renderer.render(gui);
+            let revision = self.world.revision;
+            let light = self.world.light;
+            let geometry = profile_scope!("world.geometry", { self.world.geometry() });
+            profile_scope!("renderer.update_trace", {
+                renderer.update_trace(
+                    &self.camera,
+                    revision,
+                    geometry.triangles.clone(),
+                    geometry.bvh.clone(),
+                    light,
+                    settings,
+                );
+            });
+            profile_scope!("renderer.render", {
+                renderer.render(gui);
+            });
         }
     }
 
@@ -354,10 +418,14 @@ impl WorldLayer {
 
     pub fn update(&mut self, elapsed: Duration) {
         let dt = elapsed.as_secs_f32();
-        self.camera.update(dt);
+        profile_scope!("world.camera_update", {
+            self.camera.update(dt);
+        });
         if self.play_mode {
-            let direction = self.play_movement.direction(self.camera.direction());
-            self.camera.update_play_movement(dt, direction);
+            profile_scope!("world.play_movement", {
+                let direction = self.play_movement.direction(self.camera.direction());
+                self.camera.update_play_movement(dt, direction);
+            });
         }
     }
 }
@@ -631,5 +699,29 @@ mod tests {
         assert_eq!(triangles[0].a[0], 2.5);
         assert_eq!(triangles[0].a[1], 2.5);
         assert_eq!(triangles[0].a[2], 3.5);
+    }
+
+    #[test]
+    fn geometry_indexes_every_triangle_with_a_ray_queryable_bvh() {
+        let mut world = World::default();
+        world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform::default(),
+            )
+            .unwrap();
+
+        let geometry = world.geometry();
+        let candidates = geometry
+            .bvh
+            .ray_candidates(glam::Vec3::new(0.0, 0.0, -3.0), glam::Vec3::Z);
+
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates
+                .iter()
+                .all(|index| (*index as usize) < geometry.triangles.len())
+        );
     }
 }

@@ -24,7 +24,7 @@ use winit::{
         DeviceEvent, DeviceId, ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta,
         WindowEvent,
     },
-    event_loop::{ActiveEventLoop, ControlFlow},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, CursorIcon, Window, WindowId},
 };
@@ -32,9 +32,13 @@ use winit::{
 use crate::{
     gui::{GuiInputEvent, GuiLayer, GuiMenu, MenuEvent},
     gui_state::{GuiState, GuiStateSection, GuiStateStore},
-    renderer::path_tracer::{
-        DEFAULT_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT, MAX_REFLECTIONS, MAX_SAMPLES,
-        MIN_HISTORY_WEIGHT, MIN_REFLECTIONS, MIN_SAMPLES, PathTracingSettings,
+    profile::{self, profile_scope},
+    renderer::{
+        UserEvent,
+        path_tracer::{
+            DEFAULT_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT, MAX_REFLECTIONS, MAX_SAMPLES,
+            MIN_HISTORY_WEIGHT, MIN_REFLECTIONS, MIN_SAMPLES, PathTracingSettings,
+        },
     },
     world::{MeshModel, Model, MovementDirection, Transform, WorldCommand, WorldLayer},
 };
@@ -49,7 +53,6 @@ const GUI_STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
 const HISTORY_WEIGHT_STEP: f32 = 0.01;
 
 pub struct App {
-    window: Option<Arc<Window>>,
     gui: Option<GuiLayer>,
     world: WorldLayer,
     world_command_sender: Sender<WorldCommand>,
@@ -72,10 +75,16 @@ pub struct App {
     gui_state_changed_at: Option<Instant>,
     modifiers: Modifiers,
     last_frame: Instant,
+    // 以下两个字段必须在 `world` 之后声明：Rust 按声明顺序析构字段，
+    // 这样窗口会在渲染线程停止、GPU 资源释放之后才于主线程销毁。
+    window: Option<Arc<Window>>,
+    /// 仅用于把后台渲染线程的重绘请求送回事件循环；单元测试不创建窗口时为 `None`。
+    event_loop_proxy: Option<EventLoopProxy<UserEvent>>,
 }
 
-impl Default for App {
-    fn default() -> Self {
+impl App {
+    /// 创建应用；`event_loop_proxy` 把后台路径追踪线程的重绘请求送回事件循环。
+    pub fn new(event_loop_proxy: EventLoopProxy<UserEvent>) -> Self {
         let (world, world_command_sender) = WorldLayer::new();
         for command in initial_world_commands() {
             world_command_sender
@@ -116,6 +125,7 @@ impl Default for App {
         };
         Self {
             window: None,
+            event_loop_proxy: Some(event_loop_proxy),
             gui: None,
             world,
             world_command_sender,
@@ -166,7 +176,7 @@ fn initial_world_commands() -> [WorldCommand; 2] {
     ]
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
     fn device_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
@@ -209,9 +219,22 @@ impl ApplicationHandler for App {
         let settings = self.path_tracing_settings();
         draw_gui(&mut gui, &self.world, settings, self.play_mode);
         self.gui = Some(gui);
-        self.world.initialize_renderer(window.clone());
+        profile_scope!("renderer.init", {
+            let event_loop_proxy = self
+                .event_loop_proxy
+                .clone()
+                .expect("窗口创建后应持有事件循环代理");
+            self.world
+                .initialize_renderer(window.clone(), event_loop_proxy);
+        });
         self.window = Some(window);
         self.request_redraw();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::RequestRedraw => self.request_redraw(),
+        }
     }
 
     fn window_event(
@@ -227,13 +250,15 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                self.world.resize(size.width, size.height);
-                let settings = self.path_tracing_settings();
-                if let Some(gui) = &mut self.gui {
-                    gui.resize(size.width, size.height);
-                    draw_gui(gui, &self.world, settings, self.play_mode);
-                }
-                self.request_redraw();
+                profile_scope!("app.resize", {
+                    self.world.resize(size.width, size.height);
+                    let settings = self.path_tracing_settings();
+                    if let Some(gui) = &mut self.gui {
+                        gui.resize(size.width, size.height);
+                        draw_gui(gui, &self.world, settings, self.play_mode);
+                    }
+                    self.request_redraw();
+                });
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(gui) = &mut self.gui {
@@ -242,17 +267,25 @@ impl ApplicationHandler for App {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                let effects = self.world.process_commands();
-                self.apply_world_effects(effects);
-                let now = Instant::now();
-                let dt = now.duration_since(self.last_frame).min(MAX_FRAME_TIME);
-                self.last_frame = now;
-                self.world.update(dt);
-                let settings = self.path_tracing_settings();
-                if let Some(gui) = &mut self.gui {
-                    draw_gui(gui, &self.world, settings, self.play_mode);
-                }
-                self.world.render(self.gui.as_ref(), settings);
+                profile_scope!("frame", {
+                    profile::frame_mark();
+                    let effects =
+                        profile_scope!("world.process_commands", { self.world.process_commands() });
+                    self.apply_world_effects(effects);
+                    let now = Instant::now();
+                    let dt = now.duration_since(self.last_frame).min(MAX_FRAME_TIME);
+                    self.last_frame = now;
+                    profile_scope!("world.update", { self.world.update(dt) });
+                    let settings = self.path_tracing_settings();
+                    if let Some(gui) = &mut self.gui {
+                        profile_scope!("gui.build", {
+                            draw_gui(gui, &self.world, settings, self.play_mode);
+                        });
+                    }
+                    profile_scope!("world.render", {
+                        self.world.render(self.gui.as_ref(), settings);
+                    });
+                });
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let position = self
@@ -902,32 +935,40 @@ fn draw_gui(
 ) {
     gui.begin_frame();
     if !play_mode {
-        gui.draw_orientation_axis(world.camera());
-        gui.draw_play_button();
-        for menu in GuiMenu::ALL {
-            gui.draw_menu_button(menu);
-        }
-        let move_speed = format!("{:.2}", world.camera().build_move_distance());
-        let fovb = format!("{:.2}", world.camera().fovb());
-        gui.draw_parameter_menu(
-            GuiMenu::Camera,
-            "Camera / Parameters",
-            &[("Move speed", move_speed.as_str()), ("Fovb", fovb.as_str())],
-        );
-        let reflections = settings.reflections.to_string();
-        let samples = settings.samples.to_string();
-        let history = format!("{:.1}%", settings.history_weight * 100.0);
-        gui.draw_parameter_menu(
-            GuiMenu::PathTracing,
-            "Path Tracing / Parameters",
-            &[
-                ("Reflections", reflections.as_str()),
-                ("Samples", samples.as_str()),
-                ("History", history.as_str()),
-            ],
-        );
+        profile_scope!("gui.orientation_axis", {
+            gui.draw_orientation_axis(world.camera());
+        });
+        profile_scope!("gui.play_button", {
+            gui.draw_play_button();
+        });
+        profile_scope!("gui.menus", {
+            for menu in GuiMenu::ALL {
+                gui.draw_menu_button(menu);
+            }
+            let move_speed = format!("{:.2}", world.camera().build_move_distance());
+            let fovb = format!("{:.2}", world.camera().fovb());
+            gui.draw_parameter_menu(
+                GuiMenu::Camera,
+                "Camera / Parameters",
+                &[("Move speed", move_speed.as_str()), ("Fovb", fovb.as_str())],
+            );
+            let reflections = settings.reflections.to_string();
+            let samples = settings.samples.to_string();
+            let history = format!("{:.1}%", settings.history_weight * 100.0);
+            gui.draw_parameter_menu(
+                GuiMenu::PathTracing,
+                "Path Tracing / Parameters",
+                &[
+                    ("Reflections", reflections.as_str()),
+                    ("Samples", samples.as_str()),
+                    ("History", history.as_str()),
+                ],
+            );
+        });
     }
-    gui.draw_world_render_fps(world.render_fps());
+    profile_scope!("gui.fps_overlay", {
+        gui.draw_world_render_fps(world.render_fps());
+    });
 }
 
 fn handle_menu_button_event(pressed: &mut bool, event: GuiInputEvent) -> bool {
@@ -960,6 +1001,7 @@ mod tests {
         let (world, world_command_sender) = WorldLayer::new();
         App {
             window: None,
+            event_loop_proxy: None,
             gui,
             world,
             world_command_sender,

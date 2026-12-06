@@ -10,7 +10,7 @@ use wgpu::{
     TextureUsages, TextureView, TextureViewDescriptor, VertexState, util::DeviceExt,
 };
 
-use crate::gui::GuiVertex;
+use crate::{gui::GuiVertex, profile::profile_scope};
 
 const ANTIALIAS_SAMPLE_COUNT: u32 = 4;
 const GUI_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -81,36 +81,38 @@ impl GuiRenderer {
             label: Some("gui"),
             source: ShaderSource::Wgsl(include_str!("gui.wgsl").into()),
         });
-        let draw_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("gui msaa"),
-            layout: None,
-            vertex: VertexState {
-                module: &draw_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                buffers: &[Some(GuiVertex::LAYOUT)],
-            },
-            primitive: PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: ANTIALIAS_SAMPLE_COUNT,
-                ..Default::default()
-            },
-            fragment: Some(FragmentState {
-                module: &draw_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                targets: &[Some(ColorTargetState {
-                    format: GUI_FORMAT,
-                    blend: Some(BlendState::ALPHA_BLENDING),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let draw_pipeline = profile_scope!("gui.init.draw_pipeline", {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("gui msaa"),
+                layout: None,
+                vertex: VertexState {
+                    module: &draw_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[Some(GuiVertex::LAYOUT)],
+                },
+                primitive: PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: ANTIALIAS_SAMPLE_COUNT,
+                    ..Default::default()
+                },
+                fragment: Some(FragmentState {
+                    module: &draw_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: GUI_FORMAT,
+                        blend: Some(BlendState::ALPHA_BLENDING),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         });
 
         let composite_shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -136,41 +138,45 @@ impl GuiRenderer {
             bind_group_layouts: &[Some(&composite_bind_group_layout)],
             immediate_size: 0,
         });
-        let composite_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("gui composite"),
-            layout: Some(&composite_pipeline_layout),
-            vertex: VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                targets: &[Some(ColorTargetState {
-                    format: surface_format,
-                    blend: Some(premultiplied_alpha_blend()),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let composite_pipeline = profile_scope!("gui.init.composite_pipeline", {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("gui composite"),
+                layout: Some(&composite_pipeline_layout),
+                vertex: VertexState {
+                    module: &composite_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &composite_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: surface_format,
+                        blend: Some(premultiplied_alpha_blend()),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         });
 
-        let targets = GuiTargets::new(
-            device,
-            &composite_bind_group_layout,
-            width.max(1),
-            height.max(1),
-        );
+        let targets = profile_scope!("gui.init.targets", {
+            GuiTargets::new(
+                device,
+                &composite_bind_group_layout,
+                width.max(1),
+                height.max(1),
+            )
+        });
         Self {
             draw_pipeline,
             composite_pipeline,
@@ -183,7 +189,10 @@ impl GuiRenderer {
         if width == 0 || height == 0 {
             return;
         }
-        self.targets = GuiTargets::new(device, &self.composite_bind_group_layout, width, height);
+        profile_scope!("gui.resize", {
+            self.targets =
+                GuiTargets::new(device, &self.composite_bind_group_layout, width, height);
+        });
     }
 
     pub fn draw(
@@ -196,12 +205,14 @@ impl GuiRenderer {
         if vertices.is_empty() {
             return;
         }
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gui vertices"),
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+        let buffer = profile_scope!("gui.upload_vertices", {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gui vertices"),
+                contents: bytemuck::cast_slice(vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
         });
-        {
+        profile_scope!("gui.msaa_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("gui msaa"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -221,8 +232,8 @@ impl GuiRenderer {
             pass.set_pipeline(&self.draw_pipeline);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..vertices.len() as u32, 0..1);
-        }
-        {
+        });
+        profile_scope!("gui.composite_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("gui composite"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -242,7 +253,7 @@ impl GuiRenderer {
             pass.set_pipeline(&self.composite_pipeline);
             pass.set_bind_group(0, &self.targets.composite_bind_group, &[]);
             pass.draw(0..3, 0..1);
-        }
+        });
     }
 }
 

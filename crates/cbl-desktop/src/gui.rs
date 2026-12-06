@@ -10,6 +10,7 @@ use cosmic_text::{
 use glam::Vec3;
 use wgpu::vertex_attr_array;
 
+use crate::profile::profile_scope;
 use crate::ui::{ControlId, UiAction, UiTree};
 pub use crate::ui::{UiEvent as GuiInputEvent, UiRect as GuiRect};
 
@@ -534,6 +535,7 @@ impl GuiLayer {
             return;
         }
 
+        profile_scope!("gui.text");
         let scale = self.scale_factor as f32;
         let metrics = Metrics::new(font_size * scale, font_size * 1.3 * scale);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
