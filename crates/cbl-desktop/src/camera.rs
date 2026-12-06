@@ -74,6 +74,10 @@ impl Default for Camera {
 }
 
 impl Camera {
+    pub fn position(&self) -> Vec3 {
+        self.position
+    }
+
     /// 根据物理像素高度推算垂直视角，保持单位世界长度投影到屏幕的像素数不变。
     ///
     /// 第一次收到非零高度时，按基准 45° 视场角初始化 FOV 基准倍率；

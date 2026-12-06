@@ -10,6 +10,8 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::renderer::path_tracer::{DEFAULT_HISTORY_WEIGHT, DEFAULT_SAMPLES, MIN_REFLECTIONS};
+
 const SECTION_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -19,6 +21,7 @@ static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct GuiState {
     pub camera: CameraGuiState,
     pub interface: InterfaceGuiState,
+    pub path_tracing: PathTracingGuiState,
 }
 
 /// 相机 UI 设置，不包含运行期摄像机位置和朝向。
@@ -57,6 +60,25 @@ impl Default for BuildCameraState {
     }
 }
 
+/// 路径追踪菜单的持久化参数。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathTracingGuiState {
+    pub reflections: u32,
+    pub samples: u32,
+    pub history_weight: f32,
+}
+
+impl Default for PathTracingGuiState {
+    fn default() -> Self {
+        Self {
+            reflections: MIN_REFLECTIONS,
+            samples: DEFAULT_SAMPLES,
+            history_weight: DEFAULT_HISTORY_WEIGHT,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterfaceGuiState {
@@ -74,6 +96,7 @@ pub enum GuiStateSection {
     CameraLens,
     CameraBuild,
     CameraSettingsMenu,
+    PathTracing,
 }
 
 pub struct GuiStateStore {
@@ -115,6 +138,7 @@ impl GuiStateStore {
             interface: InterfaceGuiState {
                 camera_settings_menu: self.load_section(GuiStateSection::CameraSettingsMenu)?,
             },
+            path_tracing: self.load_section(GuiStateSection::PathTracing)?,
         })
     }
 
@@ -132,6 +156,9 @@ impl GuiStateStore {
                 }
                 GuiStateSection::CameraSettingsMenu => {
                     self.save_section(*section, &state.interface.camera_settings_menu)?;
+                }
+                GuiStateSection::PathTracing => {
+                    self.save_section(*section, &state.path_tracing)?;
                 }
             }
         }
@@ -180,6 +207,7 @@ impl GuiStateStore {
             GuiStateSection::CameraLens => Path::new("camera/lens.json"),
             GuiStateSection::CameraBuild => Path::new("camera/build.json"),
             GuiStateSection::CameraSettingsMenu => Path::new("interface/camera_settings_menu.json"),
+            GuiStateSection::PathTracing => Path::new("path_tracing/settings.json"),
         };
         self.root.join(relative)
     }
@@ -249,6 +277,9 @@ mod tests {
         state.camera.lens.vertical_fov_radians = 0.8;
         state.camera.build.wheel_distance = 0.35;
         state.interface.camera_settings_menu.open = true;
+        state.path_tracing.reflections = 4;
+        state.path_tracing.samples = 64;
+        state.path_tracing.history_weight = 0.75;
 
         store
             .save_sections(&state, &[GuiStateSection::CameraBuild])
@@ -266,6 +297,7 @@ mod tests {
             CameraLensState::default().vertical_fov_radians
         );
         assert!(!loaded.interface.camera_settings_menu.open);
+        assert_eq!(loaded.path_tracing, PathTracingGuiState::default());
 
         store
             .save_sections(
@@ -273,10 +305,17 @@ mod tests {
                 &[
                     GuiStateSection::CameraLens,
                     GuiStateSection::CameraSettingsMenu,
+                    GuiStateSection::PathTracing,
                 ],
             )
             .unwrap();
         assert_eq!(store.load().unwrap(), state);
+        assert_eq!(
+            store
+                .load_section::<PathTracingGuiState>(GuiStateSection::PathTracing)
+                .unwrap(),
+            state.path_tracing
+        );
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

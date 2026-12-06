@@ -5,6 +5,7 @@
 //! - Build 模式滚轮：沿视线前后移动；左 Ctrl+滚轮调整垂直视场角。
 //! - Play 模式滚轮：调整垂直视场角。
 //! - 左上角摄像机菜单：调整 Build 滚轮位移与 FOVb。
+//! - 左上角路径追踪菜单：滚轮调整每条采样路径的反射次数。
 //! - 右上角三向轴：GUI 非阻隔区域，指针事件继续传递给世界层。
 //!
 //! 平时使用 `ControlFlow::Wait` 只在输入或尺寸变化时重绘；滚轮移动尚未结束时
@@ -29,9 +30,13 @@ use winit::{
 };
 
 use crate::{
-    gui::{CameraMenuControl, GuiInputEvent, GuiLayer},
+    gui::{GuiInputEvent, GuiLayer, GuiMenu, MenuEvent},
     gui_state::{GuiState, GuiStateSection, GuiStateStore},
-    world::{MovementDirection, WorldCommand, WorldLayer},
+    renderer::path_tracer::{
+        DEFAULT_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT, MAX_REFLECTIONS, MAX_SAMPLES,
+        MIN_HISTORY_WEIGHT, MIN_REFLECTIONS, MIN_SAMPLES, PathTracingSettings,
+    },
+    world::{MeshModel, Model, MovementDirection, Transform, WorldCommand, WorldLayer},
 };
 
 const WINDOW_TITLE: &str = "creative-blend";
@@ -40,6 +45,8 @@ const SCROLL_PIXELS_PER_LINE: f32 = 50.0;
 /// 单帧计入的最大间隔，避免长时间空闲后第一帧一次性走完剩余路程。
 const MAX_FRAME_TIME: Duration = Duration::from_millis(50);
 const GUI_STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
+/// 每个滚轮行调整的历史权重步长，即 1 个百分点。
+const HISTORY_WEIGHT_STEP: f32 = 0.01;
 
 pub struct App {
     window: Option<Arc<Window>>,
@@ -52,7 +59,13 @@ pub struct App {
     play_mode: bool,
     mouse_captured: bool,
     play_button_pressed: bool,
-    camera_menu_pressed: bool,
+    menu_pressed: [bool; GuiMenu::ALL.len()],
+    reflection_count: u32,
+    reflection_wheel: f32,
+    sample_count: u32,
+    sample_wheel: f32,
+    history_weight: f32,
+    history_wheel: f32,
     gui_state: GuiState,
     gui_state_store: Option<GuiStateStore>,
     dirty_gui_state_sections: BTreeSet<GuiStateSection>,
@@ -64,6 +77,11 @@ pub struct App {
 impl Default for App {
     fn default() -> Self {
         let (world, world_command_sender) = WorldLayer::new();
+        for command in initial_world_commands() {
+            world_command_sender
+                .send(command)
+                .expect("world command receiver remains available");
+        }
         let (gui_state_store, gui_state) = match GuiStateStore::open_default() {
             Ok(store) => {
                 let state = match store.load() {
@@ -80,6 +98,22 @@ impl Default for App {
                 (None, GuiState::default())
             }
         };
+        let reflection_count = gui_state
+            .path_tracing
+            .reflections
+            .clamp(MIN_REFLECTIONS, MAX_REFLECTIONS);
+        let sample_count = gui_state
+            .path_tracing
+            .samples
+            .clamp(MIN_SAMPLES, MAX_SAMPLES);
+        let history_weight = if gui_state.path_tracing.history_weight.is_finite() {
+            gui_state
+                .path_tracing
+                .history_weight
+                .clamp(MIN_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT)
+        } else {
+            DEFAULT_HISTORY_WEIGHT
+        };
         Self {
             window: None,
             gui: None,
@@ -91,7 +125,13 @@ impl Default for App {
             play_mode: false,
             mouse_captured: false,
             play_button_pressed: false,
-            camera_menu_pressed: false,
+            menu_pressed: [false; GuiMenu::ALL.len()],
+            reflection_count,
+            reflection_wheel: 0.0,
+            sample_count,
+            sample_wheel: 0.0,
+            history_weight,
+            history_wheel: 0.0,
             gui_state,
             gui_state_store,
             dirty_gui_state_sections: BTreeSet::new(),
@@ -100,6 +140,30 @@ impl Default for App {
             last_frame: Instant::now(),
         }
     }
+}
+
+fn initial_world_commands() -> [WorldCommand; 2] {
+    let mut ground = MeshModel::unit_cube();
+    ground.albedo = [1.0, 1.0, 1.0];
+    [
+        WorldCommand::CreateEntity {
+            parent: None,
+            model: Model::Mesh(ground),
+            transform: Transform {
+                translation: [0.0, -0.5, 0.0],
+                scale: [10.0, 1.0, 10.0],
+                ..Transform::default()
+            },
+        },
+        WorldCommand::CreateEntity {
+            parent: None,
+            model: Model::Mesh(MeshModel::unit_cube()),
+            transform: Transform {
+                translation: [0.0, 0.5, 0.0],
+                ..Transform::default()
+            },
+        },
+    ]
 }
 
 impl ApplicationHandler for App {
@@ -138,15 +202,12 @@ impl ApplicationHandler for App {
             self.gui_state.camera = Default::default();
         }
         let mut gui = GuiLayer::with_scale_factor(size.width, size.height, window.scale_factor());
-        gui.set_camera_menu_open(self.gui_state.interface.camera_settings_menu.open);
-        gui.begin_frame();
-        gui.draw_orientation_axis(self.world.camera());
-        gui.draw_play_button();
-        gui.draw_camera_menu_button();
-        gui.draw_camera_menu(
-            self.world.camera().build_move_distance(),
-            self.world.camera().fovb(),
+        gui.set_menu_open(
+            GuiMenu::Camera,
+            self.gui_state.interface.camera_settings_menu.open,
         );
+        let settings = self.path_tracing_settings();
+        draw_gui(&mut gui, &self.world, settings, self.play_mode);
         self.gui = Some(gui);
         self.world.initialize_renderer(window.clone());
         self.window = Some(window);
@@ -167,18 +228,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(size) => {
                 self.world.resize(size.width, size.height);
+                let settings = self.path_tracing_settings();
                 if let Some(gui) = &mut self.gui {
                     gui.resize(size.width, size.height);
-                    if !self.play_mode {
-                        gui.begin_frame();
-                        gui.draw_orientation_axis(self.world.camera());
-                        gui.draw_play_button();
-                        gui.draw_camera_menu_button();
-                        gui.draw_camera_menu(
-                            self.world.camera().build_move_distance(),
-                            self.world.camera().fovb(),
-                        );
-                    }
+                    draw_gui(gui, &self.world, settings, self.play_mode);
                 }
                 self.request_redraw();
             }
@@ -195,31 +248,21 @@ impl ApplicationHandler for App {
                 let dt = now.duration_since(self.last_frame).min(MAX_FRAME_TIME);
                 self.last_frame = now;
                 self.world.update(dt);
-                if !self.play_mode
-                    && let Some(gui) = &mut self.gui
-                {
-                    gui.begin_frame();
-                    gui.draw_orientation_axis(self.world.camera());
-                    gui.draw_play_button();
-                    gui.draw_camera_menu_button();
-                    gui.draw_camera_menu(
-                        self.world.camera().build_move_distance(),
-                        self.world.camera().fovb(),
-                    );
+                let settings = self.path_tracing_settings();
+                if let Some(gui) = &mut self.gui {
+                    draw_gui(gui, &self.world, settings, self.play_mode);
                 }
-                self.world.render(if self.play_mode {
-                    None
-                } else {
-                    self.gui.as_ref()
-                });
+                self.world.render(self.gui.as_ref(), settings);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let position = self
                     .cursor
                     .map_or([-1.0, -1.0], |position| [position.x, position.y]);
-                let camera_menu_was_open =
-                    self.gui.as_ref().is_some_and(GuiLayer::camera_menu_open);
-                let (gui_blocked, play_button_events, camera_menu_events) = if self.play_mode {
+                let camera_menu_was_open = self
+                    .gui
+                    .as_ref()
+                    .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
+                let (gui_blocked, play_button_events, menu_events) = if self.play_mode {
                     (false, Vec::new(), Vec::new())
                 } else if let Some(gui) = &mut self.gui {
                     let blocked =
@@ -227,7 +270,7 @@ impl ApplicationHandler for App {
                     (
                         blocked,
                         gui.take_play_button_events(),
-                        gui.take_camera_menu_events(),
+                        gui.take_menu_events(),
                     )
                 } else {
                     (false, Vec::new(), Vec::new())
@@ -260,23 +303,30 @@ impl ApplicationHandler for App {
                     self.play_button_pressed = false;
                 }
                 if button == MouseButton::Left && !self.play_mode {
-                    let mut toggle_camera_menu = false;
-                    for (control, event) in camera_menu_events {
-                        if control == CameraMenuControl::Toggle {
-                            toggle_camera_menu |= handle_camera_menu_button_event(
-                                &mut self.camera_menu_pressed,
+                    let mut toggles = [false; GuiMenu::ALL.len()];
+                    for (menu_event, event) in menu_events {
+                        if let MenuEvent::Toggle(menu) = menu_event {
+                            toggles[menu.index()] |= handle_menu_button_event(
+                                &mut self.menu_pressed[menu.index()],
                                 event,
                             );
                         }
                     }
                     if state == ElementState::Released {
-                        self.camera_menu_pressed = false;
+                        self.menu_pressed = [false; GuiMenu::ALL.len()];
                     }
-                    if toggle_camera_menu && let Some(gui) = &mut self.gui {
-                        let open = !gui.camera_menu_open();
-                        gui.set_camera_menu_open(open);
-                        self.gui_state.interface.camera_settings_menu.open = open;
-                        self.mark_gui_state_dirty(GuiStateSection::CameraSettingsMenu);
+                    for menu in GuiMenu::ALL {
+                        if !toggles[menu.index()] {
+                            continue;
+                        }
+                        let open = self.gui.as_ref().is_some_and(|gui| !gui.menu_open(menu));
+                        if let Some(gui) = &mut self.gui {
+                            gui.set_menu_open(menu, open);
+                        }
+                        if menu == GuiMenu::Camera {
+                            self.gui_state.interface.camera_settings_menu.open = open;
+                            self.mark_gui_state_dirty(GuiStateSection::CameraSettingsMenu);
+                        }
                         self.request_redraw();
                     }
                 }
@@ -306,8 +356,10 @@ impl ApplicationHandler for App {
                 if self.play_mode {
                     return;
                 }
-                let camera_menu_was_open =
-                    self.gui.as_ref().is_some_and(GuiLayer::camera_menu_open);
+                let camera_menu_was_open = self
+                    .gui
+                    .as_ref()
+                    .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
                 let gui_blocked = self.gui.as_mut().is_some_and(|gui| {
                     let pointer = [position.x, position.y];
                     let hit_play_button = gui.play_button_contains(pointer);
@@ -316,7 +368,7 @@ impl ApplicationHandler for App {
                     if hit_play_button {
                         gui.take_play_button_events();
                     }
-                    gui.take_camera_menu_events();
+                    gui.take_menu_events();
                     blocked
                 });
                 self.sync_camera_menu_focus(camera_menu_was_open);
@@ -363,7 +415,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 self.play_button_pressed = false;
-                self.camera_menu_pressed = false;
+                self.menu_pressed = [false; GuiMenu::ALL.len()];
                 self.world_drag_button = None;
                 self.world_drag_started = false;
                 self.update_drag_cursor();
@@ -383,9 +435,11 @@ impl ApplicationHandler for App {
                 let position = self
                     .cursor
                     .map_or([-1.0, -1.0], |position| [position.x, position.y]);
-                let camera_menu_was_open =
-                    self.gui.as_ref().is_some_and(GuiLayer::camera_menu_open);
-                let (gui_blocked, camera_menu_events) = if !self.play_mode {
+                let camera_menu_was_open = self
+                    .gui
+                    .as_ref()
+                    .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
+                let (gui_blocked, menu_events) = if !self.play_mode {
                     self.gui.as_mut().map_or((false, Vec::new()), |gui| {
                         let blocked = gui.route_event(
                             position,
@@ -394,17 +448,15 @@ impl ApplicationHandler for App {
                             },
                         );
                         gui.take_play_button_events();
-                        (blocked, gui.take_camera_menu_events())
+                        (blocked, gui.take_menu_events())
                     })
                 } else {
                     (false, Vec::new())
                 };
                 self.sync_camera_menu_focus(camera_menu_was_open);
                 if gui_blocked {
-                    for (control, event) in camera_menu_events {
-                        if let Some(command) = camera_menu_wheel_command(control, event) {
-                            self.send_world_command(command);
-                        }
+                    for (menu_event, event) in menu_events {
+                        self.handle_menu_wheel(menu_event, event);
                     }
                     self.request_redraw();
                     return;
@@ -466,10 +518,12 @@ impl App {
         self.world_drag_button = None;
         self.world_drag_started = false;
         self.play_button_pressed = false;
-        self.camera_menu_pressed = false;
+        self.menu_pressed = [false; GuiMenu::ALL.len()];
         self.send_world_command(WorldCommand::SetPlayMode(true));
         if let Some(gui) = &mut self.gui {
-            gui.set_camera_menu_open(false);
+            for menu in GuiMenu::ALL {
+                gui.set_menu_open(menu, false);
+            }
             gui.clear_focus();
         }
         self.capture_play_mouse();
@@ -509,7 +563,10 @@ impl App {
         if commands.is_empty() {
             return;
         }
-        let camera_menu_was_open = self.gui.as_ref().is_some_and(GuiLayer::camera_menu_open);
+        let camera_menu_was_open = self
+            .gui
+            .as_ref()
+            .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
         if let Some(gui) = &mut self.gui {
             gui.clear_focus();
         }
@@ -536,11 +593,105 @@ impl App {
     }
 
     fn sync_camera_menu_focus(&mut self, was_open: bool) {
-        let is_open = self.gui.as_ref().is_some_and(GuiLayer::camera_menu_open);
+        let is_open = self
+            .gui
+            .as_ref()
+            .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
         if was_open != is_open {
             self.gui_state.interface.camera_settings_menu.open = is_open;
             self.mark_gui_state_dirty(GuiStateSection::CameraSettingsMenu);
             self.request_redraw();
+        }
+    }
+
+    /// 按滚轮行数调整每条采样路径的反射次数，不足一格的滚动量累加到下一次。
+    fn handle_menu_wheel(&mut self, menu_event: MenuEvent, event: GuiInputEvent) {
+        let GuiInputEvent::MouseWheel {
+            delta: [_, vertical],
+        } = event
+        else {
+            return;
+        };
+        match menu_event {
+            MenuEvent::Row {
+                menu: GuiMenu::Camera,
+                row: 0,
+            } => self.send_world_command(WorldCommand::AdjustBuildMoveDistance { steps: vertical }),
+            MenuEvent::Row {
+                menu: GuiMenu::Camera,
+                row: 1,
+            } => self.send_world_command(WorldCommand::AdjustVerticalFov { steps: vertical }),
+            MenuEvent::Row {
+                menu: GuiMenu::PathTracing,
+                row: 0,
+            } => self.adjust_reflection_count(vertical),
+            MenuEvent::Row {
+                menu: GuiMenu::PathTracing,
+                row: 1,
+            } => self.adjust_sample_count(vertical),
+            MenuEvent::Row {
+                menu: GuiMenu::PathTracing,
+                row: 2,
+            } => self.adjust_history_weight(vertical),
+            _ => {}
+        }
+    }
+
+    fn adjust_reflection_count(&mut self, steps: f32) {
+        self.reflection_wheel += steps;
+        let whole = self.reflection_wheel.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.reflection_wheel -= whole;
+        let count = (self.reflection_count as i64 + whole as i64)
+            .clamp(MIN_REFLECTIONS as i64, MAX_REFLECTIONS as i64) as u32;
+        if count != self.reflection_count {
+            self.reflection_count = count;
+            self.mark_gui_state_dirty(GuiStateSection::PathTracing);
+            self.request_redraw();
+        }
+    }
+
+    /// 按滚轮行数调整每像素采样次数，每行 1 次，不足一行的滚动量累加到下一次。
+    fn adjust_sample_count(&mut self, steps: f32) {
+        self.sample_wheel += steps;
+        let whole = self.sample_wheel.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.sample_wheel -= whole;
+        let count = (self.sample_count as i64 + whole as i64)
+            .clamp(MIN_SAMPLES as i64, MAX_SAMPLES as i64) as u32;
+        if count != self.sample_count {
+            self.sample_count = count;
+            self.mark_gui_state_dirty(GuiStateSection::PathTracing);
+            self.request_redraw();
+        }
+    }
+
+    /// 按滚轮行数调整历史复用权重，每行 1 个百分点，不足一行的滚动量累加到下一次。
+    fn adjust_history_weight(&mut self, steps: f32) {
+        self.history_wheel += steps;
+        let whole = self.history_wheel.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.history_wheel -= whole;
+        let weight = (self.history_weight + whole * HISTORY_WEIGHT_STEP)
+            .clamp(MIN_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT);
+        if weight != self.history_weight {
+            self.history_weight = weight;
+            self.mark_gui_state_dirty(GuiStateSection::PathTracing);
+            self.request_redraw();
+        }
+    }
+
+    fn path_tracing_settings(&self) -> PathTracingSettings {
+        PathTracingSettings {
+            reflections: self.reflection_count,
+            samples: self.sample_count,
+            history_weight: self.history_weight,
         }
     }
 
@@ -552,6 +703,7 @@ impl App {
                 GuiStateSection::CameraLens,
                 GuiStateSection::CameraBuild,
                 GuiStateSection::CameraSettingsMenu,
+                GuiStateSection::PathTracing,
             ]
         } else {
             self.dirty_gui_state_sections.iter().copied().collect()
@@ -564,8 +716,11 @@ impl App {
         };
 
         self.gui_state.camera = self.world.camera().gui_settings();
+        self.gui_state.path_tracing.reflections = self.reflection_count;
+        self.gui_state.path_tracing.samples = self.sample_count;
+        self.gui_state.path_tracing.history_weight = self.history_weight;
         if let Some(gui) = &self.gui {
-            self.gui_state.interface.camera_settings_menu.open = gui.camera_menu_open();
+            self.gui_state.interface.camera_settings_menu.open = gui.menu_open(GuiMenu::Camera);
         }
         match store.save_sections(&self.gui_state, &sections) {
             Ok(()) => {
@@ -738,26 +893,44 @@ fn scroll_lines(delta: &MouseScrollDelta) -> (f32, f32) {
     }
 }
 
-fn camera_menu_wheel_command(
-    control: CameraMenuControl,
-    event: GuiInputEvent,
-) -> Option<WorldCommand> {
-    let GuiInputEvent::MouseWheel {
-        delta: [_, vertical],
-    } = event
-    else {
-        return None;
-    };
-    match control {
-        CameraMenuControl::BuildMoveDistance => {
-            Some(WorldCommand::AdjustBuildMoveDistance { steps: vertical })
+/// 绘制当前帧的全部屏幕空间 GUI；Play 模式下隐藏菜单与三向轴。
+fn draw_gui(
+    gui: &mut GuiLayer,
+    world: &WorldLayer,
+    settings: PathTracingSettings,
+    play_mode: bool,
+) {
+    gui.begin_frame();
+    if !play_mode {
+        gui.draw_orientation_axis(world.camera());
+        gui.draw_play_button();
+        for menu in GuiMenu::ALL {
+            gui.draw_menu_button(menu);
         }
-        CameraMenuControl::Fovb => Some(WorldCommand::AdjustVerticalFov { steps: vertical }),
-        CameraMenuControl::Toggle => None,
+        let move_speed = format!("{:.2}", world.camera().build_move_distance());
+        let fovb = format!("{:.2}", world.camera().fovb());
+        gui.draw_parameter_menu(
+            GuiMenu::Camera,
+            "Camera / Parameters",
+            &[("Move speed", move_speed.as_str()), ("Fovb", fovb.as_str())],
+        );
+        let reflections = settings.reflections.to_string();
+        let samples = settings.samples.to_string();
+        let history = format!("{:.1}%", settings.history_weight * 100.0);
+        gui.draw_parameter_menu(
+            GuiMenu::PathTracing,
+            "Path Tracing / Parameters",
+            &[
+                ("Reflections", reflections.as_str()),
+                ("Samples", samples.as_str()),
+                ("History", history.as_str()),
+            ],
+        );
     }
+    gui.draw_world_render_fps(world.render_fps());
 }
 
-fn handle_camera_menu_button_event(pressed: &mut bool, event: GuiInputEvent) -> bool {
+fn handle_menu_button_event(pressed: &mut bool, event: GuiInputEvent) -> bool {
     let GuiInputEvent::MouseInput {
         button: MouseButton::Left,
         state,
@@ -781,6 +954,124 @@ fn handle_camera_menu_button_event(pressed: &mut bool, event: GuiInputEvent) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::path_tracer::DEFAULT_SAMPLES;
+
+    fn test_app(gui: Option<GuiLayer>) -> App {
+        let (world, world_command_sender) = WorldLayer::new();
+        App {
+            window: None,
+            gui,
+            world,
+            world_command_sender,
+            cursor: None,
+            world_drag_button: None,
+            world_drag_started: false,
+            play_mode: false,
+            mouse_captured: false,
+            play_button_pressed: false,
+            menu_pressed: [false; GuiMenu::ALL.len()],
+            reflection_count: MIN_REFLECTIONS,
+            reflection_wheel: 0.0,
+            sample_count: DEFAULT_SAMPLES,
+            sample_wheel: 0.0,
+            history_weight: DEFAULT_HISTORY_WEIGHT,
+            history_wheel: 0.0,
+            gui_state: GuiState::default(),
+            gui_state_store: None,
+            dirty_gui_state_sections: BTreeSet::new(),
+            gui_state_changed_at: None,
+            modifiers: Modifiers::default(),
+            last_frame: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn reflection_count_accumulates_fractional_scroll_and_saturates() {
+        let mut app = test_app(None);
+
+        app.adjust_reflection_count(0.5);
+        assert_eq!(app.reflection_count, MIN_REFLECTIONS);
+        app.adjust_reflection_count(0.5);
+        assert_eq!(app.reflection_count, MIN_REFLECTIONS + 1);
+
+        app.adjust_reflection_count(1000.0);
+        assert_eq!(app.reflection_count, MAX_REFLECTIONS);
+        app.adjust_reflection_count(-1000.0);
+        assert_eq!(app.reflection_count, MIN_REFLECTIONS);
+    }
+
+    #[test]
+    fn sample_count_accumulates_fractional_scroll_and_saturates() {
+        let mut app = test_app(None);
+
+        app.adjust_sample_count(0.5);
+        assert_eq!(app.sample_count, DEFAULT_SAMPLES);
+        app.adjust_sample_count(0.5);
+        assert_eq!(app.sample_count, DEFAULT_SAMPLES + 1);
+
+        app.adjust_sample_count(100000.0);
+        assert_eq!(app.sample_count, MAX_SAMPLES);
+        app.adjust_sample_count(-100000.0);
+        assert_eq!(app.sample_count, MIN_SAMPLES);
+    }
+
+    #[test]
+    fn history_weight_accumulates_fractional_scroll_and_saturates() {
+        let mut app = test_app(None);
+        assert_eq!(app.history_weight, DEFAULT_HISTORY_WEIGHT);
+
+        app.adjust_history_weight(0.5);
+        assert_eq!(app.history_weight, DEFAULT_HISTORY_WEIGHT);
+        app.adjust_history_weight(0.5);
+        assert!((app.history_weight - (DEFAULT_HISTORY_WEIGHT + HISTORY_WEIGHT_STEP)).abs() < 1e-6);
+
+        app.adjust_history_weight(1000.0);
+        assert_eq!(app.history_weight, MAX_HISTORY_WEIGHT);
+        app.adjust_history_weight(-1000.0);
+        assert_eq!(app.history_weight, MIN_HISTORY_WEIGHT);
+    }
+
+    #[test]
+    fn initial_world_places_unit_cube_on_the_ground() {
+        let [
+            WorldCommand::CreateEntity {
+                parent: ground_parent,
+                model: Model::Mesh(ground),
+                transform: ground_transform,
+            },
+            WorldCommand::CreateEntity {
+                parent: cube_parent,
+                model: Model::Mesh(cube),
+                transform: cube_transform,
+            },
+        ] = initial_world_commands()
+        else {
+            panic!("initial world contains ground and cube mesh commands");
+        };
+        let bounds = |mesh: &MeshModel, transform: Transform| {
+            mesh.vertices.iter().fold(
+                (
+                    glam::Vec3::splat(f32::INFINITY),
+                    glam::Vec3::splat(f32::NEG_INFINITY),
+                ),
+                |(min, max), vertex| {
+                    let position = transform
+                        .matrix()
+                        .transform_point3(glam::Vec3::from_array(vertex.position));
+                    (min.min(position), max.max(position))
+                },
+            )
+        };
+        let (ground_min, ground_max) = bounds(&ground, ground_transform);
+        let (cube_min, cube_max) = bounds(&cube, cube_transform);
+
+        assert_eq!(ground_parent, None);
+        assert_eq!(cube_parent, None);
+        assert_eq!(ground_min, glam::Vec3::new(-5.0, -1.0, -5.0));
+        assert_eq!(ground_max, glam::Vec3::new(5.0, 0.0, 5.0));
+        assert_eq!(cube_min, glam::Vec3::splat(-0.5).with_y(0.0));
+        assert_eq!(cube_max, glam::Vec3::new(0.5, 1.0, 0.5));
+    }
 
     #[test]
     fn winit_events_map_to_semantic_world_commands() {
@@ -856,26 +1147,7 @@ mod tests {
                 state: ElementState::Pressed,
             },
         ));
-        let (world, world_command_sender) = WorldLayer::new();
-        let mut app = App {
-            window: None,
-            gui: Some(gui),
-            world,
-            world_command_sender,
-            cursor: None,
-            world_drag_button: None,
-            world_drag_started: false,
-            play_mode: false,
-            mouse_captured: false,
-            play_button_pressed: false,
-            camera_menu_pressed: false,
-            gui_state: GuiState::default(),
-            gui_state_store: None,
-            dirty_gui_state_sections: BTreeSet::new(),
-            gui_state_changed_at: None,
-            modifiers: Modifiers::default(),
-            last_frame: Instant::now(),
-        };
+        let mut app = test_app(Some(gui));
         assert_eq!(
             app.gui.as_ref().unwrap().focused_path().last(),
             Some(&region)
@@ -894,23 +1166,23 @@ mod tests {
     }
 
     #[test]
-    fn camera_menu_button_activates_only_after_matching_left_release() {
+    fn menu_button_activates_only_after_matching_left_release() {
         let mut pressed = false;
-        assert!(!handle_camera_menu_button_event(
+        assert!(!handle_menu_button_event(
             &mut pressed,
             GuiInputEvent::MouseInput {
                 button: MouseButton::Right,
                 state: ElementState::Pressed,
             },
         ));
-        assert!(!handle_camera_menu_button_event(
+        assert!(!handle_menu_button_event(
             &mut pressed,
             GuiInputEvent::MouseInput {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
             },
         ));
-        assert!(handle_camera_menu_button_event(
+        assert!(handle_menu_button_event(
             &mut pressed,
             GuiInputEvent::MouseInput {
                 button: MouseButton::Left,

@@ -1,6 +1,10 @@
 use super::*;
-use crate::gui::{GuiInputEvent, GuiLayer};
+use crate::gui::{GuiInputEvent, GuiLayer, GuiMenu};
 use winit::event::{ElementState, MouseButton};
+
+fn camera_button(layer: &GuiLayer) -> GuiRegionId {
+    layer.menus[GuiMenu::Camera.index()].button
+}
 
 #[test]
 fn play_button_uses_flat_geometry_and_blocks_clicks() {
@@ -9,7 +13,7 @@ fn play_button_uses_flat_geometry_and_blocks_clicks() {
     layer.draw_play_button();
 
     let play_button = layer.control_rect(layer.play_button_region);
-    let camera_button = layer.control_rect(layer.camera_menu_button_region);
+    let camera_button = layer.control_rect(camera_button(&layer));
     assert_eq!(play_button.width, play_button.height);
     assert!(play_button.height > camera_button.height);
     assert_eq!(play_button.y, camera_button.y);
@@ -65,20 +69,41 @@ fn gui_layout_and_hit_testing_follow_the_window_scale_factor() {
 #[test]
 fn camera_menu_uses_a_compact_two_row_panel() {
     let mut layer = GuiLayer::new(400, 300);
-    layer.set_camera_menu_open(true);
+    layer.set_menu_open(GuiMenu::Camera, true);
     layer.begin_frame();
-    layer.draw_camera_menu_button();
-    layer.draw_camera_menu(0.25, 70.0);
+    layer.draw_menu_button(GuiMenu::Camera);
+    let move_speed = "0.25".to_owned();
+    let fovb = "70.00".to_owned();
+    layer.draw_parameter_menu(
+        GuiMenu::Camera,
+        "Camera / Parameters",
+        &[("Move speed", &move_speed), ("Fovb", &fovb)],
+    );
 
-    let button = layer.control_rect(layer.camera_menu_button_region);
-    let panel = layer.control_rect(layer.camera_menu_panel_region);
-    let move_row = layer.control_rect(layer.build_move_distance_region);
-    let fov_row = layer.control_rect(layer.fovb_region);
+    let button = layer.control_rect(camera_button(&layer));
+    let regions = &layer.menus[GuiMenu::Camera.index()];
+    let panel = layer.control_rect(regions.panel);
+    let move_row = layer.control_rect(regions.rows[0]);
+    let fov_row = layer.control_rect(regions.rows[1]);
 
-    assert_eq!(button.width, CAMERA_MENU_BUTTON_WIDTH);
-    assert_eq!(panel.width, CAMERA_MENU_WIDTH);
-    assert_eq!(panel.height, CAMERA_MENU_HEIGHT);
-    assert!(move_row.y >= panel.y + CAMERA_MENU_HEADER_HEIGHT);
+    assert_eq!(button.width, 84.0);
+    assert_eq!(panel.width, MENU_PANEL_WIDTH);
+    assert_eq!(
+        panel.height,
+        2.0 * MENU_PANEL_PADDING + 2.0 * MENU_ROW_HEIGHT + MENU_ROW_GAP + MENU_HEADER_HEIGHT
+    );
+    assert!(move_row.y >= panel.y + MENU_HEADER_HEIGHT);
     assert!(fov_row.y + fov_row.height <= panel.y + panel.height);
     assert!(layer.vertices.len() > 30);
+}
+
+#[test]
+fn path_tracing_menu_is_placed_after_the_camera_menu() {
+    let layer = GuiLayer::new(400, 300);
+    let camera = layer.control_rect(camera_button(&layer));
+    let path = layer.control_rect(layer.menus[GuiMenu::PathTracing.index()].button);
+
+    assert!(path.x > camera.x);
+    assert_eq!(path.y, camera.y);
+    assert_eq!(layer.menus[GuiMenu::PathTracing.index()].rows.len(), 3);
 }

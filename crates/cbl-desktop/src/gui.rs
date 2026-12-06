@@ -20,7 +20,48 @@ mod widgets;
 
 pub type GuiRegionId = ControlId;
 
-pub(crate) use widgets::CameraMenuControl;
+/// 左上角可展开的参数菜单。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuiMenu {
+    Camera,
+    PathTracing,
+}
+
+impl GuiMenu {
+    pub(crate) const ALL: [GuiMenu; 2] = [GuiMenu::Camera, GuiMenu::PathTracing];
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            GuiMenu::Camera => "Camera",
+            GuiMenu::PathTracing => "Path Tracing",
+        }
+    }
+
+    pub(crate) fn row_count(self) -> usize {
+        match self {
+            GuiMenu::Camera => 2,
+            GuiMenu::PathTracing => 3,
+        }
+    }
+}
+
+/// 参数菜单内控件产生的输入；`row` 是菜单内从 0 开始的行号。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuEvent {
+    Toggle(GuiMenu),
+    Row { menu: GuiMenu, row: usize },
+}
+
+struct MenuRegions {
+    scope: GuiRegionId,
+    button: GuiRegionId,
+    panel: GuiRegionId,
+    rows: Vec<GuiRegionId>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -44,11 +85,8 @@ pub struct GuiLayer {
     ui: UiTree,
     axis_region: GuiRegionId,
     play_button_region: GuiRegionId,
-    camera_menu_scope_region: GuiRegionId,
-    camera_menu_button_region: GuiRegionId,
-    camera_menu_panel_region: GuiRegionId,
-    build_move_distance_region: GuiRegionId,
-    fovb_region: GuiRegionId,
+    menus: Vec<MenuRegions>,
+    world_fps_region: GuiRegionId,
     vertices: Vec<GuiVertex>,
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -77,48 +115,62 @@ impl GuiLayer {
             Some(widgets::play_button_rect(logical_width, logical_height)),
             true,
         );
-        let camera_menu_scope_region = ui.add_control(root, None, false);
-        let camera_menu_button_region = ui.add_control(
-            camera_menu_scope_region,
-            Some(widgets::camera_menu_button_rect(
-                logical_width,
-                logical_height,
-            )),
-            true,
+        let menus = GuiMenu::ALL
+            .into_iter()
+            .map(|menu| {
+                let scope = ui.add_control(root, None, false);
+                let button = ui.add_control(
+                    scope,
+                    Some(widgets::menu_button_rect(
+                        logical_width,
+                        logical_height,
+                        menu,
+                    )),
+                    true,
+                );
+                let panel = ui.add_control(
+                    scope,
+                    Some(widgets::menu_panel_rect(
+                        logical_width,
+                        logical_height,
+                        menu,
+                    )),
+                    true,
+                );
+                let rows = (0..menu.row_count())
+                    .map(|row| {
+                        ui.add_control(
+                            panel,
+                            Some(widgets::menu_row_rect(
+                                logical_width,
+                                logical_height,
+                                menu,
+                                row,
+                            )),
+                            true,
+                        )
+                    })
+                    .collect();
+                ui.on_focus_lose(scope, move |_| {
+                    vec![UiAction::SetVisible {
+                        control: panel,
+                        visible: false,
+                    }]
+                });
+                ui.set_visible(panel, false);
+                MenuRegions {
+                    scope,
+                    button,
+                    panel,
+                    rows,
+                }
+            })
+            .collect();
+        let world_fps_region = ui.add_control(
+            root,
+            Some(world_fps_rect(logical_width, logical_height)),
+            false,
         );
-        let camera_menu_panel_region = ui.add_control(
-            camera_menu_scope_region,
-            Some(widgets::camera_menu_panel_rect(
-                logical_width,
-                logical_height,
-            )),
-            true,
-        );
-        let build_move_distance_region = ui.add_control(
-            camera_menu_panel_region,
-            Some(widgets::camera_menu_row_rect(
-                logical_width,
-                logical_height,
-                0,
-            )),
-            true,
-        );
-        let fovb_region = ui.add_control(
-            camera_menu_panel_region,
-            Some(widgets::camera_menu_row_rect(
-                logical_width,
-                logical_height,
-                1,
-            )),
-            true,
-        );
-        ui.on_focus_lose(camera_menu_scope_region, move |_| {
-            vec![UiAction::SetVisible {
-                control: camera_menu_panel_region,
-                visible: false,
-            }]
-        });
-        ui.set_visible(camera_menu_panel_region, false);
         let mut layer = Self {
             width,
             height,
@@ -126,17 +178,14 @@ impl GuiLayer {
             ui,
             axis_region,
             play_button_region,
-            camera_menu_scope_region,
-            camera_menu_button_region,
-            camera_menu_panel_region,
-            build_move_distance_region,
-            fovb_region,
+            menus,
+            world_fps_region,
             vertices: Vec::new(),
             font_system,
             swash_cache: SwashCache::new(),
             system_font_family,
         };
-        layer.set_camera_menu_open(false);
+        layer.update_layout();
         layer
     }
 
@@ -189,22 +238,24 @@ impl GuiLayer {
             self.play_button_region,
             Some(widgets::play_button_rect(width, height)),
         );
-        self.ui.set_bounds(
-            self.camera_menu_button_region,
-            Some(widgets::camera_menu_button_rect(width, height)),
-        );
-        self.ui.set_bounds(
-            self.camera_menu_panel_region,
-            Some(widgets::camera_menu_panel_rect(width, height)),
-        );
-        self.ui.set_bounds(
-            self.build_move_distance_region,
-            Some(widgets::camera_menu_row_rect(width, height, 0)),
-        );
-        self.ui.set_bounds(
-            self.fovb_region,
-            Some(widgets::camera_menu_row_rect(width, height, 1)),
-        );
+        for menu in GuiMenu::ALL {
+            let (button, panel, rows) = {
+                let regions = &self.menus[menu.index()];
+                (regions.button, regions.panel, regions.rows.clone())
+            };
+            self.ui
+                .set_bounds(button, Some(widgets::menu_button_rect(width, height, menu)));
+            self.ui
+                .set_bounds(panel, Some(widgets::menu_panel_rect(width, height, menu)));
+            for (row, region) in rows.into_iter().enumerate() {
+                self.ui.set_bounds(
+                    region,
+                    Some(widgets::menu_row_rect(width, height, menu, row)),
+                );
+            }
+        }
+        self.ui
+            .set_bounds(self.world_fps_region, Some(world_fps_rect(width, height)));
     }
 
     fn logical_position(&self, position: [f64; 2]) -> [f64; 2] {
@@ -267,47 +318,42 @@ impl GuiLayer {
         self.ui.focused_path()
     }
 
-    /// 显示或隐藏摄像机参数菜单；关闭时若焦点在菜单内，则将焦点留在菜单按钮。
-    pub fn set_camera_menu_open(&mut self, open: bool) {
-        if !open
-            && self
-                .ui
-                .focused_path()
-                .contains(&self.camera_menu_panel_region)
-        {
-            self.ui.focus(self.camera_menu_button_region);
+    /// 显示或隐藏参数菜单；关闭时若焦点在菜单内，则将焦点留在菜单按钮。
+    pub(crate) fn set_menu_open(&mut self, menu: GuiMenu, open: bool) {
+        let (scope, button, panel) = {
+            let regions = &self.menus[menu.index()];
+            (regions.scope, regions.button, regions.panel)
+        };
+        if !open && self.ui.focused_path().contains(&panel) {
+            self.ui.focus(button);
         }
-        self.ui.set_visible(self.camera_menu_panel_region, open);
-        if open
-            && !self
-                .ui
-                .focused_path()
-                .contains(&self.camera_menu_scope_region)
-        {
-            self.ui.focus(self.camera_menu_button_region);
+        self.ui.set_visible(panel, open);
+        if open && !self.ui.focused_path().contains(&scope) {
+            self.ui.focus(button);
         }
     }
 
-    pub(crate) fn camera_menu_open(&self) -> bool {
-        self.ui.is_visible(self.camera_menu_panel_region)
+    pub(crate) fn menu_open(&self, menu: GuiMenu) -> bool {
+        self.ui.is_visible(self.menus[menu.index()].panel)
     }
 
-    pub(crate) fn take_camera_menu_events(&mut self) -> Vec<(CameraMenuControl, GuiInputEvent)> {
-        [
-            (CameraMenuControl::Toggle, self.camera_menu_button_region),
-            (
-                CameraMenuControl::BuildMoveDistance,
-                self.build_move_distance_region,
-            ),
-            (CameraMenuControl::Fovb, self.fovb_region),
-        ]
-        .into_iter()
-        .flat_map(|(control, region)| {
-            self.take_events(region)
-                .into_iter()
-                .map(move |event| (control, event))
-        })
-        .collect()
+    pub(crate) fn take_menu_events(&mut self) -> Vec<(MenuEvent, GuiInputEvent)> {
+        let mut events = Vec::new();
+        for menu in GuiMenu::ALL {
+            let (button, rows) = {
+                let regions = &self.menus[menu.index()];
+                (regions.button, regions.rows.clone())
+            };
+            for event in self.take_events(button) {
+                events.push((MenuEvent::Toggle(menu), event));
+            }
+            for (row, region) in rows.into_iter().enumerate() {
+                for event in self.take_events(region) {
+                    events.push((MenuEvent::Row { menu, row }, event));
+                }
+            }
+        }
+        events
     }
 
     /// 取出并清空指定区域收到的输入事件。
@@ -318,6 +364,17 @@ impl GuiLayer {
     /// 清空当前帧的图元。
     pub fn begin_frame(&mut self) {
         self.vertices.clear();
+    }
+
+    pub(crate) fn draw_world_render_fps(&mut self, fps: Option<f32>) {
+        let text = fps.map_or_else(|| "-- fps".to_owned(), |fps| format!("{fps:.1} fps"));
+        self.draw_text(
+            self.world_fps_region,
+            &text,
+            [8.0, 5.0],
+            14.0,
+            [0.95, 0.96, 0.98, 1.0],
+        );
     }
 
     fn control_rect(&self, control: GuiRegionId) -> GuiRect {
@@ -565,6 +622,15 @@ fn logical_size(width: u32, height: u32, scale_factor: f64) -> (f32, f32) {
         (width as f64 / scale_factor) as f32,
         (height as f64 / scale_factor) as f32,
     )
+}
+
+fn world_fps_rect(width: f32, height: f32) -> GuiRect {
+    GuiRect {
+        x: 8.0,
+        y: (height - 36.0).max(0.0),
+        width: (width - 16.0).clamp(0.0, 170.0),
+        height: 28.0,
+    }
 }
 
 #[cfg(test)]

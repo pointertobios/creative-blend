@@ -1,13 +1,191 @@
 //! Semantic world commands, camera state, and rendering.
 
+mod model;
+
 use std::{
     sync::mpsc::{self, Receiver, Sender},
     time::Duration,
 };
 
+use glam::Mat4;
+use serde::{Deserialize, Serialize};
 use winit::window::Window;
 
 use crate::{camera::Camera, gui::GuiLayer, renderer::Renderer};
+
+use crate::renderer::path_tracer::{PathTracingSettings, TraceTriangle};
+#[cfg(test)]
+use model::EnvelopeModel;
+pub(crate) use model::{MeshModel, Model, Transform};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct DirectionalLight {
+    pub direction: [f32; 3],
+    pub radiance: [f32; 3],
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            direction: [0.6, 1.0, 0.4],
+            radiance: [2.0; 3],
+        }
+    }
+}
+
+impl DirectionalLight {
+    #[cfg(test)]
+    fn radiance_from(self, sample_direction: glam::Vec3) -> glam::Vec3 {
+        let direction = glam::Vec3::from_array(self.direction).normalize();
+        let cutoff_cos = std::f32::consts::FRAC_1_SQRT_2;
+        let falloff =
+            ((sample_direction.dot(direction) - cutoff_cos) / (1.0 - cutoff_cos)).clamp(0.0, 1.0);
+        let falloff = falloff * falloff * (3.0 - 2.0 * falloff);
+        glam::Vec3::from_array(self.radiance) * falloff
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub(crate) struct EntityId(u32);
+
+impl EntityId {
+    #[cfg(test)]
+    pub(crate) fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Entity {
+    pub model: Model,
+    pub transform: Transform,
+    first_child: Option<EntityId>,
+    next_sibling: Option<EntityId>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct World {
+    entities: Vec<Entity>,
+    first_root: Option<EntityId>,
+    light: DirectionalLight,
+    revision: u64,
+}
+
+impl World {
+    fn add_entity(
+        &mut self,
+        parent: Option<EntityId>,
+        model: Model,
+        transform: Transform,
+    ) -> Result<EntityId, EntityId> {
+        if let Some(parent) = parent
+            && parent.index() >= self.entities.len()
+        {
+            return Err(parent);
+        }
+
+        let id = EntityId(
+            u32::try_from(self.entities.len()).expect("world contains more than u32::MAX entities"),
+        );
+        self.entities.push(Entity {
+            model,
+            transform,
+            first_child: None,
+            next_sibling: None,
+        });
+        self.revision = self.revision.wrapping_add(1);
+
+        let first = if let Some(parent) = parent {
+            self.entities[parent.index()].first_child
+        } else {
+            self.first_root
+        };
+        match first {
+            Some(mut sibling) => loop {
+                let next_sibling = self.entities[sibling.index()].next_sibling;
+                match next_sibling {
+                    Some(next) => sibling = next,
+                    None => {
+                        self.entities[sibling.index()].next_sibling = Some(id);
+                        break;
+                    }
+                }
+            },
+            None => {
+                if let Some(parent) = parent {
+                    self.entities[parent.index()].first_child = Some(id);
+                } else {
+                    self.first_root = Some(id);
+                }
+            }
+        }
+        Ok(id)
+    }
+
+    fn mesh_instances(&self) -> Vec<(EntityId, Mat4)> {
+        let mut pending = Vec::new();
+        let mut root = self.first_root;
+        while let Some(id) = root {
+            pending.push((id, Mat4::IDENTITY));
+            root = self.entities[id.index()].next_sibling;
+        }
+
+        let mut instances = Vec::new();
+        while let Some((id, parent_transform)) = pending.pop() {
+            let entity = &self.entities[id.index()];
+            let world_transform = parent_transform * entity.transform.matrix();
+            if matches!(&entity.model, Model::Mesh(_)) {
+                instances.push((id, world_transform));
+            }
+
+            let mut child = entity.first_child;
+            let mut children = Vec::new();
+            while let Some(child_id) = child {
+                children.push(child_id);
+                child = self.entities[child_id.index()].next_sibling;
+            }
+            pending.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|child_id| (child_id, world_transform)),
+            );
+        }
+        instances
+    }
+
+    fn trace_triangles(&self) -> Vec<TraceTriangle> {
+        self.mesh_instances()
+            .into_iter()
+            .flat_map(|(id, transform)| {
+                let entity = &self.entities[id.index()];
+                let Model::Mesh(mesh) = &entity.model else {
+                    return Vec::new();
+                };
+                mesh.indices
+                    .chunks_exact(3)
+                    .map(|indices| {
+                        let position = |index: u32| {
+                            transform.transform_point3(glam::Vec3::from_array(
+                                mesh.vertices[index as usize].position,
+                            ))
+                        };
+                        TraceTriangle::new(
+                            position(indices[0]),
+                            position(indices[1]),
+                            position(indices[2]),
+                            glam::Vec3::from_array(mesh.albedo),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MovementDirection {
@@ -19,8 +197,13 @@ pub(crate) enum MovementDirection {
     Down,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum WorldCommand {
+    CreateEntity {
+        parent: Option<EntityId>,
+        model: Model,
+        transform: Transform,
+    },
     RotateCamera {
         delta: [f32; 2],
     },
@@ -53,6 +236,7 @@ pub(crate) struct WorldEffects {
 
 pub(crate) struct WorldLayer {
     camera: Camera,
+    world: World,
     renderer: Option<Renderer>,
     command_receiver: Receiver<WorldCommand>,
     play_movement: PlayMovement,
@@ -66,6 +250,7 @@ impl WorldLayer {
         (
             Self {
                 camera: Camera::default(),
+                world: World::default(),
                 renderer: None,
                 command_receiver,
                 play_movement: PlayMovement::default(),
@@ -94,10 +279,21 @@ impl WorldLayer {
         }
     }
 
-    pub fn render(&mut self, gui: Option<&GuiLayer>) {
+    pub fn render(&mut self, gui: Option<&GuiLayer>, settings: PathTracingSettings) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.render(&self.camera, gui);
+            renderer.update_trace(
+                &self.camera,
+                self.world.revision,
+                self.world.trace_triangles(),
+                self.world.light,
+                settings,
+            );
+            renderer.render(gui);
         }
+    }
+
+    pub fn render_fps(&self) -> Option<f32> {
+        self.renderer.as_ref().and_then(Renderer::render_fps)
     }
 
     pub fn is_animating(&self) -> bool {
@@ -113,6 +309,15 @@ impl WorldLayer {
         let mut effects = WorldEffects::default();
         while let Ok(command) = self.command_receiver.try_recv() {
             match command {
+                WorldCommand::CreateEntity {
+                    parent,
+                    model,
+                    transform,
+                } => {
+                    if let Err(parent) = self.world.add_entity(parent, model, transform) {
+                        log::error!("无法创建实体：父实体索引 {} 不存在", parent.0);
+                    }
+                }
                 WorldCommand::RotateCamera { delta: [dx, dy] } => {
                     self.camera.rotate(dx, dy);
                 }
@@ -274,5 +479,157 @@ mod tests {
         sender.send(WorldCommand::ClearMovement).unwrap();
         world.process_commands();
         assert!(!world.has_movement_input());
+    }
+
+    #[test]
+    fn entity_ids_index_the_forest_and_children_inherit_parent_transform() {
+        let mut world = World::default();
+        let root = world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    translation: [2.0, 0.0, 0.0],
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        let child = world
+            .add_entity(
+                Some(root),
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    translation: [0.0, 3.0, 0.0],
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        let other_root = world
+            .add_entity(
+                None,
+                Model::Envelope(EnvelopeModel { points: vec![] }),
+                Transform::default(),
+            )
+            .unwrap();
+
+        assert_eq!(root.index(), 0);
+        assert_eq!(child.index(), 1);
+        assert_eq!(other_root.index(), 2);
+        assert_eq!(world.entities[root.index()].first_child, Some(child));
+        assert_eq!(world.entities[root.index()].next_sibling, Some(other_root));
+
+        let instances = world.mesh_instances();
+        assert_eq!(instances.len(), 2);
+        assert_eq!(
+            instances[1].1.transform_point3(glam::Vec3::ZERO),
+            glam::Vec3::new(2.0, 3.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn create_entity_commands_add_entities_to_the_world() {
+        let (mut world, sender) = WorldLayer::new();
+        sender
+            .send(WorldCommand::CreateEntity {
+                parent: None,
+                model: Model::Mesh(MeshModel::unit_cube()),
+                transform: Transform::default(),
+            })
+            .unwrap();
+
+        world.process_commands();
+
+        assert_eq!(world.world.entities.len(), 1);
+        assert_eq!(world.world.mesh_instances().len(), 1);
+    }
+
+    #[test]
+    fn serialized_world_preserves_entity_indices_and_hierarchy() {
+        let mut world = World::default();
+        let root = world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform::default(),
+            )
+            .unwrap();
+        world
+            .add_entity(
+                Some(root),
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    translation: [0.0, 1.0, 0.0],
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+
+        let serialized = serde_json::to_string(&world).unwrap();
+        let restored: World = serde_json::from_str(&serialized).unwrap();
+        let instances = restored.mesh_instances();
+
+        assert_eq!(restored.entities.len(), 2);
+        assert_eq!(instances[1].0.index(), 1);
+        assert_eq!(
+            instances[1].1.transform_point3(glam::Vec3::ZERO),
+            glam::Vec3::Y
+        );
+    }
+
+    #[test]
+    fn creating_an_entity_with_an_unknown_parent_does_not_mutate_world() {
+        let mut world = World::default();
+        let invalid_parent = EntityId::from_index(7);
+
+        assert_eq!(
+            world.add_entity(
+                Some(invalid_parent),
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform::default()
+            ),
+            Err(invalid_parent)
+        );
+        assert!(world.entities.is_empty());
+    }
+
+    #[test]
+    fn directional_light_fades_to_zero_at_45_degrees() {
+        let light = DirectionalLight::default();
+        let direction = glam::Vec3::from_array(light.direction).normalize();
+        let tangent = direction.cross(glam::Vec3::Y).normalize();
+        let direction_at_cutoff = (direction + tangent).normalize();
+        let direction_inside_cone = direction * (std::f32::consts::FRAC_PI_8).cos()
+            + tangent * (std::f32::consts::FRAC_PI_8).sin();
+
+        assert_eq!(
+            light.radiance_from(direction),
+            glam::Vec3::from_array(light.radiance)
+        );
+        assert!(light.radiance_from(direction_inside_cone).max_element() > 0.0);
+        assert!(light.radiance_from(direction_at_cutoff).max_element() < 1e-6);
+        assert_eq!(light.radiance_from(-direction), glam::Vec3::ZERO);
+    }
+
+    #[test]
+    fn trace_triangles_include_world_transforms_and_surface_color() {
+        let mut world = World::default();
+        world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    translation: [2.0, 3.0, 4.0],
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+
+        let triangles = world.trace_triangles();
+
+        assert_eq!(triangles.len(), 12);
+        assert_eq!(triangles[0].albedo, [0.85, 0.55, 0.35, 1.0]);
+        assert_eq!(triangles[0].a[0], 2.5);
+        assert_eq!(triangles[0].a[1], 2.5);
+        assert_eq!(triangles[0].a[2], 3.5);
     }
 }
