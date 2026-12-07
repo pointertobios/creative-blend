@@ -917,6 +917,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
     let sample_count = max(camera.path_settings.y, 1u);
     var sample_radiance = vec3<f32>(0.0);
+    var sample_hit_count = 0u;
+    var first_hit_position = vec3<f32>(0.0);
     for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
         let seed = pixel_index * 747796405u
             + frame_seed * 2891336453u
@@ -932,6 +934,10 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let hit = trace_primary_ray(camera.position.xyz, ray_direction);
         if hit.found {
             let hit_position = camera.position.xyz + ray_direction * hit.distance;
+            if sample_hit_count == 0u {
+                first_hit_position = hit_position;
+            }
+            sample_hit_count += 1u;
             sample_radiance += trace_reflections(
                 hit,
                 hit_position,
@@ -946,40 +952,56 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
     var result = sample_radiance / f32(sample_count);
     var accumulated_samples = f32(sample_count);
-    if frame > 0u && center_hit.found {
-        let clip = camera.previous_view_projection * vec4<f32>(primary_position, 1.0);
-        if clip.w > 0.0 {
-            let uv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
-            if all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
-                let history_pixel = vec2<u32>(uv * vec2<f32>(f32(width), f32(height)));
-                let history_index = history_pixel.y * width + history_pixel.x;
-                let history_position = previous_positions[history_index];
-                let tolerance =
-                    0.01 * length(primary_position - camera.position.xyz) + 0.001;
-                if history_position.w > 0.0
-                    && distance(history_position.xyz, primary_position) <= tolerance
-                {
-                    // z 为 1 表示相机在动：用可配置权重的 EMA 避免拖影。
-                    // 相机静止时（z 为 0）改用精确累积，噪声可随样本数真正收敛。
-                    if camera.path_settings.z != 0u {
-                        let history_weight = camera.path_parameters.x;
-                        result = previous_pixels[history_index].rgb * history_weight
-                            + result * (1.0 - history_weight);
-                    } else {
-                        let history_count = min(history_position.w, MAX_SAMPLE_HISTORY);
-                        accumulated_samples = history_count + f32(sample_count);
-                        result = (
-                            previous_pixels[history_index].rgb * history_count
-                                + sample_radiance
-                        ) / accumulated_samples;
+    // 轮廓像素的中心射线可能落在背景上，此时改用首个命中样本的位置作为历史锚点，
+    // 让边缘像素也参与历史复用，而不是被中心命中判定排除在外。
+    var anchor_position = primary_position;
+    var anchor_valid = center_hit.found;
+    if !anchor_valid && sample_hit_count > 0u {
+        anchor_position = first_hit_position;
+        anchor_valid = true;
+    }
+    var history_valid = anchor_valid;
+    if frame > 0u {
+        if camera.path_settings.z != 0u {
+            // 相机在动：按重投影像素做可配置权重的 EMA，避免拖影。
+            if anchor_valid {
+                let clip = camera.previous_view_projection * vec4<f32>(anchor_position, 1.0);
+                if clip.w > 0.0 {
+                    let uv =
+                        vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+                    if all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
+                        let history_pixel = vec2<u32>(uv * vec2<f32>(f32(width), f32(height)));
+                        let history_index = history_pixel.y * width + history_pixel.x;
+                        let history_position = previous_positions[history_index];
+                        let tolerance =
+                            0.01 * length(anchor_position - camera.position.xyz) + 0.001;
+                        if history_position.w > 0.0
+                            && distance(history_position.xyz, anchor_position) <= tolerance
+                        {
+                            let history_weight = camera.path_parameters.x;
+                            result = previous_pixels[history_index].rgb * history_weight
+                                + result * (1.0 - history_weight);
+                        }
                     }
                 }
+            }
+        } else {
+            // 相机静止：屏幕像素固定，直接按同像素精确累积，噪声随样本数收敛。
+            // 不检查中心命中，缺样本（背景）也计入，累积结果即无偏的像素期望值。
+            history_valid = true;
+            let history_index = pixel_index;
+            let history_count = min(previous_positions[history_index].w, MAX_SAMPLE_HISTORY);
+            if history_count > 0.0 {
+                accumulated_samples = history_count + f32(sample_count);
+                result = (
+                    previous_pixels[history_index].rgb * history_count + sample_radiance
+                ) / accumulated_samples;
             }
         }
     }
     next_pixels[pixel_index] = vec4<f32>(result, 1.0);
     next_positions[pixel_index] = vec4<f32>(
-        primary_position,
-        select(0.0, accumulated_samples, center_hit.found),
+        select(vec3<f32>(0.0), anchor_position, history_valid),
+        select(0.0, accumulated_samples, history_valid),
     );
 }
