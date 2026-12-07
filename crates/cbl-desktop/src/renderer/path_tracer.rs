@@ -1,29 +1,23 @@
 use std::{
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, RwLock},
     time::Instant,
 };
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
-use tokio::runtime::{Builder, Runtime};
+use glam::{Mat4, Vec2, Vec3};
 use wgpu::{
     Backend, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, Buffer,
     BufferBindingType, BufferUsages, ComputePipeline, ComputePipelineDescriptor, Device,
     PipelineCompilationOptions, PipelineLayoutDescriptor, PollType, Queue, ShaderModuleDescriptor,
     ShaderSource, ShaderStages, util::DeviceExt,
 };
-use winit::event_loop::EventLoopProxy;
 
 use crate::{
-    camera::Camera,
     profile::profile_scope,
-    world::{DirectionalLight, NodeKind, Sbvh},
+    world::{DirectionalLight, NodeKind, Sbvh, Texture},
 };
 
-use super::{UserEvent, gpu_timer::GpuProfiler};
+use super::gpu_timer::GpuProfiler;
 
 const WORKGROUP_SIZE: u32 = 8;
 
@@ -54,38 +48,214 @@ fn clamp_history_weight(value: f32) -> f32 {
     }
 }
 
-/// GPU 侧的三角形：`a` 是第一个顶点、`b` 和 `c` 存从 `a` 出发的两条边，
-/// 三个 `w` 分量合起来存预计算好的单位几何法线。这样着色器命中三角形时无需再
-/// 求边、叉积和归一化，且结构仍是 64 字节。
+/// 法线来源的 GPU 编码，与 WGSL 中的常量一致。
+pub(crate) const NORMAL_MODE_FLAT: u32 = 0;
+pub(crate) const NORMAL_MODE_VERTEX_SMOOTH: u32 = 1;
+pub(crate) const NORMAL_MODE_VERTEX_FLAT: u32 = 2;
+pub(crate) const NORMAL_MODE_MAP: u32 = 3;
+
+/// 反射类型的 GPU 编码，与 WGSL 中的常量一致。
+pub(crate) const REFLECTION_MODE_DIFFUSE: u32 = 0;
+pub(crate) const REFLECTION_MODE_GAUSSIAN: u32 = 1;
+pub(crate) const REFLECTION_MODE_SPECULAR: u32 = 2;
+pub(crate) const REFLECTION_MODE_MAP: u32 = 3;
+
+/// 未引用贴图时的索引。
+pub(crate) const NO_TEXTURE: u32 = u32::MAX;
+
+/// GPU 侧的三角形：`a` 与两条边给出几何；三个顶点法线与 uv 支持平滑插值与贴图；
+/// `material` 指向材质缓冲。
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub(crate) struct TraceTriangle {
     pub a: [f32; 4],
-    pub b: [f32; 4],
-    pub c: [f32; 4],
-    pub albedo: [f32; 4],
+    pub edge1: [f32; 4],
+    pub edge2: [f32; 4],
+    pub normal_a: [f32; 4],
+    pub normal_b: [f32; 4],
+    pub normal_c: [f32; 4],
+    pub uv_a: [f32; 4],
+    pub uv_b: [f32; 4],
+    pub uv_c: [f32; 4],
+    /// `x` 为材质索引，其余未使用。
+    pub material: [u32; 4],
 }
 
 impl TraceTriangle {
-    /// 退化三角形（两边共线）的法线为零向量。
-    pub fn new(a: Vec3, b: Vec3, c: Vec3, albedo: Vec3) -> Self {
+    pub fn new(positions: [Vec3; 3], normals: [Vec3; 3], uvs: [Vec2; 3], material: u32) -> Self {
+        let [a, b, c] = positions;
         let edge1 = b - a;
         let edge2 = c - a;
-        let normal = edge1.cross(edge2).normalize_or_zero();
         Self {
-            a: [a.x, a.y, a.z, normal.x],
-            b: [edge1.x, edge1.y, edge1.z, normal.y],
-            c: [edge2.x, edge2.y, edge2.z, normal.z],
-            albedo: albedo.extend(1.0).to_array(),
+            a: a.extend(0.0).to_array(),
+            edge1: edge1.extend(0.0).to_array(),
+            edge2: edge2.extend(0.0).to_array(),
+            normal_a: normals[0].extend(0.0).to_array(),
+            normal_b: normals[1].extend(0.0).to_array(),
+            normal_c: normals[2].extend(0.0).to_array(),
+            uv_a: [uvs[0].x, uvs[0].y, 0.0, 0.0],
+            uv_b: [uvs[1].x, uvs[1].y, 0.0, 0.0],
+            uv_c: [uvs[2].x, uvs[2].y, 0.0, 0.0],
+            material: [material, 0, 0, 0],
         }
     }
 
-    /// 还原三个顶点：`b`、`c` 分量存的是相对 `a` 的边。
+    /// 还原三个顶点：`edge1`、`edge2` 存的是相对 `a` 的边。
     pub fn vertices(&self) -> [Vec3; 3] {
         let a = Vec3::new(self.a[0], self.a[1], self.a[2]);
-        let edge1 = Vec3::new(self.b[0], self.b[1], self.b[2]);
-        let edge2 = Vec3::new(self.c[0], self.c[1], self.c[2]);
+        let edge1 = Vec3::new(self.edge1[0], self.edge1[1], self.edge1[2]);
+        let edge2 = Vec3::new(self.edge2[0], self.edge2[1], self.edge2[2]);
         [a, a + edge1, a + edge2]
+    }
+}
+
+/// GPU 侧的材质，与 WGSL 中的 `Material` 对齐。
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct TraceMaterial {
+    /// `x` 为法线来源，`y` 为法线贴图索引。
+    pub normals: [u32; 4],
+    /// `x` 为反射类型，`y` 为参数贴图索引。
+    pub reflection: [u32; 4],
+    /// 显式反射的 RGB 强度；参数贴图的标量强度放在 `x`。
+    pub reflectance: [f32; 4],
+    /// 高斯中心 θ、φ 与宽度 σθ、σφ（弧度）。
+    pub gaussian: [f32; 4],
+    /// 高斯采样的权重系数，参数贴图由贴图逐 texel 提供。
+    pub weight_scale: [f32; 4],
+}
+
+/// GPU 侧的贴图元数据：`x` 为起始 texel 偏移，`y`、`z` 为宽高。
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct TraceTextureInfo {
+    pub extent: [u32; 4],
+}
+
+/// 所有内嵌贴图打包成的全局缓冲：像素是 RGBA8，权重是参数图逐 texel 的
+/// `(factor, norm)` 对（交错排列，每个 texel 两个 `f32`）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SceneTextures {
+    pub infos: Vec<TraceTextureInfo>,
+    pub pixels: Vec<u32>,
+    pub weights: Vec<f32>,
+}
+
+impl SceneTextures {
+    /// 追加一张法线贴图，返回其索引。
+    pub fn push_normal_map(&mut self, texture: &Texture) -> u32 {
+        let weights = vec![0.0; texture.texel_count() * 2];
+        self.push(texture, &weights)
+    }
+
+    /// 追加一张高斯参数贴图，返回其索引。逐 texel 预计算 `(factor, norm)`。
+    pub fn push_reflection_map(&mut self, texture: &Texture) -> u32 {
+        let mut weights = Vec::with_capacity(texture.texel_count() * 2);
+        for index in 0..texture.texel_count() {
+            let sigma = texture.gaussian_sigmas(index);
+            let (factor, norm) = gaussian_normalization(sigma[0], sigma[1]);
+            weights.push(factor);
+            weights.push(norm);
+        }
+        self.push(texture, &weights)
+    }
+
+    fn push(&mut self, texture: &Texture, weights: &[f32]) -> u32 {
+        let index = u32::try_from(self.infos.len()).expect("贴图数量超过 u32::MAX");
+        let offset = u32::try_from(self.pixels.len()).expect("贴图像素数量超过 u32::MAX");
+        self.infos.push(TraceTextureInfo {
+            extent: [
+                offset,
+                texture.width.max(1),
+                texture.height.max(1),
+                0,
+            ],
+        });
+        let texels = texture.texel_count();
+        let mut packed = Vec::with_capacity(texels);
+        packed.extend(
+            texture
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(texels)
+                .map(|pixel| u32::from_le_bytes(*pixel)),
+        );
+        packed.resize(texels, 0);
+        self.pixels.extend(packed);
+        let mut weight_data = weights.to_vec();
+        weight_data.resize(texels * 2, 0.0);
+        self.weights.extend(weight_data);
+        index
+    }
+}
+
+impl Texture {
+    fn texel_count(&self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .max(1)
+    }
+
+    /// 解码某个 texel 为高斯宽度 `[σθ, σφ]`：红通道按 `π/2`、绿通道按 `π` 归一化。
+    fn gaussian_sigmas(&self, index: usize) -> [f32; 2] {
+        let pixel = self
+            .pixels
+            .get(index * 4..index * 4 + 4)
+            .unwrap_or(&[0, 0, 0, 0]);
+        [
+            pixel[0] as f32 / 255.0 * std::f32::consts::FRAC_PI_2,
+            pixel[1] as f32 / 255.0 * std::f32::consts::PI,
+        ]
+    }
+}
+
+/// 高斯反射的归一化常数，θ 以波瓣轴（高斯反射为理想镜面出射方向）为 0。
+///
+/// 返回 `(factor, norm)`：
+/// - `norm = Nθ · Nφ`，其中 `Nθ = ∫_0^{π/2} gθ dθ`、`Nφ = ∫_0^{2π} gφ dφ`；
+/// - `factor = norm / Z`，`Z = ∫ gθ gφ cosθ sinθ dθ dφ = Kθ · Nφ`，
+///   即 `factor = Nθ / Kθ`。
+///
+/// 反射函数为 `f = reflectance · g / Z`，方向密度正比于 `g`。
+pub(crate) fn gaussian_normalization(sigma_theta: f32, sigma_phi: f32) -> (f32, f32) {
+    let sigma = sigma_theta.max(1.0e-4);
+    let (n_theta, k_theta) = if sigma < 0.05 {
+        // 窄峰解析近似：Nθ ≈ σ√(π/2)，Kθ ≈ σ²。
+        (sigma * std::f32::consts::FRAC_PI_2.sqrt(), sigma * sigma)
+    } else {
+        let gaussian = |value: f32| (-value * value / (2.0 * sigma * sigma)).exp();
+        const STEPS: usize = 512;
+        let step = std::f32::consts::FRAC_PI_2 / STEPS as f32;
+        let (mut n_theta, mut k_theta) = (0.0_f32, 0.0_f32);
+        for index in 0..STEPS {
+            let theta = (index as f32 + 0.5) * step;
+            let value = gaussian(theta);
+            n_theta += value * step;
+            k_theta += value * theta.cos() * theta.sin() * step;
+        }
+        (n_theta, k_theta)
+    };
+    let sigma_phi = sigma_phi.max(1.0e-4);
+    let n_phi = if sigma_phi < 0.05 {
+        sigma_phi * std::f32::consts::TAU.sqrt()
+    } else {
+        let gaussian = |phi: f32| {
+            let wrapped = phi.min(std::f32::consts::TAU - phi);
+            (-wrapped * wrapped / (2.0 * sigma_phi * sigma_phi)).exp()
+        };
+        const STEPS: usize = 512;
+        let step = std::f32::consts::TAU / STEPS as f32;
+        (0..STEPS)
+            .map(|index| gaussian((index as f32 + 0.5) * step) * step)
+            .sum::<f32>()
+    };
+    let norm = n_theta * n_phi;
+    if k_theta <= 1.0e-9 || norm <= 1.0e-12 {
+        (0.0, norm)
+    } else {
+        (n_theta / k_theta, norm)
     }
 }
 
@@ -98,6 +268,8 @@ struct TraceInput {
     inverse_view_projection: [[f32; 4]; 4],
     camera_position: [f32; 4],
     triangles: Arc<[TraceTriangle]>,
+    materials: Arc<[TraceMaterial]>,
+    textures: Arc<SceneTextures>,
     bvh: Arc<Sbvh>,
     light: DirectionalLight,
     reflections: u32,
@@ -127,12 +299,16 @@ struct SceneKey {
     reflections: u32,
 }
 
-/// 一次路径追踪所需的场景快照：分辨率、几何、S-BVH、光源与路径追踪参数。
-pub(crate) struct TraceScene {
+/// 一个 tick 交给路径追踪的不可变场景快照：分辨率、相机、几何、S-BVH、光源与参数。
+pub(crate) struct TraceFrame {
     pub width: u32,
     pub height: u32,
     pub world_revision: u64,
+    pub view_projection: Mat4,
+    pub camera_position: Vec3,
     pub triangles: Arc<[TraceTriangle]>,
+    pub materials: Arc<[TraceMaterial]>,
+    pub textures: Arc<SceneTextures>,
     pub bvh: Arc<Sbvh>,
     pub light: DirectionalLight,
     pub settings: PathTracingSettings,
@@ -167,47 +343,27 @@ pub(crate) struct LatestFrame {
 }
 
 /// 每帧把场景快照交给一个 tokio 任务；任务之间共享这些 GPU 资源。
-struct RenderResources {
+pub(crate) struct PathTracer {
     device: Arc<Device>,
     queue: Arc<Queue>,
     geometry_pipeline: ComputePipeline,
     spatial_pipeline: ComputePipeline,
     trace_pipeline: ComputePipeline,
     bind_group_layout: BindGroupLayout,
-}
-
-/// 跨 tick 的累积状态。渲染任务整帧持有该锁，因此同一时刻只会有一个 tick 在跑。
-struct TickState {
+    gpu_profiler: GpuProfiler,
     buffers: Option<TraceBuffers>,
+    input: Option<TraceInput>,
     read_index: usize,
     frame_index: u32,
     frame_seed: u32,
     previous_view_projection: [[f32; 4]; 4],
     last_frame_at: Instant,
     smoothed_fps: f32,
-    gpu_profiler: GpuProfiler,
-}
-
-pub(crate) struct PathTracer {
-    runtime: Runtime,
-    resources: Arc<RenderResources>,
-    state: Arc<Mutex<TickState>>,
-    latest_input: Arc<Mutex<Option<Arc<TraceInput>>>>,
-    latest_frame: Arc<RwLock<Option<LatestFrame>>>,
-    /// 保证同一时刻最多一个 tick 任务在跑；任务结束时会请求下一帧重绘来驱动下一个 tick。
-    tick_in_flight: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
-    event_loop_proxy: EventLoopProxy<UserEvent>,
     last_key: Option<TraceKey>,
 }
 
 impl PathTracer {
-    pub fn new(
-        device: Arc<Device>,
-        queue: Arc<Queue>,
-        event_loop_proxy: EventLoopProxy<UserEvent>,
-        backend: Backend,
-    ) -> Self {
+    pub fn new(device: Arc<Device>, queue: Arc<Queue>, backend: Backend) -> Self {
         let shader = profile_scope!("path_tracer.init.shader", {
             device.create_shader_module(ShaderModuleDescriptor {
                 label: Some("path tracing compute shader"),
@@ -228,6 +384,10 @@ impl PathTracer {
                     storage_entry(7, false),
                     storage_entry(8, true),
                     storage_entry(9, true),
+                    storage_entry(10, true),
+                    storage_entry(11, true),
+                    storage_entry(12, true),
+                    storage_entry(13, true),
                 ],
             });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -254,15 +414,6 @@ impl PathTracer {
         let trace_pipeline = profile_scope!("path_tracer.init.trace_pipeline", {
             create_pipeline("path tracing", "trace")
         });
-
-        let resources = Arc::new(RenderResources {
-            device: device.clone(),
-            queue: queue.clone(),
-            geometry_pipeline,
-            spatial_pipeline,
-            trace_pipeline,
-            bind_group_layout: compute_bind_group_layout,
-        });
         let gpu_profiler = profile_scope!("path_tracer.init.gpu_profiler", {
             GpuProfiler::new(
                 &device,
@@ -272,146 +423,25 @@ impl PathTracer {
                 "wgpu trace",
             )
         });
-        let state = Arc::new(Mutex::new(TickState {
+
+        Self {
+            device,
+            queue,
+            geometry_pipeline,
+            spatial_pipeline,
+            trace_pipeline,
+            bind_group_layout: compute_bind_group_layout,
+            gpu_profiler,
             buffers: None,
+            input: None,
             read_index: 0,
             frame_index: 0,
             frame_seed: random_frame_seed(),
             previous_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
             last_frame_at: Instant::now(),
             smoothed_fps: 0.0,
-            gpu_profiler,
-        }));
-        let runtime = profile_scope!("path_tracer.init.runtime", {
-            Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("无法创建路径追踪 Tokio runtime")
-        });
-
-        Self {
-            runtime,
-            resources,
-            state,
-            latest_input: Arc::new(Mutex::new(None)),
-            latest_frame: Arc::new(RwLock::new(None)),
-            tick_in_flight: Arc::new(AtomicBool::new(false)),
-            stopped: Arc::new(AtomicBool::new(false)),
-            event_loop_proxy,
             last_key: None,
         }
-    }
-
-    pub fn update(&mut self, camera: &Camera, scene: TraceScene) {
-        let reflections = scene
-            .settings
-            .reflections
-            .clamp(MIN_REFLECTIONS, MAX_REFLECTIONS);
-        let samples = scene.settings.samples.clamp(MIN_SAMPLES, MAX_SAMPLES);
-        let history_weight = clamp_history_weight(scene.settings.history_weight);
-        profile_scope!(
-            "path_tracer.update",
-            triangles = scene.triangles.len(),
-            reflections = reflections,
-            samples = samples
-        );
-        let view_projection = profile_scope!("path_tracer.update.view_projection", {
-            camera.view_projection(scene.width as f32 / scene.height.max(1) as f32)
-        });
-        let key = TraceKey {
-            width: scene.width,
-            height: scene.height,
-            world_revision: scene.world_revision,
-            view_projection,
-            light: scene.light,
-            reflections,
-            samples,
-            history_weight,
-        };
-        if self.last_key == Some(key) {
-            self.spawn_tick();
-            return;
-        }
-        self.last_key = Some(key);
-        log::info!(
-            "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {:.1}% history",
-            scene.width,
-            scene.height,
-            scene.triangles.len(),
-            history_weight * 100.0
-        );
-        *self.latest_input.lock().unwrap() = Some(Arc::new(TraceInput {
-            width: scene.width,
-            height: scene.height,
-            world_revision: scene.world_revision,
-            view_projection: view_projection.to_cols_array_2d(),
-            inverse_view_projection: view_projection.inverse().to_cols_array_2d(),
-            camera_position: camera.position().extend(1.0).to_array(),
-            triangles: scene.triangles,
-            bvh: scene.bvh,
-            light: scene.light,
-            reflections,
-            samples,
-            history_weight,
-        }));
-        self.spawn_tick();
-    }
-
-    /// 为当前 tick spawn 一个只渲染一帧的任务；已有任务在跑时跳过，由它结束时请求的
-    /// 重绘来驱动下一个 tick。
-    fn spawn_tick(&self) {
-        if self.stopped.load(Ordering::Acquire) || self.tick_in_flight.swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        let Some(input) = self.latest_input.lock().unwrap().clone() else {
-            self.tick_in_flight.store(false, Ordering::Release);
-            return;
-        };
-        let resources = self.resources.clone();
-        let state = self.state.clone();
-        let latest_frame = self.latest_frame.clone();
-        let tick_in_flight = self.tick_in_flight.clone();
-        let stopped = self.stopped.clone();
-        let event_loop_proxy = self.event_loop_proxy.clone();
-        self.runtime.spawn(async move {
-            let keep_going = render_tick(&resources, &state, &input, &latest_frame);
-            tick_in_flight.store(false, Ordering::Release);
-            if keep_going && !stopped.load(Ordering::Acquire) {
-                let _ = event_loop_proxy.send_event(UserEvent::RequestRedraw);
-            } else if !keep_going {
-                stopped.store(true, Ordering::Release);
-            }
-        });
-    }
-
-    pub fn latest_frame(&self) -> Option<LatestFrame> {
-        self.latest_frame
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|frame| LatestFrame {
-                pixels: frame.pixels.clone(),
-                spatial_frequency: frame.spatial_frequency.clone(),
-                width: frame.width,
-                height: frame.height,
-                fps: frame.fps,
-            })
-    }
-
-    pub fn fps(&self) -> Option<f32> {
-        self.latest_frame
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|frame| frame.fps)
-    }
-}
-
-impl Drop for PathTracer {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        // runtime 析构会等待在途的 tick 任务；每个任务只渲染一帧，因此等待有界。
     }
 }
 
@@ -509,171 +539,207 @@ fn random_frame_seed() -> u32 {
         .finish() as u32
 }
 
-/// 渲染当前 tick 的一帧。返回 `false` 表示 GPU 提交失败、应停止后续 tick；
-/// 任务结束时由调用方请求下一帧重绘，驱动下一个 tick。
-fn render_tick(
-    resources: &RenderResources,
-    state: &Mutex<TickState>,
-    input: &TraceInput,
-    latest_frame: &RwLock<Option<LatestFrame>>,
-) -> bool {
-    let RenderResources {
-        device,
-        queue,
-        geometry_pipeline,
-        spatial_pipeline,
-        trace_pipeline,
-        bind_group_layout,
-    } = resources;
+impl PathTracer {
+    /// 渲染一个 tick 的帧。返回 `false` 表示 GPU 提交失败，调用方应停止后续 tick。
+    pub fn render_frame(
+        &mut self,
+        frame: TraceFrame,
+        latest_frame: &RwLock<Option<LatestFrame>>,
+    ) -> bool {
+        let reflections = frame
+            .settings
+            .reflections
+            .clamp(MIN_REFLECTIONS, MAX_REFLECTIONS);
+        let samples = frame.settings.samples.clamp(MIN_SAMPLES, MAX_SAMPLES);
+        let history_weight = clamp_history_weight(frame.settings.history_weight);
+        let key = TraceKey {
+            width: frame.width,
+            height: frame.height,
+            world_revision: frame.world_revision,
+            view_projection: frame.view_projection,
+            light: frame.light,
+            reflections,
+            samples,
+            history_weight,
+        };
+        if self.last_key != Some(key) {
+            self.last_key = Some(key);
+            log::info!(
+                "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {:.1}% history",
+                frame.width,
+                frame.height,
+                frame.triangles.len(),
+                history_weight * 100.0
+            );
+            self.input = Some(TraceInput {
+                width: frame.width,
+                height: frame.height,
+                world_revision: frame.world_revision,
+                view_projection: frame.view_projection.to_cols_array_2d(),
+                inverse_view_projection: frame.view_projection.inverse().to_cols_array_2d(),
+                camera_position: frame.camera_position.extend(1.0).to_array(),
+                triangles: frame.triangles,
+                materials: frame.materials,
+                textures: frame.textures,
+                bvh: frame.bvh,
+                light: frame.light,
+                reflections,
+                samples,
+                history_weight,
+            });
+        }
+        let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
+        let scene_key = input.scene_key();
+        if self
+            .buffers
+            .as_ref()
+            .is_none_or(|buffers| buffers.scene_key != scene_key)
+        {
+            log::info!("Path tracing worker rebuilding scene buffers");
+            self.buffers = Some(profile_scope!("trace.create_buffers", {
+                create_trace_buffers(&self.device, &self.bind_group_layout, input)
+            }));
+            self.read_index = 0;
+            self.frame_index = 0;
+        }
 
-    let mut state = state.lock().unwrap();
-    let scene_key = input.scene_key();
-    if state
-        .buffers
-        .as_ref()
-        .is_none_or(|buffers| buffers.scene_key != scene_key)
-    {
-        log::info!("Path tracing worker rebuilding scene buffers");
-        state.buffers = Some(profile_scope!("trace.create_buffers", {
-            create_trace_buffers(device, bind_group_layout, input)
-        }));
-        state.read_index = 0;
-        state.frame_index = 0;
-    }
+        let read_index = self.read_index;
+        let write_index = 1 - read_index;
+        let frame_index = self.frame_index;
+        let frame_seed = self.frame_seed;
+        let camera_moved = input.view_projection != self.previous_view_projection;
+        let camera_uniform = CameraUniform {
+            inverse_view_projection: input.inverse_view_projection,
+            previous_view_projection: self.previous_view_projection,
+            camera_position: input.camera_position,
+            viewport_frame: [input.width, input.height, frame_index, frame_seed],
+            path_settings: [input.reflections, input.samples, u32::from(camera_moved), 0],
+            path_parameters: [input.history_weight, 0.0, 0.0, 0.0],
+        };
+        let geometry_needed = frame_index == 0 || camera_moved;
 
-    let read_index = state.read_index;
-    let write_index = 1 - read_index;
-    let frame_index = state.frame_index;
-    let frame_seed = state.frame_seed;
-    let camera_moved = input.view_projection != state.previous_view_projection;
-    let camera_uniform = CameraUniform {
-        inverse_view_projection: input.inverse_view_projection,
-        previous_view_projection: state.previous_view_projection,
-        camera_position: input.camera_position,
-        viewport_frame: [input.width, input.height, frame_index, frame_seed],
-        path_settings: [input.reflections, input.samples, u32::from(camera_moved), 0],
-        path_parameters: [input.history_weight, 0.0, 0.0, 0.0],
-    };
-    let geometry_needed = frame_index == 0 || camera_moved;
-
-    let (camera_buffer, bind_group, width, height, publish_pixels, publish_frequency) = {
-        let buffers = state.buffers.as_ref().expect("scene buffers created above");
-        (
-            buffers.camera.clone(),
-            buffers.bind_groups[read_index].clone(),
-            buffers.width,
-            buffers.height,
-            buffers.pixels[write_index].clone(),
-            buffers.spatial_frequency.clone(),
-        )
-    };
-    let frame_start = Instant::now();
-    profile_scope!(
-        "trace.frame",
-        triangles = input.triangles.len(),
-        width = width,
-        height = height
-    );
-    state.gpu_profiler.begin_frame();
-    profile_scope!("trace.camera_uniform", {
-        queue.write_buffer(&camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
-    });
-    if frame_index == 0 {
-        log::info!(
-            "Path tracing started: {}x{}, {} triangles",
+        let (camera_buffer, bind_group, width, height, publish_pixels, publish_frequency) = {
+            let buffers = self.buffers.as_ref().expect("scene buffers created above");
+            (
+                buffers.camera.clone(),
+                buffers.bind_groups[read_index].clone(),
+                buffers.width,
+                buffers.height,
+                buffers.pixels[write_index].clone(),
+                buffers.spatial_frequency.clone(),
+            )
+        };
+        let frame_start = Instant::now();
+        profile_scope!(
+            "trace.frame",
+            triangles = input.triangles.len(),
+            width = width,
+            height = height
+        );
+        self.gpu_profiler.begin_frame();
+        profile_scope!("trace.camera_uniform", {
+            self.queue
+                .write_buffer(&camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
+        });
+        if frame_index == 0 {
+            log::info!(
+                "Path tracing started: {}x{}, {} triangles",
+                width,
+                height,
+                input.triangles.len()
+            );
+        }
+        let mut encoder = profile_scope!("trace.encode", {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("path tracing frame"),
+                });
+            let groups_x = width.div_ceil(WORKGROUP_SIZE);
+            let groups_y = height.div_ceil(WORKGROUP_SIZE);
+            if geometry_needed {
+                self.gpu_profiler.begin_region(&mut encoder, 0);
+                profile_scope!("trace.dispatch.geometry", {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("path tracing geometry"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.geometry_pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                });
+                profile_scope!("trace.dispatch.spatial_frequency", {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("path tracing spatial frequency"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.spatial_pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                });
+                self.gpu_profiler.end_region(&mut encoder, 0);
+            }
+            self.gpu_profiler.begin_region(&mut encoder, 1);
+            profile_scope!("trace.dispatch.paths", {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("path tracing"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.trace_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            });
+            self.gpu_profiler.end_region(&mut encoder, 1);
+            encoder
+        });
+        profile_scope!("trace.gpu_queries", {
+            self.gpu_profiler.finish(&mut encoder);
+        });
+        let submission = profile_scope!("trace.submit", { self.queue.submit([encoder.finish()]) });
+        self.gpu_profiler.submitted();
+        let poll_result = profile_scope!("trace.gpu_wait", {
+            self.device.poll(PollType::Wait {
+                submission_index: submission,
+                timeout: None,
+            })
+        });
+        if let Err(error) = poll_result {
+            log::error!("路径追踪计算提交失败：{error}");
+            return false;
+        }
+        profile_scope!("trace.gpu_report", {
+            self.gpu_profiler.report();
+        });
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_frame_at).as_secs_f32();
+        self.last_frame_at = now;
+        if frame_index == 0 {
+            log::info!(
+                "First path tracing sample completed in {:.2}s",
+                frame_start.elapsed().as_secs_f32()
+            );
+        }
+        if elapsed > 0.0 {
+            let current_fps = elapsed.recip();
+            self.smoothed_fps = if self.smoothed_fps == 0.0 {
+                current_fps
+            } else {
+                self.smoothed_fps * 0.8 + current_fps * 0.2
+            };
+        }
+        self.read_index = write_index;
+        self.previous_view_projection = input.view_projection;
+        self.frame_index = frame_index.saturating_add(1);
+        self.frame_seed = frame_seed.wrapping_add(0x9e37_79b9);
+        *latest_frame.write().unwrap() = Some(LatestFrame {
+            pixels: publish_pixels,
+            spatial_frequency: publish_frequency,
             width,
             height,
-            input.triangles.len()
-        );
-    }
-    let mut encoder = profile_scope!("trace.encode", {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("path tracing frame"),
+            fps: self.smoothed_fps,
         });
-        let groups_x = width.div_ceil(WORKGROUP_SIZE);
-        let groups_y = height.div_ceil(WORKGROUP_SIZE);
-        if geometry_needed {
-            state.gpu_profiler.begin_region(&mut encoder, 0);
-            profile_scope!("trace.dispatch.geometry", {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("path tracing geometry"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(geometry_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups_x, groups_y, 1);
-            });
-            profile_scope!("trace.dispatch.spatial_frequency", {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("path tracing spatial frequency"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(spatial_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups_x, groups_y, 1);
-            });
-            state.gpu_profiler.end_region(&mut encoder, 0);
-        }
-        state.gpu_profiler.begin_region(&mut encoder, 1);
-        profile_scope!("trace.dispatch.paths", {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("path tracing"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(trace_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups_x, groups_y, 1);
-        });
-        state.gpu_profiler.end_region(&mut encoder, 1);
-        encoder
-    });
-    profile_scope!("trace.gpu_queries", {
-        state.gpu_profiler.finish(&mut encoder);
-    });
-    let submission = profile_scope!("trace.submit", { queue.submit([encoder.finish()]) });
-    state.gpu_profiler.submitted();
-    let poll_result = profile_scope!("trace.gpu_wait", {
-        device.poll(PollType::Wait {
-            submission_index: submission,
-            timeout: None,
-        })
-    });
-    if let Err(error) = poll_result {
-        log::error!("路径追踪计算提交失败：{error}");
-        return false;
+        true
     }
-    profile_scope!("trace.gpu_report", {
-        state.gpu_profiler.report();
-    });
-    let now = Instant::now();
-    let elapsed = now.duration_since(state.last_frame_at).as_secs_f32();
-    state.last_frame_at = now;
-    if frame_index == 0 {
-        log::info!(
-            "First path tracing sample completed in {:.2}s",
-            frame_start.elapsed().as_secs_f32()
-        );
-    }
-    if elapsed > 0.0 {
-        let current_fps = elapsed.recip();
-        state.smoothed_fps = if state.smoothed_fps == 0.0 {
-            current_fps
-        } else {
-            state.smoothed_fps * 0.8 + current_fps * 0.2
-        };
-    }
-    state.read_index = write_index;
-    state.previous_view_projection = input.view_projection;
-    state.frame_index = frame_index.saturating_add(1);
-    state.frame_seed = frame_seed.wrapping_add(0x9e37_79b9);
-    *latest_frame.write().unwrap() = Some(LatestFrame {
-        pixels: publish_pixels,
-        spatial_frequency: publish_frequency,
-        width,
-        height,
-        fps: state.smoothed_fps,
-    });
-    true
 }
 
 fn create_trace_buffers(
@@ -738,6 +804,51 @@ fn create_trace_buffers(
             contents: bytemuck::cast_slice(triangles),
             usage: BufferUsages::STORAGE,
         })
+    });
+    let fallback_material;
+    let materials: &[TraceMaterial] = if input.materials.is_empty() {
+        fallback_material = TraceMaterial::zeroed();
+        std::slice::from_ref(&fallback_material)
+    } else {
+        input.materials.as_ref()
+    };
+    let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("path tracing materials"),
+        contents: bytemuck::cast_slice(materials),
+        usage: BufferUsages::STORAGE,
+    });
+    let fallback_texture_info = TraceTextureInfo::zeroed();
+    let texture_infos: &[TraceTextureInfo] = if input.textures.infos.is_empty() {
+        std::slice::from_ref(&fallback_texture_info)
+    } else {
+        &input.textures.infos
+    };
+    let texture_info_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("path tracing texture metadata"),
+        contents: bytemuck::cast_slice(texture_infos),
+        usage: BufferUsages::STORAGE,
+    });
+    let fallback_pixels = [0_u32];
+    let texture_pixels: &[u32] = if input.textures.pixels.is_empty() {
+        &fallback_pixels
+    } else {
+        &input.textures.pixels
+    };
+    let texture_pixel_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("path tracing texture pixels"),
+        contents: bytemuck::cast_slice(texture_pixels),
+        usage: BufferUsages::STORAGE,
+    });
+    let fallback_weights = [0.0_f32];
+    let texture_weights: &[f32] = if input.textures.weights.is_empty() {
+        &fallback_weights
+    } else {
+        &input.textures.weights
+    };
+    let texture_weight_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("path tracing texture weights"),
+        contents: bytemuck::cast_slice(texture_weights),
+        usage: BufferUsages::STORAGE,
     });
     let mut node_data = profile_scope!("trace.flatten_bvh", { trace_nodes(&input.bvh) });
     if node_data.is_empty() {
@@ -839,6 +950,22 @@ fn create_trace_buffers(
                     binding: 9,
                     resource: reference_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: material_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: texture_info_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: texture_pixel_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: texture_weight_buffer.as_entire_binding(),
+                },
             ],
         })
     });
@@ -855,6 +982,8 @@ fn create_trace_buffers(
 
 #[cfg(test)]
 mod tests {
+    use super::gaussian_normalization;
+
     fn validate_wgsl(source: &str) {
         let module = naga::front::wgsl::parse_str(source).expect("WGSL source should parse");
         naga::valid::Validator::new(
@@ -873,5 +1002,85 @@ mod tests {
     #[test]
     fn path_tracing_presentation_shader_is_valid() {
         validate_wgsl(include_str!("present.wgsl"));
+    }
+
+    /// 用细网格独立积分 `∫ weight · q dω`，验证中心在法线方向的高斯反射能量收敛到 1。
+    fn gaussian_energy(sigma_theta: f32, sigma_phi: f32) -> f32 {
+        let gaussian = |value: f32, sigma: f32| (-value * value / (2.0 * sigma * sigma)).exp();
+        let wrap = |angle: f32| {
+            (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        };
+        const STEPS: usize = 1024;
+        let dtheta = std::f32::consts::FRAC_PI_2 / STEPS as f32;
+        let dphi = std::f32::consts::TAU / STEPS as f32;
+        let mut n_phi = 0.0_f32;
+        for j in 0..STEPS {
+            let phi = (j as f32 + 0.5) * dphi;
+            n_phi += gaussian(wrap(phi), sigma_phi) * dphi;
+        }
+        let (mut n_theta, mut z) = (0.0_f32, 0.0_f32);
+        for i in 0..STEPS {
+            let theta = (i as f32 + 0.5) * dtheta;
+            let gt = gaussian(theta, sigma_theta);
+            n_theta += gt * dtheta;
+            for j in 0..STEPS {
+                let phi = (j as f32 + 0.5) * dphi;
+                let gp = gaussian(wrap(phi), sigma_phi);
+                z += gt * gp * theta.cos() * theta.sin() * dtheta * dphi;
+            }
+        }
+        gaussian_normalization(sigma_theta, sigma_phi).0 * z / (n_theta * n_phi)
+    }
+
+    #[test]
+    fn gaussian_reflection_is_energy_conserving() {
+        for (sigma_theta, sigma_phi) in [(0.3, 0.4), (0.6, 0.5), (0.2, 0.3), (1.2, 2.0)] {
+            let energy = gaussian_energy(sigma_theta, sigma_phi);
+            assert!(
+                (energy - 1.0).abs() < 1e-2,
+                "高斯反射能量 {energy} 偏离 1"
+            );
+        }
+    }
+
+    /// 参数图单个通道的能量：`∫ factor/norm · g · cosθ sinθ dω = 1`（再乘反射强度）。
+    fn mapped_channel_energy(sigma_theta: f32, sigma_phi: f32, reflectance: f32) -> f32 {
+        let (factor, norm) = gaussian_normalization(sigma_theta, sigma_phi);
+        let gaussian = |value: f32, sigma: f32| (-value * value / (2.0 * sigma * sigma)).exp();
+        let wrap = |angle: f32| {
+            (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        };
+        const STEPS: usize = 1024;
+        let dtheta = std::f32::consts::FRAC_PI_2 / STEPS as f32;
+        let dphi = std::f32::consts::TAU / STEPS as f32;
+        let mut integral = 0.0_f32;
+        for i in 0..STEPS {
+            let theta = (i as f32 + 0.5) * dtheta;
+            let gt = gaussian(theta, sigma_theta);
+            for j in 0..STEPS {
+                let phi = (j as f32 + 0.5) * dphi;
+                let gp = gaussian(wrap(phi), sigma_phi);
+                integral += gt * gp * theta.cos() * theta.sin() * dtheta * dphi;
+            }
+        }
+        reflectance * factor * integral / norm
+    }
+
+    #[test]
+    fn mapped_reflection_channels_are_energy_conserving() {
+        for (sigma_theta, sigma_phi, reflectance) in [
+            (0.3, 0.4, 0.2),
+            (0.6, 0.5, 0.4),
+            (0.25, 0.8, 0.6),
+            (1.2, 2.0, 1.0),
+        ] {
+            let energy = mapped_channel_energy(sigma_theta, sigma_phi, reflectance);
+            assert!(
+                (energy - reflectance).abs() < 1e-2,
+                "参数图通道能量 {energy} 偏离 {reflectance}"
+            );
+        }
     }
 }

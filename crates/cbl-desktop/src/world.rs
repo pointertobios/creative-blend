@@ -4,28 +4,36 @@ mod bvh;
 mod model;
 
 use std::{
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
-    },
-    time::Duration,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
-use winit::{event_loop::EventLoopProxy, window::Window};
+use tokio::{runtime::Runtime, sync::mpsc::UnboundedReceiver, task::JoinHandle};
+use wgpu::{Backend, Device, Queue};
+use winit::event_loop::EventLoopProxy;
 
 use crate::{
     camera::Camera,
-    gui::GuiLayer,
     profile::profile_scope,
-    renderer::{Renderer, UserEvent},
+    renderer::{
+        UserEvent,
+        path_tracer::{
+            LatestFrame, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
+            NORMAL_MODE_VERTEX_SMOOTH, NO_TEXTURE, PathTracer, PathTracingSettings,
+            REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP,
+            REFLECTION_MODE_SPECULAR, SceneTextures, TraceFrame, TraceMaterial, TraceTriangle,
+            gaussian_normalization,
+        },
+    },
 };
-
-use crate::renderer::path_tracer::{PathTracingSettings, TraceTriangle};
 #[cfg(test)]
 use model::EnvelopeModel;
-pub(crate) use model::{MeshModel, Model, Transform};
+pub(crate) use model::{
+    MeshModel, Model, NormalInterpolation, NormalSource, Reflection, ReflectionSource, Surface,
+    Texture, Transform,
+};
 
 use bvh::Aabb;
 pub(crate) use bvh::{NodeKind, Sbvh};
@@ -93,6 +101,8 @@ struct World {
 struct WorldGeometry {
     revision: Option<u64>,
     triangles: Arc<[TraceTriangle]>,
+    materials: Arc<[TraceMaterial]>,
+    textures: Arc<SceneTextures>,
     bvh: Arc<Sbvh>,
 }
 
@@ -101,6 +111,8 @@ impl Default for WorldGeometry {
         Self {
             revision: None,
             triangles: Arc::from(Vec::new()),
+            materials: Arc::from(Vec::new()),
+            textures: Arc::default(),
             bvh: Arc::default(),
         }
     }
@@ -189,49 +201,177 @@ impl World {
         instances
     }
 
-    fn trace_triangles(&self) -> Vec<TraceTriangle> {
+    /// 把网格实体展开成世界空间三角形、逐三角形材质与全局贴图缓冲。
+    fn build_geometry(&self) -> WorldGeometryData {
         let instances = profile_scope!("world.mesh_instances", { self.mesh_instances() });
-        instances
-            .into_iter()
-            .flat_map(|(id, transform)| {
-                let entity = &self.entities[id.index()];
-                let Model::Mesh(mesh) = &entity.model else {
-                    return Vec::new();
+        let mut data = WorldGeometryData::default();
+        for (id, transform) in instances {
+            let entity = &self.entities[id.index()];
+            let Model::Mesh(mesh) = &entity.model else {
+                continue;
+            };
+            let normal_matrix = glam::Mat3::from_mat4(transform.inverse().transpose());
+            let (normal_mode, normal_texture) = match &mesh.surface.normals {
+                NormalSource::Flat => (NORMAL_MODE_FLAT, NO_TEXTURE),
+                NormalSource::Vertex { interpolation } => (
+                    match interpolation {
+                        NormalInterpolation::Smooth => NORMAL_MODE_VERTEX_SMOOTH,
+                        NormalInterpolation::Flat => NORMAL_MODE_VERTEX_FLAT,
+                    },
+                    NO_TEXTURE,
+                ),
+                NormalSource::Map(texture) => {
+                    (NORMAL_MODE_MAP, data.textures.push_normal_map(texture))
+                }
+            };
+            let reflection_map = match &mesh.surface.reflections {
+                ReflectionSource::Map { channels } => Some(channels.each_ref().map(|channel| {
+                    data.textures.push_reflection_map(&channel.texture)
+                })),
+                _ => None,
+            };
+            for (triangle_index, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+                let position = |index: u32| {
+                    transform.transform_point3(glam::Vec3::from_array(
+                        mesh.vertices[index as usize].position,
+                    ))
                 };
-                mesh.indices
-                    .chunks_exact(3)
-                    .map(|indices| {
-                        let position = |index: u32| {
-                            transform.transform_point3(glam::Vec3::from_array(
-                                mesh.vertices[index as usize].position,
-                            ))
-                        };
-                        TraceTriangle::new(
-                            position(indices[0]),
-                            position(indices[1]),
-                            position(indices[2]),
-                            glam::Vec3::from_array(mesh.albedo),
-                        )
-                    })
-                    .collect()
-            })
-            .collect()
+                let normal = |index: u32| {
+                    (normal_matrix
+                        * glam::Vec3::from_array(mesh.vertices[index as usize].normal))
+                    .normalize_or_zero()
+                };
+                let uv = |index: u32| {
+                    glam::Vec2::from_array(mesh.vertices[index as usize].uv)
+                };
+                let material = material_for(
+                    &mesh.surface.reflections,
+                    triangle_index,
+                    reflection_map,
+                    normal_mode,
+                    normal_texture,
+                );
+                let material_index = u32::try_from(data.materials.len())
+                    .expect("材质数量超过 u32::MAX");
+                data.materials.push(material);
+                data.triangles.push(TraceTriangle::new(
+                    [position(indices[0]), position(indices[1]), position(indices[2])],
+                    [normal(indices[0]), normal(indices[1]), normal(indices[2])],
+                    [uv(indices[0]), uv(indices[1]), uv(indices[2])],
+                    material_index,
+                ));
+            }
+        }
+        data
     }
 
-    /// 返回与世界修订号匹配的三角形集合和 S-BVH；修订号未变时复用上次结果。
+    /// 返回与世界修订号匹配的几何；修订号未变时复用上次结果。
     fn geometry(&mut self) -> &WorldGeometry {
         if self.cached_geometry.revision != Some(self.revision) {
-            let triangles = profile_scope!("world.trace_triangles", { self.trace_triangles() });
+            let data = profile_scope!("world.build_geometry", { self.build_geometry() });
             let bvh = profile_scope!("world.build_bvh", {
-                Sbvh::build(triangles.iter().map(triangle_bounds))
+                Sbvh::build(data.triangles.iter().map(triangle_bounds))
             });
             self.cached_geometry = WorldGeometry {
                 revision: Some(self.revision),
-                triangles: Arc::from(triangles),
+                triangles: Arc::from(data.triangles),
+                materials: Arc::from(data.materials),
+                textures: Arc::new(data.textures),
                 bvh: Arc::new(bvh),
             };
         }
         &self.cached_geometry
+    }
+}
+
+#[derive(Default)]
+struct WorldGeometryData {
+    triangles: Vec<TraceTriangle>,
+    materials: Vec<TraceMaterial>,
+    textures: SceneTextures,
+}
+
+/// 按实体反射来源为某个三角形生成材质；`reflection_map` 是实体级参数图索引。
+fn material_for(
+    reflections: &ReflectionSource,
+    triangle_index: usize,
+    reflection_map: Option<[u32; 3]>,
+    normal_mode: u32,
+    normal_texture: u32,
+) -> TraceMaterial {
+    let reflection = match reflections {
+        ReflectionSource::Uniform(reflection) => reflection,
+        ReflectionSource::Groups {
+            functions,
+            triangle_ids,
+        } => triangle_ids
+            .get(triangle_index)
+            .and_then(|id| functions.get(*id as usize))
+            .unwrap_or(&Reflection::Diffuse {
+                reflectance: [0.0; 3],
+            }),
+        ReflectionSource::Map { channels } => {
+            let texture = reflection_map.expect("参数图在实体展开时已上传");
+            let reflectance = channels.each_ref().map(|channel| channel.reflectance.clamp(0.0, 1.0));
+            return TraceMaterial {
+                normals: [normal_mode, normal_texture, 0, 0],
+                reflection: [REFLECTION_MODE_MAP, texture[0], texture[1], texture[2]],
+                reflectance: [reflectance[0], reflectance[1], reflectance[2], 0.0],
+                gaussian: [0.0; 4],
+                weight_scale: [0.0; 4],
+            };
+        }
+    };
+    trace_material(reflection, normal_mode, normal_texture)
+}
+
+fn trace_material(reflection: &Reflection, normal_mode: u32, normal_texture: u32) -> TraceMaterial {
+    let normals = [normal_mode, normal_texture, 0, 0];
+    let reflectance = |values: &[f32; 3]| {
+        [
+            values[0].clamp(0.0, 1.0),
+            values[1].clamp(0.0, 1.0),
+            values[2].clamp(0.0, 1.0),
+            0.0,
+        ]
+    };
+    match reflection {
+        Reflection::Diffuse {
+            reflectance: values,
+        } => TraceMaterial {
+            normals,
+            reflection: [REFLECTION_MODE_DIFFUSE, NO_TEXTURE, 0, 0],
+            reflectance: reflectance(values),
+            gaussian: [0.0; 4],
+            weight_scale: [0.0; 4],
+        },
+        Reflection::Specular {
+            reflectance: values,
+        } => TraceMaterial {
+            normals,
+            reflection: [REFLECTION_MODE_SPECULAR, NO_TEXTURE, 0, 0],
+            reflectance: reflectance(values),
+            gaussian: [0.0; 4],
+            weight_scale: [0.0; 4],
+        },
+        Reflection::Gaussian {
+            sigma,
+            reflectance: values,
+        } => {
+            let sigma_theta = sigma[0].max(1.0e-3);
+            TraceMaterial {
+                normals,
+                reflection: [REFLECTION_MODE_GAUSSIAN, NO_TEXTURE, 0, 0],
+                reflectance: reflectance(values),
+                gaussian: [sigma_theta, sigma[1].max(1.0e-3), 0.0, 0.0],
+                weight_scale: [
+                    gaussian_normalization(sigma_theta, sigma[1].max(1.0e-3)).0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            }
+        }
     }
 }
 
@@ -278,156 +418,222 @@ pub(crate) enum WorldCommand {
     },
     SetPlayMode(bool),
     ClearMovement,
+    Stop,
 }
 
-#[derive(Default)]
-pub(crate) struct WorldEffects {
-    pub camera_lens_changed: bool,
-    pub camera_build_changed: bool,
+/// 主线程读取、世界任务写入的视角快照：相机与窗口尺寸。
+pub(crate) struct ViewState {
+    pub camera: Camera,
+    pub width: u32,
+    pub height: u32,
 }
 
-pub(crate) struct WorldLayer {
-    camera: Camera,
-    world: World,
-    renderer: Option<Renderer>,
-    command_receiver: Receiver<WorldCommand>,
-    play_movement: PlayMovement,
-    play_mode: bool,
-}
-
-impl WorldLayer {
-    /// Creates the world layer and the sender used by the window application.
-    pub fn new() -> (Self, Sender<WorldCommand>) {
-        let (command_sender, command_receiver) = mpsc::channel();
-        (
-            Self {
-                camera: Camera::default(),
-                world: World::default(),
-                renderer: None,
-                command_receiver,
-                play_movement: PlayMovement::default(),
-                play_mode: false,
-            },
-            command_sender,
-        )
-    }
-
-    pub fn camera(&self) -> &Camera {
-        &self.camera
-    }
-
-    pub fn camera_mut(&mut self) -> &mut Camera {
-        &mut self.camera
-    }
-
-    pub fn initialize_renderer(
-        &mut self,
-        window: std::sync::Arc<Window>,
-        event_loop_proxy: EventLoopProxy<UserEvent>,
-    ) {
-        self.renderer = Some(Renderer::new(window, event_loop_proxy));
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.camera.resize(width, height);
-        if let Some(renderer) = &mut self.renderer {
-            renderer.resize(width, height);
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            camera: Camera::default(),
+            width: 0,
+            height: 0,
         }
     }
+}
 
-    pub fn render(&mut self, gui: Option<&GuiLayer>, settings: PathTracingSettings) {
-        if let Some(renderer) = &mut self.renderer {
-            let revision = self.world.revision;
-            let light = self.world.light;
-            let geometry = profile_scope!("world.geometry", { self.world.geometry() });
-            profile_scope!("renderer.update_trace", {
-                renderer.update_trace(
-                    &self.camera,
-                    revision,
-                    geometry.triangles.clone(),
-                    geometry.bvh.clone(),
-                    light,
-                    settings,
-                );
-            });
-            profile_scope!("renderer.render", {
-                renderer.render(gui);
-            });
+pub(crate) type SharedView = Arc<RwLock<ViewState>>;
+
+/// 单个世界 tick 的最大时长，避免长时间停顿后相机一次走完剩余路程。
+const MAX_WORLD_TICK: Duration = Duration::from_millis(50);
+/// 尚无有效窗口尺寸时世界循环的休眠间隔，避免空转。
+const IDLE_SLEEP: Duration = Duration::from_millis(16);
+
+/// 启动后台世界任务所需的共享资源与初始命令。
+pub(crate) struct WorldTaskSetup {
+    pub device: Arc<Device>,
+    pub queue: Arc<Queue>,
+    pub backend: Backend,
+    pub view: SharedView,
+    pub settings: Arc<RwLock<PathTracingSettings>>,
+    pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
+    pub event_loop_proxy: EventLoopProxy<UserEvent>,
+    pub initial_commands: Vec<WorldCommand>,
+}
+
+/// 在 tokio runtime 上启动世界主循环，返回其任务句柄。
+pub(crate) fn spawn_world_task(
+    runtime: &Runtime,
+    setup: WorldTaskSetup,
+    commands: UnboundedReceiver<WorldCommand>,
+) -> JoinHandle<()> {
+    runtime.spawn(world_loop(setup, commands))
+}
+
+/// 世界主循环：每个 tick 把路径追踪交给 `spawn_blocking`，等待期间处理命令并推进相机，
+/// 帧完成后再请求重绘。路径追踪之外的所有世界逻辑都由它驱动。
+async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<WorldCommand>) {
+    let WorldTaskSetup {
+        device,
+        queue,
+        backend,
+        view,
+        settings,
+        latest_frame,
+        event_loop_proxy,
+        initial_commands,
+    } = setup;
+    let mut world = World::default();
+    let mut play = PlayMovement::default();
+    let mut play_mode = false;
+    for command in initial_commands {
+        if apply_command(&mut world, &view, &mut play, &mut play_mode, command) {
+            return;
         }
     }
+    let tracer = Arc::new(Mutex::new(PathTracer::new(device, queue, backend)));
+    let mut last_tick = Instant::now();
 
-    pub fn render_fps(&self) -> Option<f32> {
-        self.renderer.as_ref().and_then(Renderer::render_fps)
-    }
+    loop {
+        let trace_settings = *settings.read().unwrap();
+        let frame = build_trace_frame(&mut world, &view, trace_settings);
+        let join = frame.map(|frame| {
+            let tracer = tracer.clone();
+            let latest_frame = latest_frame.clone();
+            tokio::task::spawn_blocking(move || {
+                tracer.lock().unwrap().render_frame(frame, &latest_frame)
+            })
+        });
 
-    pub fn is_animating(&self) -> bool {
-        self.camera.is_animating()
-    }
-
-    pub fn has_movement_input(&self) -> bool {
-        self.play_movement.has_input()
-    }
-
-    /// Applies all commands currently waiting in the world command channel.
-    pub fn process_commands(&mut self) -> WorldEffects {
-        let mut effects = WorldEffects::default();
-        while let Ok(command) = self.command_receiver.try_recv() {
-            match command {
-                WorldCommand::CreateEntity {
-                    parent,
-                    model,
-                    transform,
-                } => {
-                    if let Err(parent) = self.world.add_entity(parent, model, transform) {
-                        log::error!("无法创建实体：父实体索引 {} 不存在", parent.0);
-                    }
-                }
-                WorldCommand::RotateCamera { delta: [dx, dy] } => {
-                    self.camera.rotate(dx, dy);
-                }
-                WorldCommand::PanCamera {
-                    delta: [dx, dy],
-                    viewport_height,
-                } => self.camera.pan(dx, dy, viewport_height),
-                WorldCommand::MoveCameraForward { steps } => self.camera.move_forward(steps),
-                WorldCommand::AdjustVerticalFov { steps } => {
-                    self.camera.adjust_fov(steps);
-                    effects.camera_lens_changed |= steps != 0.0;
-                }
-                WorldCommand::AdjustBuildMoveDistance { steps } => {
-                    self.camera.adjust_build_move_distance(steps);
-                    effects.camera_build_changed |= steps != 0.0;
-                }
-                WorldCommand::SetMovement { direction, active } => {
-                    self.play_movement.set_direction(direction, active);
-                }
-                WorldCommand::SetPlayMode(play_mode) => {
-                    self.play_mode = play_mode;
-                    if play_mode {
-                        self.play_movement.clear();
-                    }
-                }
-                WorldCommand::ClearMovement => {
-                    self.play_movement.clear();
-                    self.camera.stop_play_movement();
-                }
+        // 路径追踪在阻塞线程上运行；这里处理与本次追踪无关的世界任务。
+        let now = Instant::now();
+        let dt = now
+            .duration_since(last_tick)
+            .min(MAX_WORLD_TICK)
+            .as_secs_f32();
+        last_tick = now;
+        let mut stop = false;
+        while let Ok(command) = commands.try_recv() {
+            if apply_command(&mut world, &view, &mut play, &mut play_mode, command) {
+                stop = true;
+                break;
             }
         }
-        effects
-    }
+        advance_camera(&view, dt, play_mode, &play);
 
-    pub fn update(&mut self, elapsed: Duration) {
-        let dt = elapsed.as_secs_f32();
-        profile_scope!("world.camera_update", {
-            self.camera.update(dt);
-        });
-        if self.play_mode {
-            profile_scope!("world.play_movement", {
-                let direction = self.play_movement.direction(self.camera.direction());
-                self.camera.update_play_movement(dt, direction);
-            });
+        let keep_going = match join {
+            Some(join) => join.await.unwrap_or(false),
+            None => {
+                tokio::time::sleep(IDLE_SLEEP).await;
+                true
+            }
+        };
+        if !keep_going {
+            stop = true;
+        }
+        let _ = event_loop_proxy.send_event(UserEvent::RequestRedraw);
+        if stop {
+            break;
         }
     }
+}
+
+/// 应用一条世界命令；返回 `true` 表示收到停止请求。
+fn apply_command(
+    world: &mut World,
+    view: &SharedView,
+    play: &mut PlayMovement,
+    play_mode: &mut bool,
+    command: WorldCommand,
+) -> bool {
+    match command {
+        WorldCommand::Stop => return true,
+        WorldCommand::CreateEntity {
+            parent,
+            model,
+            transform,
+        } => {
+            if let Err(parent) = world.add_entity(parent, model, transform) {
+                log::error!("无法创建实体：父实体索引 {} 不存在", parent.0);
+            }
+        }
+        WorldCommand::RotateCamera { delta: [dx, dy] } => {
+            view.write().unwrap().camera.rotate(dx, dy);
+        }
+        WorldCommand::PanCamera {
+            delta: [dx, dy],
+            viewport_height,
+        } => {
+            view.write().unwrap().camera.pan(dx, dy, viewport_height);
+        }
+        WorldCommand::MoveCameraForward { steps } => {
+            view.write().unwrap().camera.move_forward(steps);
+        }
+        WorldCommand::AdjustVerticalFov { steps } => {
+            view.write().unwrap().camera.adjust_fov(steps);
+        }
+        WorldCommand::AdjustBuildMoveDistance { steps } => {
+            view.write()
+                .unwrap()
+                .camera
+                .adjust_build_move_distance(steps);
+        }
+        WorldCommand::SetMovement { direction, active } => play.set_direction(direction, active),
+        WorldCommand::SetPlayMode(mode) => {
+            *play_mode = mode;
+            if mode {
+                play.clear();
+            }
+        }
+        WorldCommand::ClearMovement => {
+            play.clear();
+            view.write().unwrap().camera.stop_play_movement();
+        }
+    }
+    false
+}
+
+fn advance_camera(view: &SharedView, dt: f32, play_mode: bool, play: &PlayMovement) {
+    profile_scope!("world.camera_update", {
+        let mut view = view.write().unwrap();
+        view.camera.update(dt);
+        if play_mode {
+            let direction = play.direction(view.camera.direction());
+            view.camera.update_play_movement(dt, direction);
+        }
+    });
+}
+
+fn build_trace_frame(
+    world: &mut World,
+    view: &SharedView,
+    settings: PathTracingSettings,
+) -> Option<TraceFrame> {
+    let (width, height, view_projection, camera_position) = {
+        let view = view.read().unwrap();
+        if view.width == 0 || view.height == 0 {
+            return None;
+        }
+        (
+            view.width,
+            view.height,
+            view.camera
+                .view_projection(view.width as f32 / view.height as f32),
+            view.camera.position(),
+        )
+    };
+    let revision = world.revision;
+    let light = world.light;
+    let geometry = profile_scope!("world.geometry", { world.geometry() });
+    Some(TraceFrame {
+        width,
+        height,
+        world_revision: revision,
+        view_projection,
+        camera_position,
+        triangles: geometry.triangles.clone(),
+        materials: geometry.materials.clone(),
+        textures: geometry.textures.clone(),
+        bvh: geometry.bvh.clone(),
+        light,
+        settings,
+    })
 }
 
 #[derive(Default)]
@@ -463,10 +669,6 @@ impl PlayMovement {
         direction.normalize_or_zero()
     }
 
-    fn has_input(&self) -> bool {
-        self.forward || self.backward || self.left || self.right || self.up || self.down
-    }
-
     fn clear(&mut self) {
         *self = Self::default();
     }
@@ -474,79 +676,122 @@ impl PlayMovement {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{model::GaussianChannel, *};
 
-    #[test]
-    fn camera_motion_commands_apply_semantic_operations() {
-        let (mut world, sender) = WorldLayer::new();
-        let initial_view = world.camera().view();
-
-        sender
-            .send(WorldCommand::RotateCamera { delta: [3.0, 2.0] })
-            .unwrap();
-        sender
-            .send(WorldCommand::PanCamera {
-                delta: [4.0, 2.0],
-                viewport_height: 800.0,
-            })
-            .unwrap();
-        sender
-            .send(WorldCommand::MoveCameraForward { steps: 1.0 })
-            .unwrap();
-        world.process_commands();
-        world.update(Duration::from_millis(100));
-
-        assert_ne!(world.camera().view(), initial_view);
+    fn shared_view() -> SharedView {
+        Arc::new(RwLock::new(ViewState::default()))
     }
 
     #[test]
-    fn lens_and_build_commands_report_persistable_changes() {
-        let (mut world, sender) = WorldLayer::new();
-        let initial_distance = world.camera().build_move_distance();
-        let initial_fovb = world.camera().fovb();
-        sender
-            .send(WorldCommand::AdjustBuildMoveDistance { steps: 1.0 })
-            .unwrap();
-        sender
-            .send(WorldCommand::AdjustVerticalFov { steps: 1.0 })
-            .unwrap();
+    fn camera_motion_commands_apply_semantic_operations() {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        let initial_view = view.read().unwrap().camera.view();
 
-        let effects = world.process_commands();
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::RotateCamera { delta: [3.0, 2.0] },
+        );
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::PanCamera {
+                delta: [4.0, 2.0],
+                viewport_height: 800.0,
+            },
+        );
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::MoveCameraForward { steps: 1.0 },
+        );
+        advance_camera(&view, 0.1, play_mode, &play);
 
-        assert!(effects.camera_build_changed);
-        assert!(effects.camera_lens_changed);
-        assert!((world.camera().build_move_distance() - initial_distance - 0.01).abs() < 1e-6);
-        assert_eq!(world.camera().fovb(), initial_fovb);
-        world.update(Duration::from_secs(1));
-        assert!(world.camera().fovb() > initial_fovb);
+        assert_ne!(view.read().unwrap().camera.view(), initial_view);
+    }
+
+    #[test]
+    fn lens_and_build_commands_change_camera_settings() {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        let (initial_distance, initial_fovb) = {
+            let view = view.read().unwrap();
+            (view.camera.build_move_distance(), view.camera.fovb())
+        };
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::AdjustBuildMoveDistance { steps: 1.0 },
+        );
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::AdjustVerticalFov { steps: 1.0 },
+        );
+
+        {
+            let view = view.read().unwrap();
+            assert!((view.camera.build_move_distance() - initial_distance - 0.01).abs() < 1e-6);
+            assert_eq!(view.camera.fovb(), initial_fovb);
+        }
+        advance_camera(&view, 1.0, false, &play);
+        assert!(view.read().unwrap().camera.fovb() > initial_fovb);
     }
 
     #[test]
     fn play_movement_is_camera_relative_and_diagonals_are_normalized() {
-        let (mut world, sender) = WorldLayer::new();
-        sender.send(WorldCommand::SetPlayMode(true)).unwrap();
-        sender
-            .send(WorldCommand::SetMovement {
-                direction: MovementDirection::Forward,
-                active: true,
-            })
-            .unwrap();
-        sender
-            .send(WorldCommand::SetMovement {
-                direction: MovementDirection::Right,
-                active: true,
-            })
-            .unwrap();
-        world.process_commands();
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::SetPlayMode(true),
+        );
+        for direction in [MovementDirection::Forward, MovementDirection::Right] {
+            apply_command(
+                &mut world,
+                &view,
+                &mut play,
+                &mut play_mode,
+                WorldCommand::SetMovement {
+                    direction,
+                    active: true,
+                },
+            );
+        }
 
-        let direction = world.play_movement.direction(glam::Vec3::NEG_Z);
+        let direction = play.direction(glam::Vec3::NEG_Z);
         assert!((direction.length() - 1.0).abs() < 1e-6);
         assert!(direction.x > 0.0);
         assert!(direction.z < 0.0);
 
-        sender.send(WorldCommand::ClearMovement).unwrap();
-        world.process_commands();
-        assert!(!world.has_movement_input());
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::ClearMovement,
+        );
+        assert_eq!(play.direction(glam::Vec3::NEG_Z), glam::Vec3::ZERO);
     }
 
     #[test]
@@ -596,19 +841,24 @@ mod tests {
 
     #[test]
     fn create_entity_commands_add_entities_to_the_world() {
-        let (mut world, sender) = WorldLayer::new();
-        sender
-            .send(WorldCommand::CreateEntity {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::CreateEntity {
                 parent: None,
                 model: Model::Mesh(MeshModel::unit_cube()),
                 transform: Transform::default(),
-            })
-            .unwrap();
+            },
+        );
 
-        world.process_commands();
-
-        assert_eq!(world.world.entities.len(), 1);
-        assert_eq!(world.world.mesh_instances().len(), 1);
+        assert_eq!(world.entities.len(), 1);
+        assert_eq!(world.mesh_instances().len(), 1);
     }
 
     #[test]
@@ -679,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_triangles_include_world_transforms_and_surface_color() {
+    fn build_geometry_includes_world_transforms_and_materials() {
         let mut world = World::default();
         world
             .add_entity(
@@ -692,13 +942,15 @@ mod tests {
             )
             .unwrap();
 
-        let triangles = world.trace_triangles();
+        let geometry = world.build_geometry();
 
-        assert_eq!(triangles.len(), 12);
-        assert_eq!(triangles[0].albedo, [0.85, 0.55, 0.35, 1.0]);
-        assert_eq!(triangles[0].a[0], 2.5);
-        assert_eq!(triangles[0].a[1], 2.5);
-        assert_eq!(triangles[0].a[2], 3.5);
+        assert_eq!(geometry.triangles.len(), 12);
+        assert_eq!(geometry.materials.len(), 12);
+        assert_eq!(geometry.materials[0].reflection[0], REFLECTION_MODE_DIFFUSE);
+        assert_eq!(geometry.materials[0].reflectance, [0.85, 0.55, 0.35, 0.0]);
+        assert_eq!(geometry.triangles[0].a[0], 2.5);
+        assert_eq!(geometry.triangles[0].a[1], 2.5);
+        assert_eq!(geometry.triangles[0].a[2], 3.5);
     }
 
     #[test]
@@ -723,5 +975,59 @@ mod tests {
                 .iter()
                 .all(|index| (*index as usize) < geometry.triangles.len())
         );
+    }
+
+    fn solid_texture(width: u32, height: u32, rgba: [u8; 4]) -> Texture {
+        let pixels = rgba
+            .iter()
+            .copied()
+            .cycle()
+            .take(width as usize * height as usize * 4)
+            .collect();
+        Texture {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn surface_maps_upload_once_per_entity_and_reach_every_material() {
+        let mut cube = MeshModel::unit_cube();
+        cube.surface = Surface {
+            normals: NormalSource::Map(solid_texture(2, 2, [128, 128, 255, 0])),
+            reflections: ReflectionSource::Map {
+                channels: Box::new([
+                    GaussianChannel {
+                        texture: solid_texture(2, 2, [64, 0, 128, 255]),
+                        reflectance: 0.2,
+                    },
+                    GaussianChannel {
+                        texture: solid_texture(2, 2, [96, 32, 160, 0]),
+                        reflectance: 0.4,
+                    },
+                    GaussianChannel {
+                        texture: solid_texture(2, 2, [32, 64, 192, 0]),
+                        reflectance: 0.6,
+                    },
+                ]),
+            },
+        };
+        let mut world = World::default();
+        world
+            .add_entity(None, Model::Mesh(cube), Transform::default())
+            .unwrap();
+
+        let geometry = world.build_geometry();
+
+        assert_eq!(geometry.textures.infos.len(), 4);
+        assert_eq!(geometry.textures.pixels.len(), 4 * 4);
+        assert_eq!(geometry.textures.weights.len(), 4 * 4 * 2);
+        assert_eq!(geometry.materials.len(), 12);
+        for material in &geometry.materials {
+            assert_eq!(material.normals, [NORMAL_MODE_MAP, 0, 0, 0]);
+            assert_eq!(material.reflection, [REFLECTION_MODE_MAP, 1, 2, 3]);
+            assert_eq!(material.reflectance, [0.2, 0.4, 0.6, 0.0]);
+        }
     }
 }

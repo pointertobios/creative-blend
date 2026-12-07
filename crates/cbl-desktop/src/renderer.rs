@@ -1,13 +1,13 @@
-//! wgpu rendering resources for asynchronous path tracing and presentation.
+//! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
 
 mod gpu_timer;
 mod gui;
 pub(crate) mod path_tracer;
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use wgpu::{
-    BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState, Buffer,
+    Backend, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState, Buffer,
     BufferBindingType, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
     CurrentSurfaceTexture, Device, DeviceDescriptor, Features, FragmentState, Instance, LoadOp,
     Operations, PipelineCompilationOptions, PipelineLayoutDescriptor, PowerPreference, PresentMode,
@@ -15,22 +15,17 @@ use wgpu::{
     RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
     ShaderStages, StoreOp, Surface, SurfaceConfiguration, VertexState, util::DeviceExt,
 };
-use winit::{event_loop::EventLoopProxy, window::Window};
+use winit::window::Window;
 
 use crate::{
-    camera::Camera,
     gui::GuiLayer,
     profile::profile_scope,
-    renderer::{
-        gpu_timer::GpuProfiler,
-        path_tracer::{LatestFrame, PathTracer, PathTracingSettings, TraceScene, TraceTriangle},
-    },
-    world::{DirectionalLight, Sbvh},
+    renderer::{gpu_timer::GpuProfiler, path_tracer::LatestFrame},
 };
 
-/// 后台路径追踪线程发往事件循环的用户事件。
+/// 后台世界任务发往事件循环的用户事件。
 ///
-/// 计算线程用事件循环代理请求重绘，而不是直接持有窗口，从而保证窗口始终在
+/// 世界任务用事件循环代理请求重绘，而不是直接持有窗口，从而保证窗口始终在
 /// 事件循环线程上销毁。
 pub(crate) enum UserEvent {
     RequestRedraw,
@@ -52,7 +47,7 @@ struct ScreenUniform {
     size: [u32; 4],
 }
 
-pub struct Renderer {
+pub struct Presenter {
     surface: Surface<'static>,
     device: Arc<Device>,
     queue: Arc<Queue>,
@@ -60,20 +55,23 @@ pub struct Renderer {
     pipeline: RenderPipeline,
     bind_group_layout: BindGroupLayout,
     screen_buffer: Buffer,
-    path_tracer: PathTracer,
     gui_renderer: gui::GuiRenderer,
     gpu_profiler: GpuProfiler,
+    latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     /// 呈现绑定组按像素/频率缓冲缓存；两套历史缓冲交替使用，因此保留少量条目。
     present_cache: Vec<(Arc<Buffer>, Arc<Buffer>, BindGroup)>,
 }
 
-impl Renderer {
-    /// 为窗口创建表面、路径追踪器与显示管线。
+impl Presenter {
+    /// 为窗口创建表面与显示管线，并把共享设备/队列交给调用方用于后台路径追踪。
     ///
     /// # Panics
     ///
     /// 窗口无法作为渲染目标、系统没有可用的图形适配器，或设备创建失败时 panic。
-    pub fn new(window: Arc<Window>, event_loop_proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(
+        window: Arc<Window>,
+        latest_frame: Arc<RwLock<Option<LatestFrame>>>,
+    ) -> (Self, Arc<Device>, Arc<Queue>, Backend) {
         let size = window.inner_size();
         let instance = Instance::default();
         let surface = instance
@@ -103,6 +101,13 @@ impl Renderer {
             pollster::block_on(adapter.request_device(&DeviceDescriptor {
                 label: Some("cbl"),
                 required_features,
+                required_limits: {
+                    // 路径追踪一次绑定 12 个存储缓冲，超过 WebGPU 默认的 8 个。
+                    let mut limits = wgpu::Limits::default();
+                    limits.max_storage_buffers_per_shader_stage =
+                        adapter.limits().max_storage_buffers_per_shader_stage.max(12);
+                    limits
+                },
                 ..Default::default()
             }))
             .expect("无法创建图形设备")
@@ -198,9 +203,6 @@ impl Renderer {
             contents: bytemuck::bytes_of(&screen_uniform(config.width, config.height)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let path_tracer = profile_scope!("renderer.init.path_tracer", {
-            PathTracer::new(device.clone(), queue.clone(), event_loop_proxy, backend)
-        });
         let gui_renderer = profile_scope!("renderer.init.gui", {
             gui::GuiRenderer::new(&device, config.format, config.width, config.height)
         });
@@ -208,19 +210,24 @@ impl Renderer {
             GpuProfiler::new(&device, &queue, GPU_REGIONS, backend, "wgpu present")
         });
 
-        Self {
-            surface,
+        (
+            Self {
+                surface,
+                device: device.clone(),
+                queue: queue.clone(),
+                config,
+                pipeline,
+                bind_group_layout,
+                screen_buffer,
+                gui_renderer,
+                gpu_profiler,
+                latest_frame,
+                present_cache: Vec::new(),
+            },
             device,
             queue,
-            config,
-            pipeline,
-            bind_group_layout,
-            screen_buffer,
-            path_tracer,
-            gui_renderer,
-            gpu_profiler,
-            present_cache: Vec::new(),
-        }
+            backend,
+        )
     }
 
     /// 跟随窗口尺寸重建表面配置；宽或高为 0（最小化）时忽略。
@@ -239,35 +246,6 @@ impl Renderer {
                 bytemuck::bytes_of(&screen_uniform(width, height)),
             );
         });
-    }
-
-    pub fn update_trace(
-        &mut self,
-        camera: &Camera,
-        world_revision: u64,
-        triangles: Arc<[TraceTriangle]>,
-        bvh: Arc<Sbvh>,
-        light: DirectionalLight,
-        settings: PathTracingSettings,
-    ) {
-        profile_scope!("renderer.update_trace", {
-            self.path_tracer.update(
-                camera,
-                TraceScene {
-                    width: self.config.width,
-                    height: self.config.height,
-                    world_revision,
-                    triangles,
-                    bvh,
-                    light,
-                    settings,
-                },
-            );
-        });
-    }
-
-    pub fn render_fps(&self) -> Option<f32> {
-        self.path_tracer.fps()
     }
 
     /// 显示最近一次已提交的路径追踪结果，不等待计算任务完成。
@@ -292,7 +270,18 @@ impl Renderer {
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
         });
-        let path_frame = self.path_tracer.latest_frame();
+        let path_frame = self
+            .latest_frame
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|frame| LatestFrame {
+                pixels: frame.pixels.clone(),
+                spatial_frequency: frame.spatial_frequency.clone(),
+                width: frame.width,
+                height: frame.height,
+                fps: frame.fps,
+            });
         let bind_group = profile_scope!("renderer.present_bind_group", {
             path_frame
                 .as_ref()

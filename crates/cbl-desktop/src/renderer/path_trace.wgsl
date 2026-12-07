@@ -15,13 +15,38 @@ struct Light {
 };
 
 struct Triangle {
-    /// `xyz` 是第一个顶点，`w` 是几何法线的 x 分量。
+    /// `xyz` 是第一个顶点。
     a: vec4<f32>,
-    /// `xyz` 是从 `a` 出发的第一条边，`w` 是几何法线的 y 分量。
-    b: vec4<f32>,
-    /// `xyz` 是从 `a` 出发的第二条边，`w` 是几何法线的 z 分量。
-    c: vec4<f32>,
-    albedo: vec4<f32>,
+    /// `xyz` 是从 `a` 出发的第一条边。
+    edge1: vec4<f32>,
+    /// `xyz` 是从 `a` 出发的第二条边。
+    edge2: vec4<f32>,
+    normal_a: vec4<f32>,
+    normal_b: vec4<f32>,
+    normal_c: vec4<f32>,
+    uv_a: vec4<f32>,
+    uv_b: vec4<f32>,
+    uv_c: vec4<f32>,
+    /// `x` 是材质索引。
+    material: vec4<u32>,
+};
+
+struct Material {
+    /// `x` 法线来源，`y` 法线贴图索引。
+    normals: vec4<u32>,
+    /// `x` 反射类型，`y`/`z`/`w` 为 R/G/B 三个通道的参数贴图索引。
+    reflection: vec4<u32>,
+    /// 显式反射的 RGB 强度；参数图为三个通道各自的标量强度。
+    reflectance: vec4<f32>,
+    /// 高斯宽度 `x = σθ`、`y = σφ`（弧度，中心为镜面出射方向）。
+    gaussian: vec4<f32>,
+    /// 高斯采样权重系数。
+    weight_scale: vec4<f32>,
+};
+
+struct TextureInfo {
+    /// `x` 起始 texel 偏移，`y`、`z` 宽高。
+    extent: vec4<u32>,
 };
 
 struct Node {
@@ -30,11 +55,38 @@ struct Node {
     indices: vec4<u32>,
 };
 
-struct Hit {
+struct Candidate {
     distance: f32,
-    normal: vec3<f32>,
-    albedo: vec3<f32>,
+    index: u32,
+    /// 重心坐标中除 `a` 之外的两个权重 `(u, v)`。
+    bary: vec2<f32>,
     found: bool,
+};
+
+struct SurfaceHit {
+    normal: vec3<f32>,
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
+    reflection_mode: u32,
+    /// 显式反射的 RGB 强度；参数图为三个通道各自的标量强度。
+    reflectance: vec3<f32>,
+    /// 显式高斯的宽度 σθ、σφ。
+    gaussian: vec4<f32>,
+    /// 显式高斯的采样权重系数。
+    factor: f32,
+    /// 参数图各通道宽度：`(σθ0, σφ0, σθ1, σφ1)`。
+    map_sigma_a: vec4<f32>,
+    /// 参数图各通道宽度：`(σθ2, σφ2, 0, 0)`。
+    map_sigma_b: vec4<f32>,
+    /// 参数图各通道的归一化系数。
+    map_factor: vec3<f32>,
+    /// 参数图各通道的 `Nθ·Nφ`。
+    map_norm: vec3<f32>,
+};
+
+struct ReflectionSample {
+    direction: vec3<f32>,
+    weight: vec3<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -47,6 +99,10 @@ struct Hit {
 @group(0) @binding(7) var<storage, read_write> next_positions: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> nodes: array<Node>;
 @group(0) @binding(9) var<storage, read> references: array<u32>;
+@group(0) @binding(10) var<storage, read> materials: array<Material>;
+@group(0) @binding(11) var<storage, read> texture_infos: array<TextureInfo>;
+@group(0) @binding(12) var<storage, read> texture_pixels: array<u32>;
+@group(0) @binding(13) var<storage, read> texture_weights: array<f32>;
 
 const PI = 3.141592653589793;
 const LIGHT_CUTOFF_COS = 0.7071067811865476;
@@ -55,6 +111,25 @@ const MAX_TRAVERSAL_STACK = 64u;
 const FAR_DISTANCE = 1.0e30;
 /// 精确累积时每像素历史样本数的上限，避免长期运行后浮点精度下降。
 const MAX_SAMPLE_HISTORY = 1.0e7;
+
+const NORMAL_VERTEX_SMOOTH = 1u;
+const NORMAL_MAP = 3u;
+
+const REFLECTION_DIFFUSE = 0u;
+const REFLECTION_SPECULAR = 2u;
+const REFLECTION_MAP = 3u;
+
+/// 参数贴图的解码尺度：红通道 σθ 用 π/2，绿通道 σφ 用 π。
+const TEXTURE_SIGMA_THETA_SCALE = 1.5707963267948966;
+const TEXTURE_SIGMA_PHI_SCALE = 3.141592653589793;
+
+/// 参数图 texel 解码为高斯宽度 `(σθ, σφ)`。
+fn decode_sigma(params: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        params.r * TEXTURE_SIGMA_THETA_SCALE,
+        params.g * TEXTURE_SIGMA_PHI_SCALE,
+    );
+}
 
 fn random(seed: u32) -> f32 {
     var value = seed;
@@ -98,37 +173,115 @@ fn low_discrepancy_sample2d(
     return fract(base + offset);
 }
 
-fn intersect_triangle(origin: vec3<f32>, direction: vec3<f32>, triangle: Triangle) -> Hit {
+fn safe_normalize(value: vec3<f32>) -> vec3<f32> {
+    let length_squared = dot(value, value);
+    if length_squared < 1.0e-12 {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    return value * inverseSqrt(length_squared);
+}
+
+fn unpack_pixel(packed: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(packed & 255u),
+        f32((packed >> 8u) & 255u),
+        f32((packed >> 16u) & 255u),
+        f32((packed >> 24u) & 255u),
+    ) / 255.0;
+}
+
+fn texel_indices(info_index: u32, uv: vec2<f32>) -> vec4<u32> {
+    let extent = texture_infos[info_index].extent;
+    let width = i32(extent.y);
+    let height = i32(extent.z);
+    let x = uv.x * f32(width) - 0.5;
+    let y = uv.y * f32(height) - 0.5;
+    let x0 = floor(x);
+    let y0 = floor(y);
+    let ix0 = clamp(i32(x0), 0, width - 1);
+    let iy0 = clamp(i32(y0), 0, height - 1);
+    let ix1 = clamp(i32(x0) + 1, 0, width - 1);
+    let iy1 = clamp(i32(y0) + 1, 0, height - 1);
+    let row = u32(width);
+    let offset = extent.x;
+    return vec4<u32>(
+        offset + u32(iy0) * row + u32(ix0),
+        offset + u32(iy0) * row + u32(ix1),
+        offset + u32(iy1) * row + u32(ix0),
+        offset + u32(iy1) * row + u32(ix1),
+    );
+}
+
+fn sample_pixel(info_index: u32, uv: vec2<f32>) -> vec4<f32> {
+    let indices = texel_indices(info_index, uv);
+    let extent = texture_infos[info_index].extent;
+    let x = uv.x * f32(extent.y) - 0.5;
+    let y = uv.y * f32(extent.z) - 0.5;
+    let fx = fract(x);
+    let fy = fract(y);
+    let top = mix(
+        unpack_pixel(texture_pixels[indices.x]),
+        unpack_pixel(texture_pixels[indices.y]),
+        fx,
+    );
+    let bottom = mix(
+        unpack_pixel(texture_pixels[indices.z]),
+        unpack_pixel(texture_pixels[indices.w]),
+        fx,
+    );
+    return mix(top, bottom, fy);
+}
+
+/// 逐 texel 存储的 `(factor, norm)` 对，按 texel 索引交错排列。
+fn weight_texel(texel_index: u32) -> vec2<f32> {
+    return vec2<f32>(
+        texture_weights[texel_index * 2u],
+        texture_weights[texel_index * 2u + 1u],
+    );
+}
+
+fn sample_weight(info_index: u32, uv: vec2<f32>) -> vec2<f32> {
+    let indices = texel_indices(info_index, uv);
+    let extent = texture_infos[info_index].extent;
+    let fx = fract(uv.x * f32(extent.y) - 0.5);
+    let fy = fract(uv.y * f32(extent.z) - 0.5);
+    let top = mix(weight_texel(indices.x), weight_texel(indices.y), fx);
+    let bottom = mix(weight_texel(indices.z), weight_texel(indices.w), fx);
+    return mix(top, bottom, fy);
+}
+
+fn intersect_triangle(
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    triangle: Triangle,
+    triangle_index: u32,
+) -> Candidate {
     let a = triangle.a.xyz;
-    let edge1 = triangle.b.xyz;
-    let edge2 = triangle.c.xyz;
+    let edge1 = triangle.edge1.xyz;
+    let edge2 = triangle.edge2.xyz;
     let p = cross(direction, edge2);
     let determinant = dot(edge1, p);
     if abs(determinant) < 0.000001 {
-        return Hit(0.0, vec3<f32>(0.0), vec3<f32>(0.0), false);
+        return Candidate(0.0, 0u, vec2<f32>(0.0), false);
     }
 
     let inverse_determinant = 1.0 / determinant;
     let offset = origin - a;
     let u = dot(offset, p) * inverse_determinant;
     if u < 0.0 || u > 1.0 {
-        return Hit(0.0, vec3<f32>(0.0), vec3<f32>(0.0), false);
+        return Candidate(0.0, 0u, vec2<f32>(0.0), false);
     }
     let q = cross(offset, edge1);
     let v = dot(direction, q) * inverse_determinant;
     if v < 0.0 || u + v > 1.0 {
-        return Hit(0.0, vec3<f32>(0.0), vec3<f32>(0.0), false);
+        return Candidate(0.0, 0u, vec2<f32>(0.0), false);
     }
     let distance = dot(edge2, q) * inverse_determinant;
     if distance <= 0.0001 {
-        return Hit(0.0, vec3<f32>(0.0), vec3<f32>(0.0), false);
+        return Candidate(0.0, 0u, vec2<f32>(0.0), false);
     }
 
-    var normal = vec3<f32>(triangle.a.w, triangle.b.w, triangle.c.w);
-    if dot(normal, direction) > 0.0 {
-        normal = -normal;
-    }
-    return Hit(distance, normal, triangle.albedo.rgb, true);
+    return Candidate(distance, triangle_index, vec2<f32>(u, v), true);
 }
 
 fn slab_interval(
@@ -164,8 +317,8 @@ fn bounds_entry(origin: vec3<f32>, direction: vec3<f32>, node: Node) -> f32 {
     return near;
 }
 
-fn trace_primary_ray(origin: vec3<f32>, direction: vec3<f32>) -> Hit {
-    var closest = Hit(0.0, vec3<f32>(0.0), vec3<f32>(0.0), false);
+fn trace_primary_ray(origin: vec3<f32>, direction: vec3<f32>) -> Candidate {
+    var closest = Candidate(0.0, 0u, vec2<f32>(0.0), false);
     if light.counts.x == 0u {
         return closest;
     }
@@ -189,10 +342,12 @@ fn trace_primary_ray(origin: vec3<f32>, direction: vec3<f32>) -> Hit {
             let first = node.indices.z;
             let count = node.indices.w;
             for (var index = 0u; index < count; index += 1u) {
+                let triangle_index = references[first + index];
                 let hit = intersect_triangle(
                     origin,
                     direction,
-                    triangles[references[first + index]],
+                    triangles[triangle_index],
+                    triangle_index,
                 );
                 if hit.found && hit.distance < nearest {
                     nearest = hit.distance;
@@ -242,15 +397,8 @@ fn trace_primary_ray(origin: vec3<f32>, direction: vec3<f32>) -> Hit {
     return closest;
 }
 
-fn trace_geometry_pixel(pixel: vec2<u32>) -> Hit {
-    let pixel_center = vec2<f32>(pixel) + vec2<f32>(0.5);
-    let ndc = vec2<f32>(
-        2.0 * pixel_center.x / f32(camera.viewport_frame.x) - 1.0,
-        1.0 - 2.0 * pixel_center.y / f32(camera.viewport_frame.y),
-    );
-    let far_point = camera.inverse_view_projection * vec4<f32>(ndc, 1.0, 1.0);
-    let direction = normalize(far_point.xyz / far_point.w - camera.position.xyz);
-    return trace_primary_ray(camera.position.xyz, direction);
+fn geometric_normal(triangle: Triangle) -> vec3<f32> {
+    return safe_normalize(cross(triangle.edge1.xyz, triangle.edge2.xyz));
 }
 
 /// 中心像素的主射线命中暂存在 `next_positions`（该缓冲在几何阶段空闲，
@@ -311,10 +459,12 @@ fn is_occluded(origin: vec3<f32>, direction: vec3<f32>) -> bool {
             let first = node.indices.z;
             let count = node.indices.w;
             for (var index = 0u; index < count; index += 1u) {
+                let triangle_index = references[first + index];
                 if intersect_triangle(
                     origin,
                     direction,
-                    triangles[references[first + index]],
+                    triangles[triangle_index],
+                    triangle_index,
                 ).found {
                     return true;
                 }
@@ -333,14 +483,279 @@ fn is_occluded(origin: vec3<f32>, direction: vec3<f32>) -> bool {
     return false;
 }
 
-fn cosine_hemisphere_sample(normal: vec3<f32>, u: f32, v: f32) -> vec3<f32> {
+/// 给定法线构造一组正交基，`x` 为切线、`y` 为副切线、`z` 为法线。
+fn arbitrary_basis(normal: vec3<f32>) -> mat3x3<f32> {
+    let helper = select(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        abs(normal.y) < 0.999,
+    );
+    let tangent = normalize(cross(helper, normal));
+    let bitangent = cross(normal, tangent);
+    return mat3x3<f32>(tangent, bitangent, normal);
+}
+
+/// 把命中点解析成可着色的表面：法线来源、切线框架与反射参数。
+fn resolve_surface(hit: Candidate, direction: vec3<f32>) -> SurfaceHit {
+    let triangle = triangles[hit.index];
+    let material = materials[triangle.material.x];
+    let edge1 = triangle.edge1.xyz;
+    let edge2 = triangle.edge2.xyz;
+    let bary = vec3<f32>(1.0 - hit.bary.x - hit.bary.y, hit.bary.x, hit.bary.y);
+    let uv = triangle.uv_a.xy * bary.x
+        + triangle.uv_b.xy * bary.y
+        + triangle.uv_c.xy * bary.z;
+    let geometric = geometric_normal(triangle);
+
+    let duv1 = triangle.uv_b.xy - triangle.uv_a.xy;
+    let duv2 = triangle.uv_c.xy - triangle.uv_a.xy;
+    let determinant = duv1.x * duv2.y - duv2.x * duv1.y;
+    var tangent: vec3<f32>;
+    var bitangent: vec3<f32>;
+    if abs(determinant) > 1.0e-8 {
+        let inverse = 1.0 / determinant;
+        tangent = (edge1 * duv2.y - edge2 * duv1.y) * inverse;
+        bitangent = (edge2 * duv1.x - edge1 * duv2.x) * inverse;
+    } else {
+        let basis = arbitrary_basis(geometric);
+        tangent = basis[0];
+        bitangent = basis[1];
+    }
+
+    var normal: vec3<f32>;
+    if material.normals.x == NORMAL_VERTEX_SMOOTH {
+        normal = safe_normalize(
+            triangle.normal_a.xyz * bary.x
+                + triangle.normal_b.xyz * bary.y
+                + triangle.normal_c.xyz * bary.z,
+        );
+    } else if material.normals.x == NORMAL_MAP {
+        let base = safe_normalize(
+            triangle.normal_a.xyz * bary.x
+                + triangle.normal_b.xyz * bary.y
+                + triangle.normal_c.xyz * bary.z,
+        );
+        var tangent_base = tangent - base * dot(base, tangent);
+        if dot(tangent_base, tangent_base) < 1.0e-12 {
+            tangent_base = arbitrary_basis(base)[0];
+        }
+        tangent_base = normalize(tangent_base);
+        var bitangent_base = cross(base, tangent_base);
+        if dot(bitangent_base, bitangent) < 0.0 {
+            bitangent_base = -bitangent_base;
+        }
+        let sampled = sample_pixel(material.normals.y, uv).rgb * 2.0 - vec3<f32>(1.0);
+        normal = safe_normalize(
+            tangent_base * sampled.x + bitangent_base * sampled.y + base * sampled.z,
+        );
+    } else {
+        normal = geometric;
+    }
+    if dot(normal, direction) > 0.0 {
+        normal = -normal;
+    }
+
+    var frame_tangent = tangent - normal * dot(normal, tangent);
+    if dot(frame_tangent, frame_tangent) < 1.0e-12 {
+        frame_tangent = arbitrary_basis(normal)[0];
+    }
+    frame_tangent = normalize(frame_tangent);
+    let frame_bitangent = cross(normal, frame_tangent);
+
+    let reflection_mode = material.reflection.x;
+    let reflectance = material.reflectance.rgb;
+    var gaussian = material.gaussian;
+    var factor = material.weight_scale.x;
+    var map_sigma_a = vec4<f32>(0.0);
+    var map_sigma_b = vec4<f32>(0.0);
+    var map_factor = vec3<f32>(0.0);
+    var map_norm = vec3<f32>(0.0);
+    if reflection_mode == REFLECTION_MAP {
+        let sigma_0 = decode_sigma(sample_pixel(material.reflection.y, uv));
+        let sigma_1 = decode_sigma(sample_pixel(material.reflection.z, uv));
+        let sigma_2 = decode_sigma(sample_pixel(material.reflection.w, uv));
+        map_sigma_a = vec4<f32>(sigma_0, sigma_1);
+        map_sigma_b = vec4<f32>(sigma_2, 0.0, 0.0);
+        let weight_0 = sample_weight(material.reflection.y, uv);
+        let weight_1 = sample_weight(material.reflection.z, uv);
+        let weight_2 = sample_weight(material.reflection.w, uv);
+        map_factor = vec3<f32>(weight_0.x, weight_1.x, weight_2.x);
+        map_norm = vec3<f32>(weight_0.y, weight_1.y, weight_2.y);
+        gaussian = vec4<f32>(0.0);
+        factor = 0.0;
+    }
+
+    return SurfaceHit(
+        normal,
+        frame_tangent,
+        frame_bitangent,
+        reflection_mode,
+        reflectance,
+        gaussian,
+        factor,
+        map_sigma_a,
+        map_sigma_b,
+        map_factor,
+        map_norm,
+    );
+}
+
+fn cosine_hemisphere_in_frame(
+    u: f32,
+    v: f32,
+    normal: vec3<f32>,
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
+) -> vec3<f32> {
     let radius = sqrt(u);
     let angle = 2.0 * PI * v;
     let local = vec3<f32>(radius * cos(angle), radius * sin(angle), sqrt(1.0 - u));
-    let helper = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.999);
-    let tangent = normalize(cross(helper, normal));
-    let bitangent = cross(normal, tangent);
     return normalize(tangent * local.x + bitangent * local.y + normal * local.z);
+}
+
+/// 在以 0 为中心、`sigma` 为标准差的正态分布上采样，并用拒绝采样截断到 `[0, π/2]`。
+fn sample_truncated_normal(sigma: f32, seed: u32) -> f32 {
+    for (var attempt = 0u; attempt < 64u; attempt += 1u) {
+        let index = seed + attempt * 3u;
+        let u1 = max(random(index), 1.0e-6);
+        let u2 = random(index + 1u);
+        let value = sigma * sqrt(-2.0 * log(u1)) * cos(2.0 * PI * u2);
+        if value >= 0.0 && value <= PI * 0.5 {
+            return value;
+        }
+    }
+    return 0.0;
+}
+
+/// 从以 0 为中心、`sigma` 为标准差的正态分布采样并折叠到 `[0, 2π)`。
+fn sample_wrapped_normal(sigma: f32, seed: u32) -> f32 {
+    let u1 = max(random(seed + 500u), 1.0e-6);
+    let u2 = random(seed + 501u);
+    let phi = sigma * sqrt(-2.0 * log(u1)) * cos(2.0 * PI * u2);
+    return phi - 2.0 * PI * floor(phi / (2.0 * PI));
+}
+
+/// 按反射函数采样一个出射方向，并返回 `f · cosθ / pdf` 的权重。
+fn sample_reflection(
+    surface: SurfaceHit,
+    incoming: vec3<f32>,
+    seed: u32,
+    sample_index: u32,
+    sample_count: u32,
+    dimension: u32,
+) -> ReflectionSample {
+    if surface.reflection_mode == REFLECTION_SPECULAR {
+        let reflected = normalize(
+            incoming - 2.0 * dot(incoming, surface.normal) * surface.normal,
+        );
+        return ReflectionSample(reflected, surface.reflectance);
+    }
+    if surface.reflection_mode == REFLECTION_DIFFUSE {
+        let uv = low_discrepancy_sample2d(sample_index, sample_count, seed, dimension);
+        let direction = cosine_hemisphere_in_frame(
+            uv.x,
+            uv.y,
+            surface.normal,
+            surface.tangent,
+            surface.bitangent,
+        );
+        return ReflectionSample(direction, surface.reflectance);
+    }
+
+    if surface.reflection_mode == REFLECTION_MAP {
+        return sample_mapped_reflection(surface, incoming, seed);
+    }
+
+    let mirror = normalize(
+        incoming - 2.0 * dot(incoming, surface.normal) * surface.normal,
+    );
+    let frame = mirror_frame(surface, mirror);
+    let sigma_theta = max(surface.gaussian.x, 0.0001);
+    let sigma_phi = max(surface.gaussian.y, 0.0001);
+    let theta = sample_truncated_normal(sigma_theta, seed);
+    let phi = sample_wrapped_normal(sigma_phi, seed + 17u);
+    let sin_theta = sin(theta);
+    let local = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos(theta));
+    let direction = normalize(frame * local);
+    let weight = surface.reflectance * surface.factor * (cos(theta) * sin_theta);
+    let visible = dot(direction, surface.normal) > 0.0;
+    return ReflectionSample(direction, select(vec3<f32>(0.0), max(weight, vec3<f32>(0.0)), visible));
+}
+
+/// 以镜面出射方向为 z 轴、并让 x 轴尽量对齐 uv 切线的正交基。
+fn mirror_frame(surface: SurfaceHit, mirror: vec3<f32>) -> mat3x3<f32> {
+    var tangent = surface.tangent - mirror * dot(mirror, surface.tangent);
+    if dot(tangent, tangent) < 1.0e-12 {
+        tangent = arbitrary_basis(mirror)[0];
+    }
+    tangent = normalize(tangent);
+    let bitangent = cross(mirror, tangent);
+    return mat3x3<f32>(tangent, bitangent, mirror);
+}
+
+/// 未归一化的可分离高斯核 `gθ(θ) · gφ(φ)`，φ 相对 0 取环绕距离。
+fn gaussian_density(theta: f32, phi: f32, sigma: vec2<f32>) -> f32 {
+    let sigma_theta = max(sigma.x, 0.0001);
+    let sigma_phi = max(sigma.y, 0.0001);
+    let wrapped = min(phi, 2.0 * PI - phi);
+    return exp(-theta * theta / (2.0 * sigma_theta * sigma_theta))
+        * exp(-wrapped * wrapped / (2.0 * sigma_phi * sigma_phi));
+}
+
+/// 参数图反射：三个通道各有独立的高斯形状，都以镜面出射方向为中心；
+/// 按三者的混合密度做重要性采样，每个通道仍用 `f·cosθ/pdf` 的权重。
+fn sample_mapped_reflection(
+    surface: SurfaceHit,
+    incoming: vec3<f32>,
+    seed: u32,
+) -> ReflectionSample {
+    let sigmas = array<vec2<f32>, 3>(
+        surface.map_sigma_a.xy,
+        surface.map_sigma_a.zw,
+        surface.map_sigma_b.xy,
+    );
+    let factors = array<f32, 3>(
+        surface.map_factor.x,
+        surface.map_factor.y,
+        surface.map_factor.z,
+    );
+    let norms = array<f32, 3>(
+        surface.map_norm.x,
+        surface.map_norm.y,
+        surface.map_norm.z,
+    );
+    let reflectances = array<f32, 3>(
+        surface.reflectance.x,
+        surface.reflectance.y,
+        surface.reflectance.z,
+    );
+
+    let channel = min(u32(random(seed + 700u) * 3.0), 2u);
+    let theta = sample_truncated_normal(max(sigmas[channel].x, 0.0001), seed);
+    let phi = sample_wrapped_normal(max(sigmas[channel].y, 0.0001), seed + 17u);
+
+    var densities = array<f32, 3>(0.0, 0.0, 0.0);
+    var total = 0.0;
+    for (var index = 0u; index < 3u; index += 1u) {
+        densities[index] = gaussian_density(theta, phi, sigmas[index]) / max(norms[index], 1.0e-12);
+        total += densities[index];
+    }
+    let lobe_factor = cos(theta) * sin(theta) / max(total, 1.0e-12);
+
+    var weight = vec3<f32>(0.0);
+    for (var index = 0u; index < 3u; index += 1u) {
+        weight[index] =
+            3.0 * reflectances[index] * factors[index] * densities[index] * lobe_factor;
+    }
+
+    let sin_theta = sin(theta);
+    let local = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos(theta));
+    let mirror = normalize(
+        incoming - 2.0 * dot(incoming, surface.normal) * surface.normal,
+    );
+    let direction = normalize(mirror_frame(surface, mirror) * local);
+    let visible = dot(direction, surface.normal) > 0.0;
+    return ReflectionSample(direction, select(vec3<f32>(0.0), max(weight, vec3<f32>(0.0)), visible));
 }
 
 /// `light.direction` 已在 CPU 端归一化，这里不再重复归一化。
@@ -352,28 +767,37 @@ fn direct_light(direction: vec3<f32>) -> vec3<f32> {
     return light.radiance.rgb * angular_radiance(direction);
 }
 
+/// 在最后一个表面按反射函数采样一个方向并直接连接光源。
 fn sample_light(
-    hit: Hit,
+    surface: SurfaceHit,
     position: vec3<f32>,
+    incoming: vec3<f32>,
     seed: u32,
     sample_index: u32,
     dimension: u32,
     sample_count: u32,
 ) -> vec3<f32> {
-    let uv = low_discrepancy_sample2d(sample_index, sample_count, seed, dimension);
-    let direction = cosine_hemisphere_sample(hit.normal, uv.x, uv.y);
-    let radiance = angular_radiance(direction);
-    if radiance <= 0.0 || is_occluded(position + hit.normal * 0.0001, direction) {
+    let sample = sample_reflection(
+        surface,
+        incoming,
+        seed,
+        sample_index,
+        sample_count,
+        dimension,
+    );
+    let radiance = angular_radiance(sample.direction);
+    if radiance <= 0.0 || is_occluded(position + surface.normal * 0.0001, sample.direction) {
         return vec3<f32>(0.0);
     }
-    return hit.albedo * light.radiance.rgb * radiance;
+    return sample.weight * light.radiance.rgb * radiance;
 }
 
 /// 从首个可见表面出发计算一条路径：`reflections` > 1 时先做
-/// `reflections` - 1 次漫反射，最后一个表面直接采样光源。
+/// `reflections` - 1 次反射，最后一个表面直接连接光源。
 fn trace_reflections(
-    hit: Hit,
+    hit: Candidate,
     position: vec3<f32>,
+    incoming: vec3<f32>,
     seed: u32,
     sample_index: u32,
     reflections: u32,
@@ -381,39 +805,51 @@ fn trace_reflections(
 ) -> vec3<f32> {
     var current_hit = hit;
     var current_position = position;
+    var current_incoming = incoming;
     var current_seed = seed;
     var sample_dimension = 1u;
     var remaining = max(reflections, 1u);
     var throughput = vec3<f32>(1.0);
-    while remaining > 1u {
-        let uv =
-            low_discrepancy_sample2d(sample_index, sample_count, current_seed, sample_dimension);
-        let direction = cosine_hemisphere_sample(current_hit.normal, uv.x, uv.y);
-        let ray_origin = current_position + current_hit.normal * 0.0001;
-        let next_hit = trace_primary_ray(ray_origin, direction);
-        throughput *= current_hit.albedo;
-        if !next_hit.found {
-            return throughput * direct_light(direction);
+    loop {
+        let surface = resolve_surface(current_hit, current_incoming);
+        if remaining <= 1u {
+            return throughput
+                * sample_light(
+                    surface,
+                    current_position,
+                    current_incoming,
+                    current_seed,
+                    sample_index,
+                    sample_dimension,
+                    sample_count,
+                );
         }
-        current_position = ray_origin + direction * next_hit.distance;
+        let sample = sample_reflection(
+            surface,
+            current_incoming,
+            current_seed,
+            sample_index,
+            sample_count,
+            sample_dimension,
+        );
+        throughput *= sample.weight;
+        let ray_origin = current_position + surface.normal * 0.0001;
+        let next_hit = trace_primary_ray(ray_origin, sample.direction);
+        if !next_hit.found {
+            return throughput * direct_light(sample.direction);
+        }
+        current_position = ray_origin + sample.direction * next_hit.distance;
+        current_incoming = sample.direction;
         current_hit = next_hit;
         current_seed += 2u;
         sample_dimension += 1u;
         remaining -= 1u;
     }
-    return throughput
-        * sample_light(
-            current_hit,
-            current_position,
-            current_seed,
-            sample_index,
-            sample_dimension,
-            sample_count,
-        );
+    return throughput;
 }
 
 /// 追踪每个像素的主射线并把命中暂存进 `next_positions`（`.x` 为距离，
-/// 未命中为 -1；`.yzw` 为法线）；仅在场景重建或相机移动时调度。
+/// 未命中为 -1；`.yzw` 为几何法线）；仅在场景重建或相机移动时调度。
 @compute @workgroup_size(8, 8)
 fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
@@ -422,10 +858,24 @@ fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
         return;
     }
     let pixel_index = invocation.y * width + invocation.x;
-    let hit = trace_geometry_pixel(invocation.xy);
+    let pixel_center = vec2<f32>(invocation.xy) + vec2<f32>(0.5);
+    let ndc = vec2<f32>(
+        2.0 * pixel_center.x / f32(width) - 1.0,
+        1.0 - 2.0 * pixel_center.y / f32(height),
+    );
+    let far_point = camera.inverse_view_projection * vec4<f32>(ndc, 1.0, 1.0);
+    let direction = normalize(far_point.xyz / far_point.w - camera.position.xyz);
+    let hit = trace_primary_ray(camera.position.xyz, direction);
+    var normal = vec3<f32>(0.0);
+    if hit.found {
+        normal = geometric_normal(triangles[hit.index]);
+        if dot(normal, direction) > 0.0 {
+            normal = -normal;
+        }
+    }
     next_positions[pixel_index] = vec4<f32>(
         select(-1.0, hit.distance, hit.found),
-        hit.normal,
+        normal,
     );
 }
 
@@ -485,6 +935,7 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
             sample_radiance += trace_reflections(
                 hit,
                 hit_position,
+                ray_direction,
                 seed + 2u,
                 sample_index,
                 camera.path_settings.x,
@@ -494,7 +945,7 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 
     var result = sample_radiance / f32(sample_count);
-    var sample_weight = f32(sample_count);
+    var accumulated_samples = f32(sample_count);
     if frame > 0u && center_hit.found {
         let clip = camera.previous_view_projection * vec4<f32>(primary_position, 1.0);
         if clip.w > 0.0 {
@@ -516,11 +967,11 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                             + result * (1.0 - history_weight);
                     } else {
                         let history_count = min(history_position.w, MAX_SAMPLE_HISTORY);
-                        sample_weight = history_count + f32(sample_count);
+                        accumulated_samples = history_count + f32(sample_count);
                         result = (
                             previous_pixels[history_index].rgb * history_count
                                 + sample_radiance
-                        ) / sample_weight;
+                        ) / accumulated_samples;
                     }
                 }
             }
@@ -529,6 +980,6 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     next_pixels[pixel_index] = vec4<f32>(result, 1.0);
     next_positions[pixel_index] = vec4<f32>(
         primary_position,
-        select(0.0, sample_weight, center_hit.found),
+        select(0.0, accumulated_samples, center_hit.found),
     );
 }
