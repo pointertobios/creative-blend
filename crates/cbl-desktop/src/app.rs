@@ -5,7 +5,7 @@
 //! - Build 模式滚轮：沿视线前后移动；左 Ctrl+滚轮调整垂直视场角。
 //! - Play 模式滚轮：调整垂直视场角。
 //! - 左上角摄像机菜单：调整 Build 滚轮位移与 FOVb。
-//! - 左上角路径追踪菜单：滚轮调整每条采样路径的反射次数。
+//! - 左上角路径追踪菜单：滚轮依次调整反射次数、每像素采样次数与移动历史样本上限。
 //! - 右上角三向轴：GUI 非阻隔区域，指针事件继续传递给世界层。
 //!
 //! 平时使用 `ControlFlow::Wait` 只在输入或尺寸变化时重绘；滚轮移动尚未结束时
@@ -42,8 +42,8 @@ use crate::{
     renderer::{
         Presenter, UserEvent,
         path_tracer::{
-            DEFAULT_HISTORY_WEIGHT, LatestFrame, MAX_HISTORY_WEIGHT, MAX_REFLECTIONS, MAX_SAMPLES,
-            MIN_HISTORY_WEIGHT, MIN_REFLECTIONS, MIN_SAMPLES, PathTracingSettings,
+            LatestFrame, MAX_HISTORY_CAP, MAX_REFLECTIONS, MAX_SAMPLES, MIN_HISTORY_CAP,
+            MIN_REFLECTIONS, MIN_SAMPLES, PathTracingSettings,
         },
     },
     world::{
@@ -56,8 +56,8 @@ const WINDOW_TITLE: &str = "creative-blend";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const SCROLL_PIXELS_PER_LINE: f32 = 50.0;
 const GUI_STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
-/// 每个滚轮行调整的历史权重步长，即 1 个百分点。
-const HISTORY_WEIGHT_STEP: f32 = 0.01;
+/// 每个滚轮行调整的移动历史样本上限步长。
+const HISTORY_CAP_STEP: u32 = 16;
 
 pub struct App {
     gui: Option<GuiLayer>,
@@ -79,8 +79,8 @@ pub struct App {
     reflection_wheel: f32,
     sample_count: u32,
     sample_wheel: f32,
-    history_weight: f32,
-    history_wheel: f32,
+    history_cap: u32,
+    history_cap_wheel: f32,
     gui_state: GuiState,
     gui_state_store: Option<GuiStateStore>,
     dirty_gui_state_sections: BTreeSet<GuiStateSection>,
@@ -119,18 +119,14 @@ impl App {
             .path_tracing
             .samples
             .clamp(MIN_SAMPLES, MAX_SAMPLES);
-        let history_weight = if gui_state.path_tracing.history_weight.is_finite() {
-            gui_state
-                .path_tracing
-                .history_weight
-                .clamp(MIN_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT)
-        } else {
-            DEFAULT_HISTORY_WEIGHT
-        };
+        let history_cap = gui_state
+            .path_tracing
+            .history_cap
+            .clamp(MIN_HISTORY_CAP, MAX_HISTORY_CAP);
         let settings = PathTracingSettings {
             reflections: reflection_count,
             samples: sample_count,
-            history_weight,
+            history_cap,
         };
         Self {
             gui: None,
@@ -152,8 +148,8 @@ impl App {
             reflection_wheel: 0.0,
             sample_count,
             sample_wheel: 0.0,
-            history_weight,
-            history_wheel: 0.0,
+            history_cap,
+            history_cap_wheel: 0.0,
             gui_state,
             gui_state_store,
             dirty_gui_state_sections: BTreeSet::new(),
@@ -727,7 +723,7 @@ impl App {
             MenuEvent::Row {
                 menu: GuiMenu::PathTracing,
                 row: 2,
-            } => self.adjust_history_weight(vertical),
+            } => self.adjust_history_cap(vertical),
             _ => {}
         }
     }
@@ -767,18 +763,18 @@ impl App {
         }
     }
 
-    /// 按滚轮行数调整历史复用权重，每行 1 个百分点，不足一行的滚动量累加到下一次。
-    fn adjust_history_weight(&mut self, steps: f32) {
-        self.history_wheel += steps;
-        let whole = self.history_wheel.trunc();
+    /// 按滚轮行数调整移动时重投影历史的样本上限，每行 `HISTORY_CAP_STEP`，不足一行的滚动量累加到下一次。
+    fn adjust_history_cap(&mut self, steps: f32) {
+        self.history_cap_wheel += steps;
+        let whole = self.history_cap_wheel.trunc();
         if whole == 0.0 {
             return;
         }
-        self.history_wheel -= whole;
-        let weight = (self.history_weight + whole * HISTORY_WEIGHT_STEP)
-            .clamp(MIN_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT);
-        if weight != self.history_weight {
-            self.history_weight = weight;
+        self.history_cap_wheel -= whole;
+        let count = (self.history_cap as i64 + whole as i64 * i64::from(HISTORY_CAP_STEP))
+            .clamp(MIN_HISTORY_CAP as i64, MAX_HISTORY_CAP as i64) as u32;
+        if count != self.history_cap {
+            self.history_cap = count;
             self.publish_settings();
             self.mark_gui_state_dirty(GuiStateSection::PathTracing);
             self.request_redraw();
@@ -793,7 +789,7 @@ impl App {
         PathTracingSettings {
             reflections: self.reflection_count,
             samples: self.sample_count,
-            history_weight: self.history_weight,
+            history_cap: self.history_cap,
         }
     }
 
@@ -818,7 +814,7 @@ impl App {
         self.gui_state.camera = self.view.read().unwrap().camera.gui_settings();
         self.gui_state.path_tracing.reflections = self.reflection_count;
         self.gui_state.path_tracing.samples = self.sample_count;
-        self.gui_state.path_tracing.history_weight = self.history_weight;
+        self.gui_state.path_tracing.history_cap = self.history_cap;
         if let Some(gui) = &self.gui {
             self.gui_state.interface.camera_settings_menu.open = gui.menu_open(GuiMenu::Camera);
         }
@@ -1022,14 +1018,14 @@ fn draw_gui(
             );
             let reflections = settings.reflections.to_string();
             let samples = settings.samples.to_string();
-            let history = format!("{:.1}%", settings.history_weight * 100.0);
+            let history = settings.history_cap.to_string();
             gui.draw_parameter_menu(
                 GuiMenu::PathTracing,
                 "Path Tracing / Parameters",
                 &[
                     ("Reflections", reflections.as_str()),
                     ("Samples", samples.as_str()),
-                    ("History", history.as_str()),
+                    ("History cap", history.as_str()),
                 ],
             );
         });
@@ -1063,7 +1059,7 @@ fn handle_menu_button_event(pressed: &mut bool, event: GuiInputEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::path_tracer::DEFAULT_SAMPLES;
+    use crate::renderer::path_tracer::{DEFAULT_HISTORY_CAP, DEFAULT_SAMPLES};
 
     fn test_app(gui: Option<GuiLayer>) -> App {
         let (world_commands, _world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1074,7 +1070,7 @@ mod tests {
             settings: Arc::new(RwLock::new(PathTracingSettings {
                 reflections: MIN_REFLECTIONS,
                 samples: DEFAULT_SAMPLES,
-                history_weight: DEFAULT_HISTORY_WEIGHT,
+                history_cap: DEFAULT_HISTORY_CAP,
             })),
             latest_frame: Arc::new(RwLock::new(None)),
             world_commands: Some(world_commands),
@@ -1093,8 +1089,8 @@ mod tests {
             reflection_wheel: 0.0,
             sample_count: DEFAULT_SAMPLES,
             sample_wheel: 0.0,
-            history_weight: DEFAULT_HISTORY_WEIGHT,
-            history_wheel: 0.0,
+            history_cap: DEFAULT_HISTORY_CAP,
+            history_cap_wheel: 0.0,
             gui_state: GuiState::default(),
             gui_state_store: None,
             dirty_gui_state_sections: BTreeSet::new(),
@@ -1134,19 +1130,19 @@ mod tests {
     }
 
     #[test]
-    fn history_weight_accumulates_fractional_scroll_and_saturates() {
+    fn history_cap_accumulates_fractional_scroll_and_saturates() {
         let mut app = test_app(None);
-        assert_eq!(app.history_weight, DEFAULT_HISTORY_WEIGHT);
+        assert_eq!(app.history_cap, DEFAULT_HISTORY_CAP);
 
-        app.adjust_history_weight(0.5);
-        assert_eq!(app.history_weight, DEFAULT_HISTORY_WEIGHT);
-        app.adjust_history_weight(0.5);
-        assert!((app.history_weight - (DEFAULT_HISTORY_WEIGHT + HISTORY_WEIGHT_STEP)).abs() < 1e-6);
+        app.adjust_history_cap(0.5);
+        assert_eq!(app.history_cap, DEFAULT_HISTORY_CAP);
+        app.adjust_history_cap(0.5);
+        assert_eq!(app.history_cap, DEFAULT_HISTORY_CAP + HISTORY_CAP_STEP);
 
-        app.adjust_history_weight(1000.0);
-        assert_eq!(app.history_weight, MAX_HISTORY_WEIGHT);
-        app.adjust_history_weight(-1000.0);
-        assert_eq!(app.history_weight, MIN_HISTORY_WEIGHT);
+        app.adjust_history_cap(100000.0);
+        assert_eq!(app.history_cap, MAX_HISTORY_CAP);
+        app.adjust_history_cap(-100000.0);
+        assert_eq!(app.history_cap, MIN_HISTORY_CAP);
     }
 
     #[test]

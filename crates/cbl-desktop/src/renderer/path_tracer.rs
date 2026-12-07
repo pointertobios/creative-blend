@@ -33,19 +33,15 @@ pub(crate) const MAX_SAMPLES: u32 = 256;
 /// 每像素每帧的默认采样次数。
 pub(crate) const DEFAULT_SAMPLES: u32 = 32;
 
-/// 历史复用权重下限：0 表示完全丢弃历史，只用当前帧采样。
-pub(crate) const MIN_HISTORY_WEIGHT: f32 = 0.0;
-/// 历史复用权重上限：1 表示历史不再更新。
-pub(crate) const MAX_HISTORY_WEIGHT: f32 = 1.0;
-/// 历史复用权重的默认值（90%）。
-pub(crate) const DEFAULT_HISTORY_WEIGHT: f32 = 0.9;
+/// 相机移动时重投影历史可保留的样本数下限：0 表示移动时完全丢弃历史。
+pub(crate) const MIN_HISTORY_CAP: u32 = 0;
+/// 相机移动时重投影历史可保留的样本数上限。
+pub(crate) const MAX_HISTORY_CAP: u32 = 8192;
+/// 相机移动时重投影历史保留样本数的默认值。
+pub(crate) const DEFAULT_HISTORY_CAP: u32 = 256;
 
-fn clamp_history_weight(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(MIN_HISTORY_WEIGHT, MAX_HISTORY_WEIGHT)
-    } else {
-        MIN_HISTORY_WEIGHT
-    }
+fn clamp_history_cap(value: u32) -> u32 {
+    value.clamp(MIN_HISTORY_CAP, MAX_HISTORY_CAP)
 }
 
 /// 法线来源的 GPU 编码，与 WGSL 中的常量一致。
@@ -274,7 +270,7 @@ struct TraceInput {
     light: DirectionalLight,
     reflections: u32,
     samples: u32,
-    history_weight: f32,
+    history_cap: u32,
 }
 
 impl TraceInput {
@@ -314,12 +310,12 @@ pub(crate) struct TraceFrame {
     pub settings: PathTracingSettings,
 }
 
-/// 路径追踪菜单可调参数：反射次数、每像素采样次数与历史复用权重。
+/// 路径追踪菜单可调参数：反射次数、每像素采样次数与移动时的历史样本上限。
 #[derive(Clone, Copy)]
 pub(crate) struct PathTracingSettings {
     pub reflections: u32,
     pub samples: u32,
-    pub history_weight: f32,
+    pub history_cap: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -331,7 +327,7 @@ struct TraceKey {
     light: DirectionalLight,
     reflections: u32,
     samples: u32,
-    history_weight: f32,
+    history_cap: u32,
 }
 
 pub(crate) struct LatestFrame {
@@ -388,6 +384,8 @@ impl PathTracer {
                     storage_entry(11, true),
                     storage_entry(12, true),
                     storage_entry(13, true),
+                    storage_entry(14, true),
+                    storage_entry(15, false),
                 ],
             });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -551,7 +549,7 @@ impl PathTracer {
             .reflections
             .clamp(MIN_REFLECTIONS, MAX_REFLECTIONS);
         let samples = frame.settings.samples.clamp(MIN_SAMPLES, MAX_SAMPLES);
-        let history_weight = clamp_history_weight(frame.settings.history_weight);
+        let history_cap = clamp_history_cap(frame.settings.history_cap);
         let key = TraceKey {
             width: frame.width,
             height: frame.height,
@@ -560,16 +558,15 @@ impl PathTracer {
             light: frame.light,
             reflections,
             samples,
-            history_weight,
+            history_cap,
         };
         if self.last_key != Some(key) {
             self.last_key = Some(key);
             log::info!(
-                "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {:.1}% history",
+                "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {history_cap} history cap",
                 frame.width,
                 frame.height,
                 frame.triangles.len(),
-                history_weight * 100.0
             );
             self.input = Some(TraceInput {
                 width: frame.width,
@@ -585,7 +582,7 @@ impl PathTracer {
                 light: frame.light,
                 reflections,
                 samples,
-                history_weight,
+                history_cap,
             });
         }
         let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
@@ -614,7 +611,7 @@ impl PathTracer {
             camera_position: input.camera_position,
             viewport_frame: [input.width, input.height, frame_index, frame_seed],
             path_settings: [input.reflections, input.samples, u32::from(camera_moved), 0],
-            path_parameters: [input.history_weight, 0.0, 0.0, 0.0],
+            path_parameters: [input.history_cap as f32, 0.0, 0.0, 0.0],
         };
         let geometry_needed = frame_index == 0 || camera_moved;
 
@@ -782,6 +779,18 @@ fn create_trace_buffers(
             mapped_at_creation: false,
         }))
     });
+    let guides: [Arc<Buffer>; 2] = std::array::from_fn(|index| {
+        Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(if index == 0 {
+                "path tracing guides A"
+            } else {
+                "path tracing guides B"
+            }),
+            size: pixel_buffer_size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
+    });
     let frequency_buffer_size = pixel_count
         .checked_mul(std::mem::size_of::<f32>())
         .expect("几何空间频率缓冲区大小溢出");
@@ -883,7 +892,7 @@ fn create_trace_buffers(
             camera_position: input.camera_position,
             viewport_frame: [input.width, input.height, 0, 0],
             path_settings: [input.reflections, input.samples, 0, 0],
-            path_parameters: [input.history_weight, 0.0, 0.0, 0.0],
+            path_parameters: [input.history_cap as f32, 0.0, 0.0, 0.0],
         }),
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
@@ -965,6 +974,14 @@ fn create_trace_buffers(
                 wgpu::BindGroupEntry {
                     binding: 13,
                     resource: texture_weight_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: guides[read_index].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: guides[write_index].as_entire_binding(),
                 },
             ],
         })

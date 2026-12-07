@@ -103,6 +103,9 @@ struct ReflectionSample {
 @group(0) @binding(11) var<storage, read> texture_infos: array<TextureInfo>;
 @group(0) @binding(12) var<storage, read> texture_pixels: array<u32>;
 @group(0) @binding(13) var<storage, read> texture_weights: array<f32>;
+/// 每像素上一帧锚点的几何法线 `xyz` 与材质索引 `w`，用于重投影历史校验。
+@group(0) @binding(14) var<storage, read> previous_guides: array<vec4<f32>>;
+@group(0) @binding(15) var<storage, read_write> next_guides: array<vec4<f32>>;
 
 const PI = 3.141592653589793;
 const LIGHT_CUTOFF_COS = 0.7071067811865476;
@@ -111,6 +114,9 @@ const MAX_TRAVERSAL_STACK = 64u;
 const FAR_DISTANCE = 1.0e30;
 /// 精确累积时每像素历史样本数的上限，避免长期运行后浮点精度下降。
 const MAX_SAMPLE_HISTORY = 1.0e7;
+/// 重投影历史校验的法线点积阈值：低于它（夹角过大或背面）视为不同表面。
+/// 取较小正值以容忍曲面相邻三角形的法线差，同时拒绝背面与背景锚点。
+const HISTORY_NORMAL_THRESHOLD = 0.1;
 
 const NORMAL_VERTEX_SMOOTH = 1u;
 const NORMAL_MAP = 3u;
@@ -919,6 +925,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     var sample_radiance = vec3<f32>(0.0);
     var sample_hit_count = 0u;
     var first_hit_position = vec3<f32>(0.0);
+    var first_hit_normal = vec3<f32>(0.0);
+    var first_hit_material = 0.0;
     for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
         let seed = pixel_index * 747796405u
             + frame_seed * 2891336453u
@@ -936,6 +944,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
             let hit_position = camera.position.xyz + ray_direction * hit.distance;
             if sample_hit_count == 0u {
                 first_hit_position = hit_position;
+                first_hit_normal = geometric_normal(triangles[hit.index]);
+                first_hit_material = f32(triangles[hit.index].material.x);
             }
             sample_hit_count += 1u;
             sample_radiance += trace_reflections(
@@ -950,20 +960,28 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
         }
     }
 
-    var result = sample_radiance / f32(sample_count);
-    var accumulated_samples = f32(sample_count);
-    // 轮廓像素的中心射线可能落在背景上，此时改用首个命中样本的位置作为历史锚点，
+    // 轮廓像素的中心射线可能落在背景上，此时改用首个命中样本的位置/法线/材质作为历史锚点，
     // 让边缘像素也参与历史复用，而不是被中心命中判定排除在外。
     var anchor_position = primary_position;
+    var anchor_normal = vec3<f32>(0.0);
+    var anchor_material = 0.0;
     var anchor_valid = center_hit.found;
-    if !anchor_valid && sample_hit_count > 0u {
+    if center_hit.found {
+        anchor_normal = geometric_normal(triangles[center_hit.index]);
+        anchor_material = f32(triangles[center_hit.index].material.x);
+    } else if sample_hit_count > 0u {
         anchor_position = first_hit_position;
+        anchor_normal = first_hit_normal;
+        anchor_material = first_hit_material;
         anchor_valid = true;
     }
-    var history_valid = anchor_valid;
+
+    // 统一为“带长度上限的样本计数累积”：相机静止时历史计数不封顶，保持精确累积收敛；
+    // 相机移动时历史计数由 history cap 封顶，既尽量留住已收敛图像，又保证旧样本能在有限帧内被追平。
+    var history_color = vec3<f32>(0.0);
+    var history_count = 0.0;
     if frame > 0u {
         if camera.path_settings.z != 0u {
-            // 相机在动：按重投影像素做可配置权重的 EMA，避免拖影。
             if anchor_valid {
                 let clip = camera.previous_view_projection * vec4<f32>(anchor_position, 1.0);
                 if clip.w > 0.0 {
@@ -973,35 +991,35 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         let history_pixel = vec2<u32>(uv * vec2<f32>(f32(width), f32(height)));
                         let history_index = history_pixel.y * width + history_pixel.x;
                         let history_position = previous_positions[history_index];
+                        let history_guide = previous_guides[history_index];
                         let tolerance =
                             0.01 * length(anchor_position - camera.position.xyz) + 0.001;
-                        if history_position.w > 0.0
+                        let same_surface = history_position.w > 0.0
                             && distance(history_position.xyz, anchor_position) <= tolerance
-                        {
-                            let history_weight = camera.path_parameters.x;
-                            result = previous_pixels[history_index].rgb * history_weight
-                                + result * (1.0 - history_weight);
+                            && dot(history_guide.xyz, anchor_normal) >= HISTORY_NORMAL_THRESHOLD
+                            && history_guide.w == anchor_material;
+                        if same_surface {
+                            history_count = min(history_position.w, camera.path_parameters.x);
+                            history_color = previous_pixels[history_index].rgb;
                         }
                     }
                 }
             }
         } else {
-            // 相机静止：屏幕像素固定，直接按同像素精确累积，噪声随样本数收敛。
-            // 不检查中心命中，缺样本（背景）也计入，累积结果即无偏的像素期望值。
-            history_valid = true;
-            let history_index = pixel_index;
-            let history_count = min(previous_positions[history_index].w, MAX_SAMPLE_HISTORY);
-            if history_count > 0.0 {
-                accumulated_samples = history_count + f32(sample_count);
-                result = (
-                    previous_pixels[history_index].rgb * history_count + sample_radiance
-                ) / accumulated_samples;
-            }
+            // 相机静止：屏幕像素固定，按同像素精确累积，噪声随样本数收敛。
+            history_count = min(previous_positions[pixel_index].w, MAX_SAMPLE_HISTORY);
+            history_color = previous_pixels[pixel_index].rgb;
         }
     }
+    let total_samples = history_count + f32(sample_count);
+    let result = (history_color * history_count + sample_radiance) / total_samples;
     next_pixels[pixel_index] = vec4<f32>(result, 1.0);
     next_positions[pixel_index] = vec4<f32>(
-        select(vec3<f32>(0.0), anchor_position, history_valid),
-        select(0.0, accumulated_samples, history_valid),
+        select(vec3<f32>(0.0), anchor_position, anchor_valid),
+        total_samples,
+    );
+    next_guides[pixel_index] = vec4<f32>(
+        select(vec3<f32>(0.0), anchor_normal, anchor_valid),
+        select(0.0, anchor_material, anchor_valid),
     );
 }
