@@ -14,6 +14,10 @@ const BIN_COUNT: usize = 16;
 /// 叶节点最多容纳的引用数量。
 const MAX_LEAF_SIZE: usize = 4;
 /// 树的最大深度；超过后强制生成叶节点，保证 GPU 遍历栈不会溢出。
+///
+/// 与 `renderer/path_trace.wgsl` 的 `MAX_TRAVERSAL_STACK` 绑定：内节点最深出现在第
+/// `MAX_DEPTH - 1` 层，遍历栈峰值约为 `MAX_DEPTH + 1`。提高这个值必须同步提高栈容量，
+/// 否则遍历会越界写栈。
 const MAX_DEPTH: usize = 48;
 /// 引用总数相对图元数量的上限倍数，用于限制空间切分造成的重复引用。
 const DUPLICATION_FACTOR: usize = 4;
@@ -139,16 +143,7 @@ impl Sbvh {
 
         if primitives.is_empty() {
             return Self {
-                nodes: vec![Node {
-                    bounds: Aabb {
-                        min: Vec3::ZERO,
-                        max: Vec3::ZERO,
-                    },
-                    kind: NodeKind::Leaf {
-                        first_reference: 0,
-                        reference_count: 0,
-                    },
-                }],
+                nodes: vec![PLACEHOLDER_NODE],
                 references: Vec::new(),
             };
         }

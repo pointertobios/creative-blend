@@ -1,5 +1,6 @@
 use super::style::TEXT_FONT_SIZE;
 use super::{GuiLayer, GuiMenu, GuiRect, GuiRegionId};
+use crate::renderer::allocation::DeviceAllocation;
 
 const PLAY_BUTTON_SIZE: f32 = 36.0;
 const PLAY_BUTTON_MARGIN: f32 = 12.0;
@@ -301,3 +302,265 @@ impl GuiLayer {
 
 #[cfg(test)]
 mod tests;
+
+// ---- 设备分配悬浮子窗口 ----
+
+const ALLOC_PANEL_WIDTH: f32 = 340.0;
+const ALLOC_HEADER_HEIGHT: f32 = 26.0;
+const ALLOC_ROW_HEIGHT: f32 = 34.0;
+const ALLOC_PADDING: f32 = 10.0;
+const ALLOC_BUTTON_HEIGHT: f32 = 28.0;
+const ALLOC_TRACK_HEIGHT: f32 = 8.0;
+
+/// 设备分配子窗口的绝对布局（逻辑像素）。
+pub(crate) struct AllocationLayout {
+    pub panel: GuiRect,
+    pub close: GuiRect,
+    pub rows: Vec<GuiRect>,
+    pub tracks: Vec<GuiRect>,
+    pub apply: GuiRect,
+    pub cancel: GuiRect,
+}
+
+pub(crate) fn allocation_layout(width: f32, height: f32, device_count: usize) -> AllocationLayout {
+    let count = device_count.max(1);
+    let panel_width = ALLOC_PANEL_WIDTH.min((width - 16.0).max(200.0));
+    let panel_height = (ALLOC_HEADER_HEIGHT
+        + ALLOC_PADDING * 2.0
+        + count as f32 * ALLOC_ROW_HEIGHT
+        + ALLOC_BUTTON_HEIGHT
+        + ALLOC_PADDING)
+        .min(height);
+    let panel_x = ((width - panel_width) * 0.5).max(8.0);
+    let panel_y = ((height - panel_height) * 0.5).max(8.0);
+    let panel = GuiRect {
+        x: panel_x,
+        y: panel_y,
+        width: panel_width,
+        height: panel_height,
+    };
+    let inner_x = panel_x + ALLOC_PADDING;
+    let inner_width = (panel_width - ALLOC_PADDING * 2.0).max(0.0);
+    let rows_top = panel_y + ALLOC_HEADER_HEIGHT + ALLOC_PADDING;
+    let mut rows = Vec::with_capacity(count);
+    let mut tracks = Vec::with_capacity(count);
+    for index in 0..count {
+        let row_y = rows_top + index as f32 * ALLOC_ROW_HEIGHT;
+        rows.push(GuiRect {
+            x: inner_x,
+            y: row_y,
+            width: inner_width,
+            height: ALLOC_ROW_HEIGHT,
+        });
+        tracks.push(GuiRect {
+            x: inner_x,
+            y: row_y + 18.0,
+            width: inner_width,
+            height: ALLOC_TRACK_HEIGHT,
+        });
+    }
+    let buttons_y = panel_y + panel_height - ALLOC_PADDING - ALLOC_BUTTON_HEIGHT;
+    let button_width = ((inner_width - ALLOC_PADDING) * 0.5).max(0.0);
+    let apply = GuiRect {
+        x: inner_x,
+        y: buttons_y,
+        width: button_width,
+        height: ALLOC_BUTTON_HEIGHT,
+    };
+    let cancel = GuiRect {
+        x: inner_x + button_width + ALLOC_PADDING,
+        y: buttons_y,
+        width: button_width,
+        height: ALLOC_BUTTON_HEIGHT,
+    };
+    let close = GuiRect {
+        x: panel_x + panel_width - 24.0,
+        y: panel_y + 5.0,
+        width: 18.0,
+        height: 18.0,
+    };
+    AllocationLayout {
+        panel,
+        close,
+        rows,
+        tracks,
+        apply,
+        cancel,
+    }
+}
+
+impl GuiLayer {
+    /// 绘制设备分配子窗口；`allocation` 为编辑中的占比。
+    pub(crate) fn draw_allocation_panel(&mut self, allocation: &DeviceAllocation) {
+        let (width, height) = self.logical_size();
+        let layout = allocation_layout(width, height, allocation.devices.len());
+        let origin = [layout.panel.x, layout.panel.y];
+        let local = |rect: &GuiRect| GuiRect {
+            x: rect.x - origin[0],
+            y: rect.y - origin[1],
+            width: rect.width,
+            height: rect.height,
+        };
+        let panel = self.allocation_panel_region;
+        let panel_local = GuiRect {
+            x: 0.0,
+            y: 0.0,
+            width: layout.panel.width,
+            height: layout.panel.height,
+        };
+        self.draw_rect(panel, panel_local, COLOR_PANEL);
+        self.draw_rect_outline(panel, layout.panel.width, layout.panel.height, COLOR_BORDER);
+        self.draw_rect(
+            panel,
+            GuiRect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: layout.panel.height,
+            },
+            COLOR_ACCENT,
+        );
+        self.draw_text(panel, "Device Allocation", [10.0, 4.0], 10.0, COLOR_TEXT);
+
+        // 关闭按钮：两条交叉线。
+        let close = local(&layout.close);
+        let cross = COLOR_TEXT;
+        self.draw_line(
+            panel,
+            [close.x, close.y + 4.0],
+            [close.x + close.width, close.y + close.height - 4.0],
+            1.5,
+            cross,
+        );
+        self.draw_line(
+            panel,
+            [close.x, close.y + close.height - 4.0],
+            [close.x + close.width, close.y + 4.0],
+            1.5,
+            cross,
+        );
+
+        let percents = display_percents(allocation);
+        for (index, (device, track)) in allocation.devices.iter().zip(&layout.tracks).enumerate() {
+            let row = local(&layout.rows[index]);
+            let track = local(track);
+            let label = &device.name;
+            self.draw_text(panel, label, [row.x, row.y], TEXT_FONT_SIZE, COLOR_TEXT);
+            let percent = format!("{}%", percents[index]);
+            let percent_width = percent.chars().count() as f32 * TEXT_FONT_SIZE * 0.62;
+            self.draw_text(
+                panel,
+                &percent,
+                [row.x + row.width - percent_width, row.y],
+                TEXT_FONT_SIZE,
+                if device.adjustable() {
+                    COLOR_VALUE
+                } else {
+                    COLOR_TEXT
+                },
+            );
+            // 滑轨。
+            self.draw_rect(
+                panel,
+                GuiRect {
+                    x: track.x,
+                    y: track.y + track.height * 0.5 - 2.0,
+                    width: track.width,
+                    height: 4.0,
+                },
+                COLOR_BORDER,
+            );
+            // 已填充部分。
+            let fraction = if device.adjustable() {
+                device.share.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.draw_rect(
+                panel,
+                GuiRect {
+                    x: track.x,
+                    y: track.y + track.height * 0.5 - 2.0,
+                    width: track.width * fraction,
+                    height: 4.0,
+                },
+                if device.adjustable() {
+                    COLOR_ACCENT
+                } else {
+                    COLOR_BORDER
+                },
+            );
+            if device.adjustable() {
+                let handle_x = track.x + track.width * fraction;
+                self.draw_rect(
+                    panel,
+                    GuiRect {
+                        x: (handle_x - 5.0).max(track.x),
+                        y: track.y + track.height * 0.5 - 6.0,
+                        width: 10.0,
+                        height: 12.0,
+                    },
+                    COLOR_VALUE,
+                );
+            }
+        }
+
+        self.draw_allocation_button(panel, local(&layout.apply), "Apply");
+        self.draw_allocation_button(panel, local(&layout.cancel), "Cancel");
+    }
+
+    fn draw_allocation_button(&mut self, panel: GuiRegionId, rect: GuiRect, label: &str) {
+        self.draw_rect(panel, rect, COLOR_CONTROL);
+        self.draw_rect_outline(panel, rect.width, rect.height, COLOR_BORDER);
+        let text_width = label.chars().count() as f32 * TEXT_FONT_SIZE * 0.62;
+        let text_y = (rect.height - TEXT_FONT_SIZE * 1.25) * 0.5;
+        self.draw_text(
+            panel,
+            label,
+            [
+                rect.x + (rect.width - text_width) * 0.5,
+                rect.y + text_y.max(0.0),
+            ],
+            TEXT_FONT_SIZE,
+            COLOR_VALUE,
+        );
+    }
+}
+
+/// 各设备显示用百分比；对可调整设备按最大余数法取整，使总和恰为 100。
+fn display_percents(allocation: &DeviceAllocation) -> Vec<u32> {
+    let mut percents: Vec<u32> = allocation
+        .devices
+        .iter()
+        .map(|device| {
+            if device.adjustable() {
+                (device.share * 100.0).floor().max(0.0) as u32
+            } else {
+                0
+            }
+        })
+        .collect();
+    let total: i64 = percents.iter().map(|value| i64::from(*value)).sum();
+    let mut remainder = 100 - total;
+    if remainder != 0 {
+        let mut order: Vec<usize> = allocation
+            .devices
+            .iter()
+            .enumerate()
+            .filter(|(_, device)| device.adjustable())
+            .map(|(index, _)| index)
+            .collect();
+        order.sort_by(|&a, &b| {
+            let fa = allocation.devices[a].share * 100.0 - percents[a] as f32;
+            let fb = allocation.devices[b].share * 100.0 - percents[b] as f32;
+            fb.partial_cmp(&fa).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut cursor = 0;
+        while remainder > 0 && !order.is_empty() {
+            percents[order[cursor % order.len()]] += 1;
+            remainder -= 1;
+            cursor += 1;
+        }
+    }
+    percents
+}

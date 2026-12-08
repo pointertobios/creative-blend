@@ -63,6 +63,13 @@ impl Default for BuildCameraState {
     }
 }
 
+/// 单个采样设备的持久化占比。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AllocationShare {
+    pub id: String,
+    pub share: f32,
+}
+
 /// 路径追踪菜单的持久化参数。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,6 +79,8 @@ pub struct PathTracingGuiState {
     pub history_cap: u32,
     pub converge_blend_start: u32,
     pub converge_blend_span: u32,
+    /// 各采样设备的占比；按设备标识匹配，未知设备忽略。
+    pub allocation: Vec<AllocationShare>,
 }
 
 impl Default for PathTracingGuiState {
@@ -82,6 +91,7 @@ impl Default for PathTracingGuiState {
             history_cap: DEFAULT_HISTORY_CAP,
             converge_blend_start: DEFAULT_CONVERGE_BLEND_START,
             converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
+            allocation: Vec::new(),
         }
     }
 }

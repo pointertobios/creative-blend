@@ -19,12 +19,12 @@ use crate::{
     profile::profile_scope,
     renderer::{
         UserEvent,
+        allocation::DeviceAllocation,
         path_tracer::{
-            LatestFrame, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
-            NORMAL_MODE_VERTEX_SMOOTH, NO_TEXTURE, PathTracer, PathTracingSettings,
-            REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP,
-            REFLECTION_MODE_SPECULAR, SceneTextures, TraceFrame, TraceMaterial, TraceTriangle,
-            gaussian_normalization,
+            LatestFrame, NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
+            NORMAL_MODE_VERTEX_SMOOTH, PathTracer, PathTracingSettings, REFLECTION_MODE_DIFFUSE,
+            REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP, REFLECTION_MODE_SPECULAR, SceneTextures,
+            TraceFrame, TraceMaterial, TraceTriangle, gaussian_normalization,
         },
     },
 };
@@ -35,8 +35,7 @@ pub(crate) use model::{
     Texture, Transform,
 };
 
-use bvh::Aabb;
-pub(crate) use bvh::{NodeKind, Sbvh};
+pub(crate) use bvh::{Aabb, NodeKind, Sbvh};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct DirectionalLight {
@@ -225,9 +224,11 @@ impl World {
                 }
             };
             let reflection_map = match &mesh.surface.reflections {
-                ReflectionSource::Map { channels } => Some(channels.each_ref().map(|channel| {
-                    data.textures.push_reflection_map(&channel.texture)
-                })),
+                ReflectionSource::Map { channels } => Some(
+                    channels
+                        .each_ref()
+                        .map(|channel| data.textures.push_reflection_map(&channel.texture)),
+                ),
                 _ => None,
             };
             for (triangle_index, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
@@ -237,13 +238,10 @@ impl World {
                     ))
                 };
                 let normal = |index: u32| {
-                    (normal_matrix
-                        * glam::Vec3::from_array(mesh.vertices[index as usize].normal))
-                    .normalize_or_zero()
+                    (normal_matrix * glam::Vec3::from_array(mesh.vertices[index as usize].normal))
+                        .normalize_or_zero()
                 };
-                let uv = |index: u32| {
-                    glam::Vec2::from_array(mesh.vertices[index as usize].uv)
-                };
+                let uv = |index: u32| glam::Vec2::from_array(mesh.vertices[index as usize].uv);
                 let material = material_for(
                     &mesh.surface.reflections,
                     triangle_index,
@@ -251,11 +249,15 @@ impl World {
                     normal_mode,
                     normal_texture,
                 );
-                let material_index = u32::try_from(data.materials.len())
-                    .expect("材质数量超过 u32::MAX");
+                let material_index =
+                    u32::try_from(data.materials.len()).expect("材质数量超过 u32::MAX");
                 data.materials.push(material);
                 data.triangles.push(TraceTriangle::new(
-                    [position(indices[0]), position(indices[1]), position(indices[2])],
+                    [
+                        position(indices[0]),
+                        position(indices[1]),
+                        position(indices[2]),
+                    ],
                     [normal(indices[0]), normal(indices[1]), normal(indices[2])],
                     [uv(indices[0]), uv(indices[1]), uv(indices[2])],
                     material_index,
@@ -312,7 +314,9 @@ fn material_for(
             }),
         ReflectionSource::Map { channels } => {
             let texture = reflection_map.expect("参数图在实体展开时已上传");
-            let reflectance = channels.each_ref().map(|channel| channel.reflectance.clamp(0.0, 1.0));
+            let reflectance = channels
+                .each_ref()
+                .map(|channel| channel.reflectance.clamp(0.0, 1.0));
             return TraceMaterial {
                 normals: [normal_mode, normal_texture, 0, 0],
                 reflection: [REFLECTION_MODE_MAP, texture[0], texture[1], texture[2]],
@@ -447,11 +451,12 @@ const IDLE_SLEEP: Duration = Duration::from_millis(16);
 
 /// 启动后台世界任务所需的共享资源与初始命令。
 pub(crate) struct WorldTaskSetup {
-    pub device: Arc<Device>,
-    pub queue: Arc<Queue>,
     pub backend: Backend,
+    /// 所有 GPU 计算设备及是否负责呈现。
+    pub gpu_workers: Vec<(String, Arc<Device>, Arc<Queue>, bool)>,
     pub view: SharedView,
     pub settings: Arc<RwLock<PathTracingSettings>>,
+    pub allocation: Arc<RwLock<DeviceAllocation>>,
     pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     pub event_loop_proxy: EventLoopProxy<UserEvent>,
     pub initial_commands: Vec<WorldCommand>,
@@ -470,11 +475,11 @@ pub(crate) fn spawn_world_task(
 /// 提交后请求重绘。路径追踪之外的所有世界逻辑都由它驱动。
 async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<WorldCommand>) {
     let WorldTaskSetup {
-        device,
-        queue,
         backend,
+        gpu_workers,
         view,
         settings,
+        allocation,
         latest_frame,
         event_loop_proxy,
         initial_commands,
@@ -487,12 +492,13 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             return;
         }
     }
-    let tracer = Arc::new(Mutex::new(PathTracer::new(device, queue, backend)));
+    let tracer = Arc::new(Mutex::new(PathTracer::new(backend, gpu_workers)));
     let mut last_tick = Instant::now();
 
     loop {
         let trace_settings = *settings.read().unwrap();
-        let frame = build_trace_frame(&mut world, &view, trace_settings);
+        let device_allocation = allocation.read().unwrap().clone();
+        let frame = build_trace_frame(&mut world, &view, trace_settings, device_allocation);
         let join = frame.map(|frame| {
             let tracer = tracer.clone();
             let latest_frame = latest_frame.clone();
@@ -604,6 +610,7 @@ fn build_trace_frame(
     world: &mut World,
     view: &SharedView,
     settings: PathTracingSettings,
+    allocation: DeviceAllocation,
 ) -> Option<TraceFrame> {
     let (width, height, view_projection, camera_position) = {
         let view = view.read().unwrap();
@@ -633,6 +640,7 @@ fn build_trace_frame(
         bvh: geometry.bvh.clone(),
         light,
         settings,
+        allocation,
     })
 }
 

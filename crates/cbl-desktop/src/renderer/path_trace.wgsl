@@ -7,6 +7,8 @@ struct Camera {
     /// `w` 本帧是否运行了几何阶段（其中心命中可被 `trace` 复用）。
     path_settings: vec4<u32>,
     path_parameters: vec4<f32>,
+    /// `x` 本设备负责的起始像素行，`y` 行数；`z`、`w` 未使用。
+    row_bounds: vec4<u32>,
 };
 
 struct Light {
@@ -119,7 +121,10 @@ struct ReflectionSample {
 const PI = 3.141592653589793;
 const LIGHT_CUTOFF_COS = 0.7071067811865476;
 const LEAF_MARKER = 4294967295u;
-const MAX_TRAVERSAL_STACK = 64u;
+/// 二叉遍历栈容量。树深上限是该常量本身（`world/bvh.rs` 的 `MAX_DEPTH`，48），
+/// 内节点最深在第 47 层；每条路径最多挂 47 个待访问兄弟，再计入当前访问的节点与刚压入的
+/// 第二个孩子，峰值不超过 49 个元素。因此遍历里不再做容量检查，改动 `MAX_DEPTH` 必须同步这里。
+const MAX_TRAVERSAL_STACK = 50u;
 const FAR_DISTANCE = 1.0e30;
 /// 重投影历史校验的法线点积阈值：低于它（夹角过大或背面）视为不同表面。
 /// 取较小正值以容忍曲面相邻三角形的法线差，同时拒绝背面与背景锚点。
@@ -313,60 +318,35 @@ fn intersect_triangle(
 
 /// `inverse_direction` 是该条射线 `direction` 的逐分量倒数，已由调用方按射线算好，
 /// 避免每个节点重复做三次除法。
-fn slab_interval(
-    origin: f32,
-    direction: f32,
-    inverse_direction: f32,
-    minimum: f32,
-    maximum: f32,
-) -> vec2<f32> {
-    if abs(direction) < 1.0e-8 {
-        let inside = origin >= minimum && origin <= maximum;
-        return select(
-            vec2<f32>(FAR_DISTANCE, -FAR_DISTANCE),
-            vec2<f32>(-FAR_DISTANCE, FAR_DISTANCE),
-            inside,
-        );
-    }
-    let first = (minimum - origin) * inverse_direction;
-    let second = (maximum - origin) * inverse_direction;
-    return vec2<f32>(min(first, second), max(first, second));
-}
-
-/// 返回射线进入节点包围盒的距离；未命中时返回负数。
+///
+/// 三个轴同时求交：方向分量为 0 的轴不参与限制——原点在 slab 内视为无限区间，
+/// 在 slab 外则由 `near > far` 判为未命中。平行轴的区间用 `select` 直接覆盖，
+/// 因此即使其倒数产生的 `NaN` 也只会落在被丢弃的分量上。
 fn bounds_entry(
     origin: vec3<f32>,
     direction: vec3<f32>,
     inverse_direction: vec3<f32>,
     node: Node,
 ) -> f32 {
-    let x = slab_interval(
-        origin.x,
-        direction.x,
-        inverse_direction.x,
-        node.minimum.x,
-        node.maximum.x,
+    let minimum = node.minimum.xyz;
+    let maximum = node.maximum.xyz;
+    let first = (minimum - origin) * inverse_direction;
+    let second = (maximum - origin) * inverse_direction;
+    let parallel = abs(direction) < vec3<f32>(1.0e-8);
+    let inside = (origin >= minimum) & (origin <= maximum);
+    let low = select(
+        min(first, second),
+        select(vec3<f32>(FAR_DISTANCE), vec3<f32>(-FAR_DISTANCE), inside),
+        parallel,
     );
-    let y = slab_interval(
-        origin.y,
-        direction.y,
-        inverse_direction.y,
-        node.minimum.y,
-        node.maximum.y,
+    let high = select(
+        max(first, second),
+        select(vec3<f32>(-FAR_DISTANCE), vec3<f32>(FAR_DISTANCE), inside),
+        parallel,
     );
-    let z = slab_interval(
-        origin.z,
-        direction.z,
-        inverse_direction.z,
-        node.minimum.z,
-        node.maximum.z,
-    );
-    let near = max(max(max(x.x, y.x), z.x), 0.0);
-    let far = min(min(x.y, y.y), z.y);
-    if near > far {
-        return -1.0;
-    }
-    return near;
+    let near = max(max(low.x, low.y), max(low.z, 0.0));
+    let far = min(min(high.x, high.y), high.z);
+    return select(-1.0, near, near <= far);
 }
 
 fn trace_primary_ray(origin: vec3<f32>, direction: vec3<f32>) -> Candidate {
@@ -418,36 +398,25 @@ fn trace_primary_ray(origin: vec3<f32>, direction: vec3<f32>) -> Candidate {
             );
             let left_visible = left_entry >= 0.0 && left_entry <= nearest;
             let right_visible = right_entry >= 0.0 && right_entry <= nearest;
+            // 先访问更近的一侧；两个都在视锥内时把较远的一侧压栈。
             if left_visible && right_visible {
                 if left_entry <= right_entry {
-                    if stack_size < MAX_TRAVERSAL_STACK {
-                        stack[stack_size] = right_index;
-                        stack_size += 1u;
-                    }
-                    if stack_size < MAX_TRAVERSAL_STACK {
-                        stack[stack_size] = left_index;
-                        stack_size += 1u;
-                    }
-                } else {
-                    if stack_size < MAX_TRAVERSAL_STACK {
-                        stack[stack_size] = left_index;
-                        stack_size += 1u;
-                    }
-                    if stack_size < MAX_TRAVERSAL_STACK {
-                        stack[stack_size] = right_index;
-                        stack_size += 1u;
-                    }
-                }
-            } else if left_visible {
-                if stack_size < MAX_TRAVERSAL_STACK {
+                    stack[stack_size] = right_index;
+                    stack_size += 1u;
                     stack[stack_size] = left_index;
                     stack_size += 1u;
-                }
-            } else if right_visible {
-                if stack_size < MAX_TRAVERSAL_STACK {
+                } else {
+                    stack[stack_size] = left_index;
+                    stack_size += 1u;
                     stack[stack_size] = right_index;
                     stack_size += 1u;
                 }
+            } else if left_visible {
+                stack[stack_size] = left_index;
+                stack_size += 1u;
+            } else if right_visible {
+                stack[stack_size] = right_index;
+                stack_size += 1u;
             }
         }
     }
@@ -471,12 +440,17 @@ fn geometry_spatial_frequency(pixel: vec2<u32>, pixel_index: u32) -> f32 {
         vec2<i32>(0, -1),
         vec2<i32>(0, 1),
     );
-    let maximum_pixel = vec2<i32>(camera.viewport_frame.xy) - vec2<i32>(1);
+    let row_start = i32(camera.row_bounds.x);
+    let minimum_pixel = vec2<i32>(0, row_start);
+    let maximum_pixel = vec2<i32>(
+        i32(camera.viewport_frame.x) - 1,
+        row_start + i32(camera.row_bounds.y) - 1,
+    );
     var frequency = 0.0;
     for (var index = 0u; index < 4u; index += 1u) {
         let neighbor_pixel = vec2<u32>(clamp(
             vec2<i32>(pixel) + offsets[index],
-            vec2<i32>(0),
+            minimum_pixel,
             maximum_pixel,
         ));
         let neighbor = next_positions[neighbor_pixel.y * width + neighbor_pixel.x];
@@ -523,14 +497,10 @@ fn is_occluded(origin: vec3<f32>, direction: vec3<f32>) -> bool {
                 }
             }
         } else {
-            if stack_size < MAX_TRAVERSAL_STACK {
-                stack[stack_size] = node.indices.x;
-                stack_size += 1u;
-            }
-            if stack_size < MAX_TRAVERSAL_STACK {
-                stack[stack_size] = node.indices.y;
-                stack_size += 1u;
-            }
+            stack[stack_size] = node.indices.x;
+            stack_size += 1u;
+            stack[stack_size] = node.indices.y;
+            stack_size += 1u;
         }
     }
     return false;
@@ -911,11 +881,12 @@ fn trace_reflections(
 fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
     let height = camera.viewport_frame.y;
-    if invocation.x >= width || invocation.y >= height {
+    if invocation.x >= width || invocation.y >= camera.row_bounds.y {
         return;
     }
-    let pixel_index = invocation.y * width + invocation.x;
-    let pixel_center = vec2<f32>(invocation.xy) + vec2<f32>(0.5);
+    let y = camera.row_bounds.x + invocation.y;
+    let pixel_index = y * width + invocation.x;
+    let pixel_center = vec2<f32>(f32(invocation.x), f32(y)) + vec2<f32>(0.5);
     let ndc = vec2<f32>(
         2.0 * pixel_center.x / f32(width) - 1.0,
         1.0 - 2.0 * pixel_center.y / f32(height),
@@ -944,29 +915,31 @@ fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
 @compute @workgroup_size(8, 8)
 fn spatial(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
-    let height = camera.viewport_frame.y;
-    if invocation.x >= width || invocation.y >= height {
+    if invocation.x >= width || invocation.y >= camera.row_bounds.y {
         return;
     }
-    let pixel_index = invocation.y * width + invocation.x;
-    spatial_frequency[pixel_index] = geometry_spatial_frequency(invocation.xy, pixel_index);
+    let y = camera.row_bounds.x + invocation.y;
+    let pixel_index = y * width + invocation.x;
+    spatial_frequency[pixel_index] =
+        geometry_spatial_frequency(vec2<u32>(invocation.x, y), pixel_index);
 }
 
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
     let height = camera.viewport_frame.y;
-    if invocation.x >= width || invocation.y >= height {
+    if invocation.x >= width || invocation.y >= camera.row_bounds.y {
         return;
     }
 
-    let pixel_index = invocation.y * width + invocation.x;
+    let y = camera.row_bounds.x + invocation.y;
+    let pixel_index = y * width + invocation.x;
     let frame = camera.viewport_frame.z;
     let frame_seed = camera.viewport_frame.w;
 
     let center_ndc = vec2<f32>(
         2.0 * (f32(invocation.x) + 0.5) / f32(width) - 1.0,
-        1.0 - 2.0 * (f32(invocation.y) + 0.5) / f32(height),
+        1.0 - 2.0 * (f32(y) + 0.5) / f32(height),
     );
     let center_far = camera.inverse_view_projection * vec4<f32>(center_ndc, 1.0, 1.0);
     let center_direction = normalize(center_far.xyz / center_far.w - camera.position.xyz);
@@ -988,7 +961,7 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
         let seed = seed_base + sample_index * 277803737u;
         let jitter = low_discrepancy_sample2d(sample_index, sample_count, seed, 0u);
-        let pixel = vec2<f32>(invocation.xy) + jitter;
+        let pixel = vec2<f32>(f32(invocation.x), f32(y)) + jitter;
         let ndc = vec2<f32>(
             2.0 * pixel.x / f32(width) - 1.0,
             1.0 - 2.0 * pixel.y / f32(height),
@@ -1066,6 +1039,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         let tolerance =
                             0.01 * length(anchor_position - camera.position.xyz) + 0.001;
                         let same_surface = history_position.w > 0.0
+                            && history_pixel.y >= camera.row_bounds.x
+                            && history_pixel.y < camera.row_bounds.x + camera.row_bounds.y
                             && distance(history_position.xyz, anchor_position) <= tolerance
                             && dot(history_guide.xyz, anchor_normal) >= HISTORY_NORMAL_THRESHOLD
                             && history_guide.w == anchor_material;

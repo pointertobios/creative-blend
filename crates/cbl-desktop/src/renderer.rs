@@ -1,5 +1,6 @@
 //! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
 
+pub(crate) mod allocation;
 mod gpu_timer;
 mod gui;
 pub(crate) mod path_tracer;
@@ -7,8 +8,8 @@ pub(crate) mod path_tracer;
 use std::sync::{Arc, RwLock};
 
 use wgpu::{
-    Backend, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState, Buffer,
-    BufferBindingType, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
+    Backend, Backends, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState,
+    Buffer, BufferBindingType, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
     CurrentSurfaceTexture, Device, DeviceDescriptor, Features, FragmentState, Instance, LoadOp,
     Operations, PipelineCompilationOptions, PipelineLayoutDescriptor, PowerPreference, PresentMode,
     PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
@@ -47,6 +48,16 @@ struct ScreenUniform {
     size: [u32; 4],
 }
 
+/// 一块物理 GPU 及其计算设备；`presenting` 表示它负责呈现（其余 GPU 结果回传到它）。
+pub(crate) struct AdapterEntry {
+    pub name: String,
+    /// 设备分配使用的稳定标识。
+    pub id: String,
+    pub presenting: bool,
+    /// 计算设备与队列；创建失败时为 `None`。
+    pub device: Option<(Arc<Device>, Arc<Queue>)>,
+}
+
 pub struct Presenter {
     surface: Surface<'static>,
     device: Arc<Device>,
@@ -71,7 +82,7 @@ impl Presenter {
     pub fn new(
         window: Arc<Window>,
         latest_frame: Arc<RwLock<Option<LatestFrame>>>,
-    ) -> (Self, Arc<Device>, Arc<Queue>, Backend) {
+    ) -> (Self, Backend, Vec<AdapterEntry>) {
         let size = window.inner_size();
         let instance = Instance::default();
         let surface = instance
@@ -87,25 +98,38 @@ impl Presenter {
             .expect("没有可用的图形适配器")
         });
         log::info!("{:?}", adapter.get_info());
-        let backend = adapter.get_info().backend;
-
-        let (device, queue) = profile_scope!("renderer.init.device", {
-            let mut required_features = Features::empty();
-            if cfg!(feature = "profile") {
-                let timestamp_queries =
-                    Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-                if adapter.features().contains(timestamp_queries) {
-                    required_features |= timestamp_queries;
-                }
+        let presenting_info = adapter.get_info();
+        let backend = presenting_info.backend;
+        // 枚举所有适配器并按物理设备去重：同一块 GPU 在 Vulkan/GL 等不同后端下只保留一条，
+        // 优先 Vulkan/DX12/Metal；拥有呈现表面的适配器所在组负责呈现，其余组只参与计算。
+        let enumerated = pollster::block_on(instance.enumerate_adapters(Backends::all()));
+        let mut groups: Vec<((u32, u32), Vec<wgpu::Adapter>)> = Vec::new();
+        for candidate in enumerated {
+            let info = candidate.get_info();
+            let is_presenting_candidate = info.backend == presenting_info.backend
+                && info.device == presenting_info.device
+                && info.name == presenting_info.name;
+            // 同一物理设备的 OpenGL 副本无法承担计算，直接忽略（呈现适配器除外）。
+            if !is_presenting_candidate && info.backend == Backend::Gl {
+                continue;
             }
+            let key = (info.vendor, info.device);
+            match groups.iter_mut().find(|(group_key, _)| *group_key == key) {
+                Some((_, members)) => members.push(candidate),
+                None => groups.push((key, vec![candidate])),
+            }
+        }
+        let (device, queue) = profile_scope!("renderer.init.device", {
             pollster::block_on(adapter.request_device(&DeviceDescriptor {
                 label: Some("cbl"),
-                required_features,
+                required_features: timestamp_features(&adapter),
                 required_limits: {
                     // 路径追踪一次绑定 12 个存储缓冲，超过 WebGPU 默认的 8 个。
                     let mut limits = wgpu::Limits::default();
-                    limits.max_storage_buffers_per_shader_stage =
-                        adapter.limits().max_storage_buffers_per_shader_stage.max(12);
+                    limits.max_storage_buffers_per_shader_stage = adapter
+                        .limits()
+                        .max_storage_buffers_per_shader_stage
+                        .max(12);
                     limits
                 },
                 ..Default::default()
@@ -114,6 +138,48 @@ impl Presenter {
         });
         let device = Arc::new(device);
         let queue = Arc::new(queue);
+        let mut adapters = Vec::new();
+        for (worker_count, (_, candidates)) in groups.into_iter().enumerate() {
+            let presenting_position = candidates.iter().position(|candidate| {
+                let info = candidate.get_info();
+                info.backend == presenting_info.backend
+                    && info.device == presenting_info.device
+                    && info.name == presenting_info.name
+            });
+            let chosen = presenting_position.unwrap_or_else(|| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, candidate)| backend_rank(candidate.get_info().backend))
+                    .map(|(position, _)| position)
+                    .unwrap_or(0)
+            });
+            let info = candidates[chosen].get_info();
+            let presenting = presenting_position.is_some();
+            let device = if presenting {
+                Some((device.clone(), queue.clone()))
+            } else if matches!(
+                info.backend,
+                Backend::Vulkan | Backend::Metal | Backend::Dx12
+            ) {
+                match create_worker_device(&candidates[chosen]) {
+                    Some((device, queue)) => Some((Arc::new(device), Arc::new(queue))),
+                    None => {
+                        log::warn!("适配器 {} 不满足路径追踪限制，暂不参与计算", info.name);
+                        None
+                    }
+                }
+            } else {
+                log::warn!("适配器 {} 后端不支持计算，暂不参与计算", info.name);
+                None
+            };
+            adapters.push(AdapterEntry {
+                name: info.name,
+                id: format!("gpu:{worker_count}"),
+                presenting,
+                device,
+            });
+        }
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -224,9 +290,8 @@ impl Presenter {
                 latest_frame,
                 present_cache: Vec::new(),
             },
-            device,
-            queue,
             backend,
+            adapters,
         )
     }
 
@@ -391,5 +456,63 @@ impl Presenter {
 fn screen_uniform(width: u32, height: u32) -> ScreenUniform {
     ScreenUniform {
         size: [width, height, 0, 0],
+    }
+}
+
+/// 启用 `profile` 且适配器支持时请求 GPU 计时特性，否则不请求。
+fn timestamp_features(adapter: &wgpu::Adapter) -> Features {
+    if !cfg!(feature = "profile") {
+        return Features::empty();
+    }
+    let timestamp_queries = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    if adapter.features().contains(timestamp_queries) {
+        timestamp_queries
+    } else {
+        Features::empty()
+    }
+}
+
+/// 后端优劣排序：同一物理设备有多个后端时优先选择可做计算、成熟度更高的后端。
+fn backend_rank(backend: Backend) -> u8 {
+    match backend {
+        Backend::Vulkan => 4,
+        Backend::Dx12 => 3,
+        Backend::Metal => 2,
+        Backend::Gl => 1,
+        _ => 0,
+    }
+}
+
+/// 为一块参与采样的显卡创建计算设备；不满足路径追踪资源限制时返回 `None`。
+fn create_worker_device(adapter: &wgpu::Adapter) -> Option<(Device, Queue)> {
+    let adapter_limits = adapter.limits();
+    if adapter_limits.max_storage_buffers_per_shader_stage < 12 {
+        return None;
+    }
+    let limits = wgpu::Limits {
+        max_storage_buffers_per_shader_stage: adapter_limits.max_storage_buffers_per_shader_stage,
+        max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+        max_buffer_size: adapter_limits.max_buffer_size,
+        ..Default::default()
+    };
+    pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        label: Some("cbl worker"),
+        required_features: timestamp_features(adapter),
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backend_rank;
+    use wgpu::Backend;
+
+    #[test]
+    fn backend_rank_prefers_compute_capable_backends() {
+        assert!(backend_rank(Backend::Vulkan) > backend_rank(Backend::Dx12));
+        assert!(backend_rank(Backend::Dx12) > backend_rank(Backend::Metal));
+        assert!(backend_rank(Backend::Metal) > backend_rank(Backend::Gl));
     }
 }

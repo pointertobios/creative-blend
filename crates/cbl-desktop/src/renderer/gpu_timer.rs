@@ -44,7 +44,7 @@ impl GpuProfiler {
         _queue: &Queue,
         _labels: &'static [&'static str],
         _backend: Backend,
-        _context_name: &'static str,
+        _context_name: &str,
     ) -> Self {
         #[cfg(feature = "profile")]
         {
@@ -188,7 +188,7 @@ impl Inner {
         queue: &Queue,
         labels: &'static [&'static str],
         backend: Backend,
-        context_name: &'static str,
+        context_name: &str,
     ) -> Option<Self> {
         let required = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         if !device.features().contains(required) || labels.is_empty() || labels.len() > 16 {

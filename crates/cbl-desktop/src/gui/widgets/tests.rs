@@ -105,5 +105,20 @@ fn path_tracing_menu_is_placed_after_the_camera_menu() {
 
     assert!(path.x > camera.x);
     assert_eq!(path.y, camera.y);
-    assert_eq!(layer.menus[GuiMenu::PathTracing.index()].rows.len(), 5);
+    assert_eq!(layer.menus[GuiMenu::PathTracing.index()].rows.len(), 6);
+}
+
+#[test]
+fn allocation_panel_layout_keeps_controls_inside_panel() {
+    let layout = allocation_layout(800.0, 600.0, 3);
+    assert_eq!(layout.rows.len(), 3);
+    assert_eq!(layout.tracks.len(), 3);
+    for rect in [layout.close, layout.apply, layout.cancel] {
+        assert!(rect.x >= layout.panel.x - 0.01);
+        assert!(rect.x + rect.width <= layout.panel.x + layout.panel.width + 0.01);
+        assert!(rect.y >= layout.panel.y - 0.01);
+        assert!(rect.y + rect.height <= layout.panel.y + layout.panel.height + 0.01);
+    }
+    assert!(layout.rows[0].y < layout.rows[1].y);
+    assert!(layout.rows[1].y < layout.rows[2].y);
 }

@@ -1,0 +1,4 @@
+# 按本机 CPU 指令集编译，让 SIMD 扩展（AVX2/AVX-512、FMA）可用。
+# 代价是产物与本机绑定，不要跨机器分发 target 目录。
+[build]
+rustflags = ["-C", "target-cpu=native"]

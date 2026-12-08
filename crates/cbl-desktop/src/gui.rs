@@ -13,6 +13,7 @@ use wgpu::vertex_attr_array;
 use crate::profile::profile_scope;
 use crate::ui::{ControlId, UiAction, UiTree};
 pub use crate::ui::{UiEvent as GuiInputEvent, UiRect as GuiRect};
+pub(crate) use widgets::AllocationLayout;
 
 mod font;
 mod orientation_axis;
@@ -45,7 +46,7 @@ impl GuiMenu {
     pub(crate) fn row_count(self) -> usize {
         match self {
             GuiMenu::Camera => 2,
-            GuiMenu::PathTracing => 5,
+            GuiMenu::PathTracing => 6,
         }
     }
 }
@@ -88,6 +89,8 @@ pub struct GuiLayer {
     play_button_region: GuiRegionId,
     menus: Vec<MenuRegions>,
     world_fps_region: GuiRegionId,
+    allocation_panel_region: GuiRegionId,
+    allocation_device_count: usize,
     vertices: Vec<GuiVertex>,
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -172,6 +175,8 @@ impl GuiLayer {
             Some(world_fps_rect(logical_width, logical_height)),
             false,
         );
+        let allocation_panel_region = ui.add_control(root, None, true);
+        ui.set_visible(allocation_panel_region, false);
         let mut layer = Self {
             width,
             height,
@@ -181,6 +186,8 @@ impl GuiLayer {
             play_button_region,
             menus,
             world_fps_region,
+            allocation_panel_region,
+            allocation_device_count: 2,
             vertices: Vec::new(),
             font_system,
             swash_cache: SwashCache::new(),
@@ -257,9 +264,12 @@ impl GuiLayer {
         }
         self.ui
             .set_bounds(self.world_fps_region, Some(world_fps_rect(width, height)));
+        let allocation = widgets::allocation_layout(width, height, self.allocation_device_count);
+        self.ui
+            .set_bounds(self.allocation_panel_region, Some(allocation.panel));
     }
 
-    fn logical_position(&self, position: [f64; 2]) -> [f64; 2] {
+    pub(crate) fn logical_position(&self, position: [f64; 2]) -> [f64; 2] {
         [
             position[0] / self.scale_factor,
             position[1] / self.scale_factor,
@@ -336,6 +346,32 @@ impl GuiLayer {
 
     pub(crate) fn menu_open(&self, menu: GuiMenu) -> bool {
         self.ui.is_visible(self.menus[menu.index()].panel)
+    }
+
+    /// 当前逻辑尺寸（逻辑像素）。
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        logical_size(self.width, self.height, self.scale_factor)
+    }
+
+    pub(crate) fn allocation_panel_open(&self) -> bool {
+        self.ui.is_visible(self.allocation_panel_region)
+    }
+
+    pub(crate) fn set_allocation_panel_open(&mut self, open: bool) {
+        self.ui.set_visible(self.allocation_panel_region, open);
+    }
+
+    pub(crate) fn set_allocation_device_count(&mut self, count: usize) {
+        if self.allocation_device_count != count {
+            self.allocation_device_count = count;
+            self.update_layout();
+        }
+    }
+
+    /// 设备分配子窗口的当前布局（逻辑像素，绝对坐标）。
+    pub(crate) fn allocation_layout(&self, device_count: usize) -> AllocationLayout {
+        let (width, height) = self.logical_size();
+        widgets::allocation_layout(width, height, device_count)
     }
 
     pub(crate) fn take_menu_events(&mut self) -> Vec<(MenuEvent, GuiInputEvent)> {

@@ -6,6 +6,8 @@
 //! - Play 模式滚轮：调整垂直视场角。
 //! - 左上角摄像机菜单：调整 Build 滚轮位移与 FOVb。
 //! - 左上角路径追踪菜单：滚轮依次调整反射次数、每像素采样次数、历史样本上限、交叉淡入起点与跨度。
+//! - 路径追踪菜单的 `Devices` 行：打开设备分配悬浮窗，按占比把整屏像素行分给各显卡；
+//!   Apply 提交并重启采样，Cancel 恢复为调整前的占比，只有右上角关闭按钮收起窗口。
 //! - 右上角三向轴：GUI 非阻隔区域，指针事件继续传递给世界层。
 //!
 //! 平时使用 `ControlFlow::Wait` 只在输入或尺寸变化时重绘；滚轮移动尚未结束时
@@ -36,11 +38,12 @@ use winit::{
 
 use crate::{
     camera::Camera,
-    gui::{GuiInputEvent, GuiLayer, GuiMenu, MenuEvent},
-    gui_state::{GuiState, GuiStateSection, GuiStateStore},
+    gui::{AllocationLayout, GuiInputEvent, GuiLayer, GuiMenu, MenuEvent},
+    gui_state::{AllocationShare, GuiState, GuiStateSection, GuiStateStore},
     profile::{self, profile_scope},
     renderer::{
         Presenter, UserEvent,
+        allocation::{DeviceAllocation, SamplingDevice, SamplingDeviceKind},
         path_tracer::{
             LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS, MAX_SAMPLES,
             MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS,
@@ -67,6 +70,9 @@ pub struct App {
     presenter: Option<Presenter>,
     view: SharedView,
     settings: Arc<RwLock<PathTracingSettings>>,
+    allocation: Arc<RwLock<DeviceAllocation>>,
+    allocation_editing: DeviceAllocation,
+    allocation_drag: Option<usize>,
     latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     world_commands: Option<UnboundedSender<WorldCommand>>,
     world_runtime: Option<Runtime>,
@@ -145,11 +151,16 @@ impl App {
             converge_blend_start,
             converge_blend_span,
         };
+        let mut allocation = default_allocation();
+        apply_stored_shares(&mut allocation, &gui_state.path_tracing.allocation);
         Self {
             gui: None,
             presenter: None,
             view: Arc::new(RwLock::new(ViewState::default())),
             settings: Arc::new(RwLock::new(settings)),
+            allocation: Arc::new(RwLock::new(allocation.clone())),
+            allocation_editing: allocation,
+            allocation_drag: None,
             latest_frame: Arc::new(RwLock::new(None)),
             world_commands: None,
             world_runtime: None,
@@ -180,6 +191,16 @@ impl App {
             event_loop_proxy: Some(event_loop_proxy),
         }
     }
+}
+
+/// 尚未枚举适配器时的默认分配：单显卡独占。
+fn default_allocation() -> DeviceAllocation {
+    DeviceAllocation::new(vec![SamplingDevice {
+        id: "gpu:0".to_owned(),
+        name: "GPU".to_owned(),
+        kind: SamplingDeviceKind::Gpu,
+        share: 1.0,
+    }])
 }
 
 fn initial_world_commands() -> [WorldCommand; 2] {
@@ -254,10 +275,31 @@ impl ApplicationHandler<UserEvent> for App {
             self.gui_state.interface.camera_settings_menu.open,
         );
         self.gui = Some(gui);
-        let (presenter, device, queue, backend) = profile_scope!("renderer.init", {
+        let (presenter, backend, adapters) = profile_scope!("renderer.init", {
             Presenter::new(window.clone(), self.latest_frame.clone())
         });
         self.presenter = Some(presenter);
+        let mut allocation = build_allocation(
+            adapters
+                .iter()
+                .map(|entry| (entry.id.clone(), entry.name.clone(), entry.device.is_some())),
+        );
+        apply_stored_shares(&mut allocation, &self.gui_state.path_tracing.allocation);
+        *self.allocation.write().unwrap() = allocation.clone();
+        self.allocation_editing = allocation;
+        let gpu_workers: Vec<_> = adapters
+            .iter()
+            .filter_map(|entry| {
+                entry.device.as_ref().map(|(device, queue)| {
+                    (
+                        entry.id.clone(),
+                        device.clone(),
+                        queue.clone(),
+                        entry.presenting,
+                    )
+                })
+            })
+            .collect();
 
         let (world_commands, world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
         self.world_commands = Some(world_commands);
@@ -274,11 +316,11 @@ impl ApplicationHandler<UserEvent> for App {
         let world_task = spawn_world_task(
             &runtime,
             WorldTaskSetup {
-                device,
-                queue,
                 backend,
+                gpu_workers,
                 view: self.view.clone(),
                 settings: self.settings.clone(),
+                allocation: self.allocation.clone(),
                 latest_frame: self.latest_frame.clone(),
                 event_loop_proxy,
                 initial_commands: initial_world_commands().to_vec(),
@@ -345,8 +387,18 @@ impl ApplicationHandler<UserEvent> for App {
                         .map(|frame| frame.fps);
                     if let Some(gui) = &mut self.gui {
                         let view = self.view.read().unwrap();
+                        let allocation_open = gui.allocation_panel_open();
+                        let allocation = &self.allocation_editing;
                         profile_scope!("gui.build", {
-                            draw_gui(gui, &view.camera, fps, settings, self.play_mode);
+                            draw_gui(
+                                gui,
+                                &view.camera,
+                                fps,
+                                settings,
+                                self.play_mode,
+                                allocation,
+                                allocation_open,
+                            );
                         });
                     }
                     if let Some(presenter) = &mut self.presenter {
@@ -378,6 +430,10 @@ impl ApplicationHandler<UserEvent> for App {
                     (false, Vec::new(), Vec::new())
                 };
                 self.sync_camera_menu_focus(camera_menu_was_open);
+                if !self.play_mode && self.handle_allocation_mouse(button, state, position) {
+                    self.request_redraw();
+                    return;
+                }
                 if button == MouseButton::Left && !self.play_mode {
                     let mut activate = false;
                     for event in play_button_events {
@@ -406,13 +462,34 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if button == MouseButton::Left && !self.play_mode {
                     let mut toggles = [false; GuiMenu::ALL.len()];
+                    let mut open_allocation = false;
                     for (menu_event, event) in menu_events {
-                        if let MenuEvent::Toggle(menu) = menu_event {
-                            toggles[menu.index()] |= handle_menu_button_event(
-                                &mut self.menu_pressed[menu.index()],
-                                event,
-                            );
+                        match menu_event {
+                            MenuEvent::Toggle(menu) => {
+                                toggles[menu.index()] |= handle_menu_button_event(
+                                    &mut self.menu_pressed[menu.index()],
+                                    event,
+                                );
+                            }
+                            MenuEvent::Row {
+                                menu: GuiMenu::PathTracing,
+                                row: 5,
+                            } => {
+                                if matches!(
+                                    event,
+                                    GuiInputEvent::MouseInput {
+                                        button: MouseButton::Left,
+                                        state: ElementState::Released,
+                                    }
+                                ) {
+                                    open_allocation = true;
+                                }
+                            }
+                            MenuEvent::Row { .. } => {}
                         }
+                    }
+                    if open_allocation {
+                        self.open_allocation_panel();
                     }
                     if state == ElementState::Released {
                         self.menu_pressed = [false; GuiMenu::ALL.len()];
@@ -456,6 +533,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor.replace(position);
                 if self.play_mode {
+                    return;
+                }
+                if self.allocation_drag.is_some() {
+                    self.update_allocation_drag([position.x, position.y]);
+                    self.request_redraw();
                     return;
                 }
                 let camera_menu_was_open = self
@@ -818,10 +900,9 @@ impl App {
             return;
         }
         self.converge_blend_start_wheel -= whole;
-        let count =
-            (self.converge_blend_start as i64 + whole as i64 * i64::from(CONVERGE_BLEND_STEP))
-                .clamp(MIN_CONVERGE_BLEND as i64, MAX_CONVERGE_BLEND as i64)
-                as u32;
+        let count = (self.converge_blend_start as i64
+            + whole as i64 * i64::from(CONVERGE_BLEND_STEP))
+        .clamp(MIN_CONVERGE_BLEND as i64, MAX_CONVERGE_BLEND as i64) as u32;
         if count != self.converge_blend_start {
             self.converge_blend_start = count;
             self.publish_settings();
@@ -838,10 +919,10 @@ impl App {
             return;
         }
         self.converge_blend_span_wheel -= whole;
-        let count =
-            (self.converge_blend_span as i64 + whole as i64 * i64::from(CONVERGE_BLEND_STEP))
-                .clamp(MIN_CONVERGE_BLEND_SPAN as i64, MAX_CONVERGE_BLEND as i64)
-                as u32;
+        let count = (self.converge_blend_span as i64
+            + whole as i64 * i64::from(CONVERGE_BLEND_STEP))
+        .clamp(MIN_CONVERGE_BLEND_SPAN as i64, MAX_CONVERGE_BLEND as i64)
+            as u32;
         if count != self.converge_blend_span {
             self.converge_blend_span = count;
             self.publish_settings();
@@ -888,6 +969,8 @@ impl App {
         self.gui_state.path_tracing.history_cap = self.history_cap;
         self.gui_state.path_tracing.converge_blend_start = self.converge_blend_start;
         self.gui_state.path_tracing.converge_blend_span = self.converge_blend_span;
+        self.gui_state.path_tracing.allocation =
+            allocation_shares(&self.allocation.read().unwrap());
         if let Some(gui) = &self.gui {
             self.gui_state.interface.camera_settings_menu.open = gui.menu_open(GuiMenu::Camera);
         }
@@ -952,6 +1035,112 @@ impl App {
         if let Some(window) = &self.window {
             window.set_cursor(icon);
         }
+    }
+
+    fn open_allocation_panel(&mut self) {
+        self.allocation_drag = None;
+        self.allocation_editing = self.allocation.read().unwrap().clone();
+        if let Some(gui) = &mut self.gui {
+            gui.set_allocation_device_count(self.allocation_editing.devices.len());
+            gui.set_allocation_panel_open(true);
+        }
+        self.request_redraw();
+    }
+
+    fn close_allocation_panel(&mut self) {
+        self.allocation_drag = None;
+        if let Some(gui) = &mut self.gui {
+            gui.set_allocation_panel_open(false);
+        }
+        self.request_redraw();
+    }
+
+    fn apply_allocation(&mut self) {
+        *self.allocation.write().unwrap() = self.allocation_editing.clone();
+        self.mark_gui_state_dirty(GuiStateSection::PathTracing);
+    }
+
+    fn cancel_allocation(&mut self) {
+        self.allocation_editing = self.allocation.read().unwrap().clone();
+    }
+
+    /// 处理设备分配子窗口内的鼠标按下/抬起；返回 `true` 表示事件已被消费。
+    fn handle_allocation_mouse(
+        &mut self,
+        button: MouseButton,
+        state: ElementState,
+        physical: [f64; 2],
+    ) -> bool {
+        if button != MouseButton::Left {
+            return false;
+        }
+        let Some(gui) = self.gui.as_ref() else {
+            return false;
+        };
+        if !gui.allocation_panel_open() {
+            return false;
+        }
+        let logical = gui.logical_position(physical);
+        let count = self.allocation_editing.devices.len();
+        let layout = gui.allocation_layout(count);
+        match state {
+            ElementState::Pressed => {
+                if rect_contains(&layout.close, logical) {
+                    self.close_allocation_panel();
+                    return true;
+                }
+                if rect_contains(&layout.apply, logical) {
+                    self.apply_allocation();
+                    self.request_redraw();
+                    return true;
+                }
+                if rect_contains(&layout.cancel, logical) {
+                    self.cancel_allocation();
+                    self.request_redraw();
+                    return true;
+                }
+                if let Some(index) = slider_index_at(&layout, &self.allocation_editing, logical) {
+                    self.allocation_drag = Some(index);
+                    self.update_allocation_from_pointer(logical);
+                    self.request_redraw();
+                    return true;
+                }
+                rect_contains(&layout.panel, logical)
+            }
+            ElementState::Released => {
+                if self.allocation_drag.take().is_some() {
+                    return true;
+                }
+                rect_contains(&layout.panel, logical)
+            }
+        }
+    }
+
+    fn update_allocation_drag(&mut self, physical: [f64; 2]) {
+        let Some(gui) = self.gui.as_ref() else {
+            return;
+        };
+        let logical = gui.logical_position(physical);
+        self.update_allocation_from_pointer(logical);
+    }
+
+    fn update_allocation_from_pointer(&mut self, logical: [f64; 2]) {
+        let Some(index) = self.allocation_drag else {
+            return;
+        };
+        let Some(gui) = self.gui.as_ref() else {
+            return;
+        };
+        let count = self.allocation_editing.devices.len();
+        let layout = gui.allocation_layout(count);
+        let Some(track) = layout.tracks.get(index) else {
+            return;
+        };
+        if track.width <= 0.0 {
+            return;
+        }
+        let value = ((logical[0] as f32 - track.x) / track.width).clamp(0.0, 1.0);
+        self.allocation_editing.set_share(index, value);
     }
 
     fn request_redraw(&self) {
@@ -1062,6 +1251,96 @@ fn scroll_lines(delta: &MouseScrollDelta) -> (f32, f32) {
     }
 }
 
+fn rect_contains(rect: &crate::gui::GuiRect, point: [f64; 2]) -> bool {
+    rect.contains(point)
+}
+
+fn slider_index_at(
+    layout: &AllocationLayout,
+    allocation: &DeviceAllocation,
+    point: [f64; 2],
+) -> Option<usize> {
+    for (index, track) in layout.tracks.iter().enumerate() {
+        let Some(device) = allocation.devices.get(index) else {
+            continue;
+        };
+        if !device.adjustable() {
+            continue;
+        }
+        let top = track.y - 6.0;
+        let bottom = track.y + track.height + 6.0;
+        if point[0] >= track.x as f64
+            && point[0] < (track.x + track.width) as f64
+            && point[1] >= top as f64
+            && point[1] < bottom as f64
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn allocation_shares(allocation: &DeviceAllocation) -> Vec<AllocationShare> {
+    allocation
+        .devices
+        .iter()
+        .filter(|device| device.adjustable())
+        .map(|device| AllocationShare {
+            id: device.id.clone(),
+            share: device.share,
+        })
+        .collect()
+}
+
+/// 按枚举结果生成默认分配：所有能参与计算的显卡平分整屏像素行。
+fn build_allocation(gpus: impl IntoIterator<Item = (String, String, bool)>) -> DeviceAllocation {
+    let mut devices: Vec<SamplingDevice> = gpus
+        .into_iter()
+        .map(|(id, name, computes)| SamplingDevice {
+            id,
+            name,
+            kind: if computes {
+                SamplingDeviceKind::Gpu
+            } else {
+                SamplingDeviceKind::UnavailableGpu
+            },
+            share: 0.0,
+        })
+        .collect();
+    let computing = devices
+        .iter()
+        .filter(|device| device.kind == SamplingDeviceKind::Gpu)
+        .count();
+    if computing == 0 {
+        devices.insert(
+            0,
+            SamplingDevice {
+                id: "gpu:0".to_owned(),
+                name: "GPU".to_owned(),
+                kind: SamplingDeviceKind::Gpu,
+                share: 1.0,
+            },
+        );
+    } else {
+        let share = 1.0 / computing as f32;
+        for device in &mut devices {
+            if device.kind == SamplingDeviceKind::Gpu {
+                device.share = share;
+            }
+        }
+    }
+    DeviceAllocation::new(devices)
+}
+
+fn apply_stored_shares(allocation: &mut DeviceAllocation, stored: &[AllocationShare]) {
+    for device in &mut allocation.devices {
+        if let Some(saved) = stored.iter().find(|saved| saved.id == device.id) {
+            device.share = saved.share;
+        }
+    }
+    allocation.normalize();
+}
+
 /// 绘制当前帧的全部屏幕空间 GUI；Play 模式下隐藏菜单与三向轴。
 fn draw_gui(
     gui: &mut GuiLayer,
@@ -1069,6 +1348,8 @@ fn draw_gui(
     fps: Option<f32>,
     settings: PathTracingSettings,
     play_mode: bool,
+    allocation: &DeviceAllocation,
+    allocation_open: bool,
 ) {
     gui.begin_frame();
     if !play_mode {
@@ -1103,8 +1384,13 @@ fn draw_gui(
                     ("History cap", history.as_str()),
                     ("Converge blend", blend_start.as_str()),
                     ("Blend ramp", blend_span.as_str()),
+                    ("Devices", "open"),
                 ],
             );
+            if allocation_open {
+                gui.set_allocation_device_count(allocation.devices.len());
+                gui.draw_allocation_panel(allocation);
+            }
         });
     }
     profile_scope!("gui.fps_overlay", {
@@ -1141,6 +1427,14 @@ mod tests {
         DEFAULT_SAMPLES,
     };
 
+    /// 两块显卡各占一半的分配，用于检查多显卡的拖动与提交行为。
+    fn two_gpu_allocation() -> DeviceAllocation {
+        build_allocation(vec![
+            ("gpu:0".to_owned(), "A".to_owned(), true),
+            ("gpu:1".to_owned(), "B".to_owned(), true),
+        ])
+    }
+
     fn test_app(gui: Option<GuiLayer>) -> App {
         let (world_commands, _world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
         App {
@@ -1154,6 +1448,9 @@ mod tests {
                 converge_blend_start: DEFAULT_CONVERGE_BLEND_START,
                 converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
             })),
+            allocation: Arc::new(RwLock::new(default_allocation())),
+            allocation_editing: default_allocation(),
+            allocation_drag: None,
             latest_frame: Arc::new(RwLock::new(None)),
             world_commands: Some(world_commands),
             world_runtime: None,
@@ -1428,5 +1725,62 @@ mod tests {
             },
         ));
         assert!(!pressed);
+    }
+    #[test]
+    fn allocation_drag_scales_other_devices_proportionally() {
+        let mut app = test_app(Some(GuiLayer::new(800, 600)));
+        *app.allocation.write().unwrap() = two_gpu_allocation();
+        app.open_allocation_panel();
+        let count = app.allocation_editing.devices.len();
+        let layout = app.gui.as_ref().unwrap().allocation_layout(count);
+        let track = layout.tracks[0];
+        let physical = [
+            (track.x + track.width * 0.8) as f64,
+            (track.y + track.height * 0.5) as f64,
+        ];
+        assert!(app.handle_allocation_mouse(MouseButton::Left, ElementState::Pressed, physical));
+        let shares: Vec<f32> = app
+            .allocation_editing
+            .devices
+            .iter()
+            .map(|device| device.share)
+            .collect();
+        assert!((shares[0] - 0.8).abs() < 0.05, "dragged share {shares:?}");
+        assert!((shares.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!(app.allocation_drag.is_some());
+        assert!(app.handle_allocation_mouse(MouseButton::Left, ElementState::Released, physical));
+        assert!(app.allocation_drag.is_none());
+    }
+
+    #[test]
+    fn default_allocation_splits_rows_evenly_across_computing_gpus() {
+        let allocation = build_allocation(vec![
+            ("gpu:0".to_owned(), "A".to_owned(), true),
+            ("gpu:1".to_owned(), "B".to_owned(), true),
+            ("gpu:2".to_owned(), "C".to_owned(), false),
+        ]);
+        assert!((allocation.devices[0].share - 0.5).abs() < 1e-6);
+        assert!((allocation.devices[1].share - 0.5).abs() < 1e-6);
+        assert_eq!(allocation.devices[2].share, 0.0, "不可用显卡不参与分配");
+        assert_eq!(allocation.devices.len(), 3);
+    }
+
+    #[test]
+    fn allocation_apply_commits_and_cancel_reverts() {
+        let mut app = test_app(Some(GuiLayer::new(800, 600)));
+        *app.allocation.write().unwrap() = two_gpu_allocation();
+        app.open_allocation_panel();
+        app.allocation_editing.set_share(0, 0.5);
+        app.cancel_allocation();
+        assert_eq!(app.allocation_editing, *app.allocation.read().unwrap());
+
+        app.allocation_editing.set_share(0, 1.0);
+        app.apply_allocation();
+        assert_eq!(*app.allocation.read().unwrap(), app.allocation_editing);
+        assert_eq!(
+            app.allocation.read().unwrap().devices[1].share,
+            0.0,
+            "另一块显卡的占比应为 0"
+        );
     }
 }

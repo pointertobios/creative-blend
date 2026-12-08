@@ -8,8 +8,8 @@ use glam::{Mat4, Vec2, Vec3};
 use wgpu::{
     Backend, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, Buffer,
     BufferBindingType, BufferUsages, ComputePipeline, ComputePipelineDescriptor, Device,
-    PipelineCompilationOptions, PipelineLayoutDescriptor, PollType, Queue, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, SubmissionIndex, util::DeviceExt,
+    PipelineCompilationOptions, PipelineLayoutDescriptor, Queue, ShaderModuleDescriptor,
+    ShaderSource, ShaderStages, util::DeviceExt,
 };
 
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
     world::{DirectionalLight, NodeKind, Sbvh, Texture},
 };
 
+use super::allocation::DeviceAllocation;
 use super::gpu_timer::GpuProfiler;
 
 const WORKGROUP_SIZE: u32 = 8;
@@ -177,12 +178,7 @@ impl SceneTextures {
         let index = u32::try_from(self.infos.len()).expect("贴图数量超过 u32::MAX");
         let offset = u32::try_from(self.pixels.len()).expect("贴图像素数量超过 u32::MAX");
         self.infos.push(TraceTextureInfo {
-            extent: [
-                offset,
-                texture.width.max(1),
-                texture.height.max(1),
-                0,
-            ],
+            extent: [offset, texture.width.max(1), texture.height.max(1), 0],
         });
         let texels = texture.texel_count();
         let mut packed = Vec::with_capacity(texels);
@@ -327,6 +323,8 @@ pub(crate) struct TraceFrame {
     pub bvh: Arc<Sbvh>,
     pub light: DirectionalLight,
     pub settings: PathTracingSettings,
+    /// 本帧各采样设备的整屏行分工。
+    pub allocation: DeviceAllocation,
 }
 
 /// 路径追踪菜单可调参数：反射次数、每像素采样次数、每像素历史样本上限，
@@ -372,7 +370,9 @@ struct InflightSubmissions<T> {
 
 impl<T> Default for InflightSubmissions<T> {
     fn default() -> Self {
-        Self { slots: [None, None] }
+        Self {
+            slots: [None, None],
+        }
     }
 }
 
@@ -390,71 +390,48 @@ impl<T> InflightSubmissions<T> {
     }
 }
 
-/// 每帧把场景快照交给一个 tokio 任务；任务之间共享这些 GPU 资源。
-///
-/// 计算提交只等待最旧的一帧，因此同时最多两帧在 GPU 上在飞（见
-/// [`PathTracer::wait_oldest_submission`]）：本帧的编码与提交与上一帧的执行重叠。
-pub(crate) struct PathTracer {
-    device: Arc<Device>,
-    queue: Arc<Queue>,
-    geometry_pipeline: ComputePipeline,
-    spatial_pipeline: ComputePipeline,
-    trace_pipeline: ComputePipeline,
-    bind_group_layout: BindGroupLayout,
-    gpu_profiler: GpuProfiler,
-    buffers: Option<TraceBuffers>,
-    input: Option<TraceInput>,
-    read_index: usize,
-    frame_index: u32,
-    frame_seed: u32,
-    previous_view_projection: [[f32; 4]; 4],
-    /// 在飞的计算提交，最多两个。
-    inflight: InflightSubmissions<SubmissionIndex>,
-    /// 上一帧提交完成的时刻，用于计算渲染吞吐；`None` 表示还没有可用的采样。
-    last_completion_at: Option<Instant>,
-    /// 已提交的计算帧数，用于把冷启动计时与具体提交对齐。
-    submitted: u64,
-    /// 需要报告冷启动耗时的「提交编号、编码开始时刻」。
-    first_frame_probe: Option<(u64, Instant)>,
-    smoothed_fps: f32,
-    last_key: Option<TraceKey>,
+/// 单个 GPU 设备上的路径追踪计算管线与绑定布局。
+struct GpuPipelines {
+    geometry: ComputePipeline,
+    spatial: ComputePipeline,
+    trace: ComputePipeline,
+    layout: BindGroupLayout,
 }
 
-impl PathTracer {
-    pub fn new(device: Arc<Device>, queue: Arc<Queue>, backend: Backend) -> Self {
+impl GpuPipelines {
+    fn new(device: &Device) -> Self {
         let shader = profile_scope!("path_tracer.init.shader", {
             device.create_shader_module(ShaderModuleDescriptor {
                 label: Some("path tracing compute shader"),
                 source: ShaderSource::Wgsl(include_str!("path_trace.wgsl").into()),
             })
         });
-        let compute_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("path tracing"),
-                entries: &[
-                    uniform_entry(0),
-                    storage_entry(1, true),
-                    storage_entry(2, false),
-                    storage_entry(3, true),
-                    uniform_entry(4),
-                    storage_entry(5, false),
-                    storage_entry(6, true),
-                    storage_entry(7, false),
-                    storage_entry(8, true),
-                    storage_entry(9, true),
-                    storage_entry(10, true),
-                    storage_entry(11, true),
-                    storage_entry(12, true),
-                    storage_entry(13, true),
-                    storage_entry(14, true),
-                    storage_entry(15, false),
-                    storage_entry(16, false),
-                    storage_entry(17, false),
-                ],
-            });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("path tracing"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, true),
+                uniform_entry(4),
+                storage_entry(5, false),
+                storage_entry(6, true),
+                storage_entry(7, false),
+                storage_entry(8, true),
+                storage_entry(9, true),
+                storage_entry(10, true),
+                storage_entry(11, true),
+                storage_entry(12, true),
+                storage_entry(13, true),
+                storage_entry(14, true),
+                storage_entry(15, false),
+                storage_entry(16, false),
+                storage_entry(17, false),
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("path tracing"),
-            bind_group_layouts: &[Some(&compute_bind_group_layout)],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let create_pipeline = |label: &str, entry_point: &str| {
@@ -467,45 +444,71 @@ impl PathTracer {
                 cache: None,
             })
         };
-        let geometry_pipeline = profile_scope!("path_tracer.init.geometry_pipeline", {
-            create_pipeline("path tracing geometry", "geometry")
-        });
-        let spatial_pipeline = profile_scope!("path_tracer.init.spatial_pipeline", {
-            create_pipeline("path tracing spatial frequency", "spatial")
-        });
-        let trace_pipeline = profile_scope!("path_tracer.init.trace_pipeline", {
-            create_pipeline("path tracing", "trace")
-        });
-        let gpu_profiler = profile_scope!("path_tracer.init.gpu_profiler", {
-            GpuProfiler::new(
-                &device,
-                &queue,
-                &["gpu.trace.geometry", "gpu.trace.paths"],
-                backend,
-                "wgpu trace",
-            )
-        });
-
         Self {
-            device,
-            queue,
-            geometry_pipeline,
-            spatial_pipeline,
-            trace_pipeline,
-            bind_group_layout: compute_bind_group_layout,
-            gpu_profiler,
-            buffers: None,
+            geometry: create_pipeline("path tracing geometry", "geometry"),
+            spatial: create_pipeline("path tracing spatial frequency", "spatial"),
+            trace: create_pipeline("path tracing", "trace"),
+            layout,
+        }
+    }
+}
+
+/// 多 GPU 采样调度：每块显卡各自维护历史缓冲与「两帧在飞」提交，按分配的行分工；
+/// 其中一块设备负责呈现，其余设备的结果经宿主回传到它的呈现缓冲。
+pub(crate) struct PathTracer {
+    workers: Vec<GpuWorker>,
+    presenting: usize,
+    input: Option<TraceInput>,
+    read_index: usize,
+    frame_index: u32,
+    frame_seed: u32,
+    previous_view_projection: [[f32; 4]; 4],
+    /// 上一次整帧发布完成的时刻，用于计算整帧吞吐。
+    last_publish_at: Option<Instant>,
+    smoothed_fps: f32,
+    publish_buffers: Option<PublishBuffers>,
+    /// 最近一次发布出去的帧序号，避免同一帧重复发布。
+    published_frame: Option<u32>,
+    last_key: Option<TraceKey>,
+    last_allocation: Option<DeviceAllocation>,
+}
+
+/// 一帧内所有 GPU 共享的相机与随机序列参数。
+#[derive(Clone, Copy)]
+struct FrameParams {
+    frame_index: u32,
+    frame_seed: u32,
+    camera_moved: bool,
+    previous_view_projection: [[f32; 4]; 4],
+    read_index: usize,
+}
+
+impl PathTracer {
+    pub fn new(backend: Backend, gpus: Vec<(String, Arc<Device>, Arc<Queue>, bool)>) -> Self {
+        let presenting = gpus
+            .iter()
+            .position(|(_, _, _, presenting)| *presenting)
+            .expect("至少需要一个负责呈现的 GPU");
+        let workers = gpus
+            .into_iter()
+            .map(|(id, device, queue, presenting)| {
+                GpuWorker::new(id, device, queue, presenting, backend)
+            })
+            .collect();
+        Self {
+            workers,
+            presenting,
             input: None,
             read_index: 0,
             frame_index: 0,
             frame_seed: random_frame_seed(),
             previous_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-            inflight: InflightSubmissions::default(),
-            last_completion_at: None,
-            submitted: 0,
-            first_frame_probe: None,
+            last_publish_at: None,
             smoothed_fps: 0.0,
+            publish_buffers: None,
+            published_frame: None,
             last_key: None,
+            last_allocation: None,
         }
     }
 }
@@ -545,6 +548,7 @@ struct CameraUniform {
     viewport_frame: [u32; 4],
     path_settings: [u32; 4],
     path_parameters: [f32; 4],
+    row_bounds: [u32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -588,12 +592,42 @@ fn trace_nodes(bvh: &Sbvh) -> Vec<TraceNode> {
 
 struct TraceBuffers {
     camera: Buffer,
-    display: Arc<Buffer>,
-    spatial_frequency: Arc<Buffer>,
-    bind_groups: [BindGroup; 2],
+    /// 按帧序号奇偶分开的合成目标：相邻两帧同时写同一块缓冲会撕裂，也无法整帧拷贝。
+    display: [Arc<Buffer>; 2],
+    spatial_frequency: [Arc<Buffer>; 2],
+    bind_groups: [[BindGroup; 2]; 2],
     scene_key: SceneKey,
     width: u32,
+}
+
+/// 一整帧全部算完后拷贝到这里的呈现缓冲；呈现线程只读它，新一帧的写入不会与呈现交错。
+struct PublishBuffers {
+    display: Arc<Buffer>,
+    spatial_frequency: Arc<Buffer>,
+    width: u32,
     height: u32,
+}
+
+fn create_publish_buffers(device: &Device, width: u32, height: u32) -> PublishBuffers {
+    let pixel_count = u64::from(width) * u64::from(height);
+    let display = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("path tracing published pixels"),
+        size: pixel_count * 16,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let spatial_frequency = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("path tracing published frequency"),
+        size: pixel_count * 4,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    PublishBuffers {
+        display: Arc::new(display),
+        spatial_frequency: Arc::new(spatial_frequency),
+        width,
+        height,
+    }
 }
 
 fn random_frame_seed() -> u32 {
@@ -605,70 +639,22 @@ fn random_frame_seed() -> u32 {
 }
 
 impl PathTracer {
-    /// 等待最旧的在飞计算提交完成，把在飞帧数限制为 2，使本帧的编码与提交能和上一帧的
-    /// GPU 执行重叠；返回 `false` 表示等待失败，调用方应停止后续 tick。
-    ///
-    /// 跨帧共享的显存全部由同一队列按提交顺序访问（双缓冲的历史缓冲、单缓冲的
-    /// `exact_accumulation`/`display`、每帧一次的相机 uniform 写入），因此等待只为节奏与
-    /// 吞吐，不是显存安全的必要条件。
-    fn wait_oldest_submission(&mut self) -> bool {
-        let Some(previous) = self.inflight.take_wait_target() else {
-            return true;
-        };
-        let poll_result = profile_scope!("trace.gpu_wait", {
-            self.device.poll(PollType::Wait {
-                submission_index: Some(previous),
-                timeout: None,
-            })
-        });
-        if let Err(error) = poll_result {
-            log::error!("路径追踪计算提交失败：{error}");
-            return false;
-        }
-        let now = Instant::now();
-        let waited = self.submitted.saturating_sub(1);
-        if let Some((probe, started)) = self.first_frame_probe
-            && probe == waited
-        {
-            self.first_frame_probe = None;
-            log::info!(
-                "First path tracing sample completed in {:.2}s",
-                now.duration_since(started).as_secs_f32()
-            );
-        }
-        if let Some(previous_completion) = self.last_completion_at {
-            let elapsed = now.duration_since(previous_completion).as_secs_f32();
-            if elapsed > 0.0 {
-                let current_fps = elapsed.recip();
-                self.smoothed_fps = if self.smoothed_fps == 0.0 {
-                    current_fps
-                } else {
-                    self.smoothed_fps * 0.8 + current_fps * 0.2
-                };
-            }
-        }
-        self.last_completion_at = Some(now);
-        true
-    }
-
-    /// 渲染一个 tick 的帧：先等待最旧的在飞提交，再编码并提交本帧。返回 `false` 表示
-    /// GPU 提交失败，调用方应停止后续 tick。
+    /// 渲染一个 tick 的帧。所有 GPU 各自提交本帧分到的行（两帧在飞），负责呈现的设备直接写
+    /// 呈现缓冲，其余设备在等到更早的提交后回传结果。
+    /// 返回 `false` 表示呈现设备提交失败，调用方应停止后续 tick。
     pub fn render_frame(
         &mut self,
         frame: TraceFrame,
         latest_frame: &RwLock<Option<LatestFrame>>,
     ) -> bool {
-        if !self.wait_oldest_submission() {
-            return false;
-        }
+        let allocation = frame.allocation.clone();
         let reflections = frame
             .settings
             .reflections
             .clamp(MIN_REFLECTIONS, MAX_REFLECTIONS);
         let samples = frame.settings.samples.clamp(MIN_SAMPLES, MAX_SAMPLES);
         let history_cap = clamp_history_cap(frame.settings.history_cap);
-        let converge_blend_start =
-            clamp_converge_blend_start(frame.settings.converge_blend_start);
+        let converge_blend_start = clamp_converge_blend_start(frame.settings.converge_blend_start);
         let converge_blend_span = clamp_converge_blend_span(frame.settings.converge_blend_span);
         let key = TraceKey {
             width: frame.width,
@@ -709,145 +695,502 @@ impl PathTracer {
                 converge_blend_span,
             });
         }
+
+        if self.last_allocation.as_ref() != Some(&allocation) {
+            self.last_allocation = Some(allocation.clone());
+            self.restart_accumulation();
+        }
+
+        // 呈现设备的缓冲是所有设备结果的合成目标，必须始终可用；场景变化时它会被重建。
+        let buffers_rebuilt = {
+            let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
+            self.workers[self.presenting].ensure_buffers(input)
+        };
+        if buffers_rebuilt {
+            log::info!("Path tracing scene buffers rebuilt");
+            self.restart_accumulation();
+        }
+        let (width, height) = {
+            let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
+            (input.width, input.height)
+        };
+        self.ensure_publish_buffers(width, height);
+
+        let present_target = {
+            let worker = &self.workers[self.presenting];
+            let buffers = worker.buffers.as_ref().expect("呈现设备缓冲已创建");
+            PresentTarget {
+                queue: worker.queue.clone(),
+                display: buffers.display.clone(),
+                frequency: buffers.spatial_frequency.clone(),
+            }
+        };
+
+        let rows = allocation.row_ranges(height);
+        let mut assignments: Vec<Option<std::ops::Range<u32>>> = vec![None; self.workers.len()];
+        for (device_index, range) in &rows {
+            let id = &allocation.devices[*device_index].id;
+            if let Some(position) = self.workers.iter().position(|worker| &worker.id == id) {
+                assignments[position] = Some(range.clone());
+            }
+        }
+
+        // 先让每块设备退休自己最旧的一次提交，等所有设备都把同一帧算完再发布，
+        // 否则各设备进度不同，屏幕上会同时出现不同帧的行（撕裂）。
+        let active: Vec<bool> = (0..self.workers.len())
+            .map(|index| {
+                self.workers[index].presenting
+                    || assignments[index]
+                        .as_ref()
+                        .is_some_and(|rows| !rows.is_empty())
+            })
+            .collect();
+        if let Some(completed) = self.retire_completed_frame(&present_target, &active) {
+            self.publish(completed, &present_target, latest_frame);
+        }
+
         let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
+        let frame_index = self.frame_index;
+        let frame_seed = self.frame_seed;
+        let read_index = self.read_index;
+        let camera_moved = input.view_projection != self.previous_view_projection;
+        let params = FrameParams {
+            frame_index,
+            frame_seed,
+            camera_moved,
+            previous_view_projection: self.previous_view_projection,
+            read_index,
+        };
+
+        for index in 0..self.workers.len() {
+            let rows = assignments[index].clone().unwrap_or(0..0);
+            if !self.workers[index].presenting && rows.is_empty() {
+                continue;
+            }
+            let submitted = self.workers[index].submit(input, &params, &rows);
+            if index == self.presenting && !submitted {
+                return false;
+            }
+        }
+
+        self.read_index = 1 - read_index;
+        self.previous_view_projection = input.view_projection;
+        self.frame_index = frame_index.saturating_add(1);
+        self.frame_seed = frame_seed.wrapping_add(0x9e37_79b9);
+        true
+    }
+
+    /// 让每块设备退休自己最旧的一次提交，结果随之上传到呈现缓冲。
+    ///
+    /// 只有所有参与本帧的设备都完成了同一帧才返回该帧序号（进度不齐时取最慢的那个），
+    /// 并且不会重复返回已经发布过的帧。
+    fn retire_completed_frame(&mut self, present: &PresentTarget, active: &[bool]) -> Option<u32> {
+        let completed: Vec<Option<u32>> = self
+            .workers
+            .iter_mut()
+            .map(|worker| {
+                if let Some(frame) = worker.retire_oldest(present) {
+                    worker.completed_frame = Some(frame);
+                }
+                worker.completed_frame
+            })
+            .collect();
+        let frame = completed_frame(active, &completed)?;
+        if self
+            .published_frame
+            .is_some_and(|published| published >= frame)
+        {
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// 把已完成的一整帧拷进呈现缓冲并发布；帧率按整帧完成的间隔计算。
+    fn publish(
+        &mut self,
+        frame_index: u32,
+        present: &PresentTarget,
+        latest_frame: &RwLock<Option<LatestFrame>>,
+    ) {
+        let Some(publish) = self.publish_buffers.as_ref() else {
+            return;
+        };
+        self.published_frame = Some(frame_index);
+        let (width, height) = (publish.width, publish.height);
+        let published_display = publish.display.clone();
+        let published_frequency = publish.spatial_frequency.clone();
+
+        let device = self.workers[self.presenting].device.clone();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("path tracing publish"),
+        });
+        // 该帧的呈现缓冲不会被下一帧（另一组）触碰，拷贝得到的是一整帧一致的结果。
+        encoder.copy_buffer_to_buffer(
+            present.display(frame_index),
+            0,
+            &published_display,
+            0,
+            u64::from(width) * u64::from(height) * 16,
+        );
+        encoder.copy_buffer_to_buffer(
+            present.frequency(frame_index),
+            0,
+            &published_frequency,
+            0,
+            u64::from(width) * u64::from(height) * 4,
+        );
+        present.queue.submit([encoder.finish()]);
+
+        let now = Instant::now();
+        if let Some(previous) = self.last_publish_at {
+            let elapsed = now.duration_since(previous).as_secs_f32();
+            if elapsed > 0.0 {
+                let current = elapsed.recip();
+                self.smoothed_fps = if self.smoothed_fps == 0.0 {
+                    current
+                } else {
+                    self.smoothed_fps * 0.8 + current * 0.2
+                };
+            }
+        }
+        self.last_publish_at = Some(now);
+
+        *latest_frame.write().unwrap() = Some(LatestFrame {
+            pixels: published_display,
+            spatial_frequency: published_frequency,
+            width,
+            height,
+            fps: self.smoothed_fps,
+        });
+    }
+
+    /// 呈现缓冲按整屏尺寸创建，分辨率变化时重建。
+    fn ensure_publish_buffers(&mut self, width: u32, height: u32) {
+        let matches = self
+            .publish_buffers
+            .as_ref()
+            .is_some_and(|buffers| buffers.width == width && buffers.height == height);
+        if matches {
+            return;
+        }
+        let device = self.workers[self.presenting].device.clone();
+        self.publish_buffers = Some(create_publish_buffers(&device, width, height));
+    }
+
+    /// 丢弃所有设备的在飞提交与历史结果，从第 0 帧重新累积。
+    ///
+    /// 只在历史缓冲失效时调用：场景缓冲重建或设备分配变化。仅相机或参数变化不重置，
+    /// 否则时序积累与「两帧在飞」的节流都会被打断。
+    fn restart_accumulation(&mut self) {
+        self.frame_index = 0;
+        self.read_index = 0;
+        self.previous_view_projection = Mat4::IDENTITY.to_cols_array_2d();
+        self.last_publish_at = None;
+        for worker in &mut self.workers {
+            worker.clear_inflight();
+        }
+        self.published_frame = None;
+    }
+}
+
+/// 参与本帧的设备都完成同一帧时才可发布：各设备进度不一致时取最慢的那个。
+fn completed_frame(active: &[bool], completed: &[Option<u32>]) -> Option<u32> {
+    let mut slowest: Option<u32> = None;
+    for (index, finished) in completed.iter().enumerate() {
+        if !active.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        let finished = (*finished)?;
+        slowest = Some(slowest.map_or(finished, |slowest| slowest.min(finished)));
+    }
+    slowest
+}
+
+/// 一次在飞提交：提交序号与它负责的像素行。
+struct WorkerFrame {
+    submission: Option<wgpu::SubmissionIndex>,
+    frame_index: u32,
+    rows: std::ops::Range<u32>,
+}
+
+/// 呈现设备的合成目标；其它显卡按帧序号奇偶把结果写进对应的那组缓冲。
+struct PresentTarget {
+    queue: Arc<Queue>,
+    display: [Arc<Buffer>; 2],
+    frequency: [Arc<Buffer>; 2],
+}
+
+impl PresentTarget {
+    fn display(&self, frame_index: u32) -> &Arc<Buffer> {
+        &self.display[frame_index as usize % 2]
+    }
+
+    fn frequency(&self, frame_index: u32) -> &Arc<Buffer> {
+        &self.frequency[frame_index as usize % 2]
+    }
+}
+
+/// 一块参与采样的显卡。设备之间完全对等，各自持有管线、历史缓冲与「两帧在飞」提交；
+/// 区别仅在于负责呈现的设备直接把结果写进呈现缓冲，其余设备在旧提交完成后回读结果并上传。
+struct GpuWorker {
+    id: String,
+    device: Arc<Device>,
+    queue: Arc<Queue>,
+    pipelines: GpuPipelines,
+    profiler: GpuProfiler,
+    presenting: bool,
+    buffers: Option<TraceBuffers>,
+    inflight: InflightSubmissions<WorkerFrame>,
+    /// 该设备最近一次退休完成、结果已经上传的帧。
+    completed_frame: Option<u32>,
+}
+
+impl GpuWorker {
+    fn new(
+        id: String,
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        presenting: bool,
+        backend: Backend,
+    ) -> Self {
+        let pipelines = GpuPipelines::new(&device);
+        // 每块显卡各有一个 GPU 上下文，Tracy 里各占一行。
+        let profiler = profile_scope!("path_tracer.init.gpu_profiler", {
+            GpuProfiler::new(
+                &device,
+                &queue,
+                &["gpu.trace.geometry", "gpu.trace.paths"],
+                backend,
+                &format!("wgpu trace {id}"),
+            )
+        });
+        Self {
+            id,
+            device,
+            queue,
+            pipelines,
+            profiler,
+            presenting,
+            buffers: None,
+            inflight: InflightSubmissions::default(),
+            completed_frame: None,
+        }
+    }
+
+    /// 确保历史缓冲与当前场景匹配；返回 `true` 表示缓冲被重建、旧的在飞结果已失效。
+    fn ensure_buffers(&mut self, input: &TraceInput) -> bool {
         let scene_key = input.scene_key();
         if self
             .buffers
             .as_ref()
             .is_none_or(|buffers| buffers.scene_key != scene_key)
         {
-            log::info!("Path tracing worker rebuilding scene buffers");
-            self.buffers = Some(profile_scope!("trace.create_buffers", {
-                create_trace_buffers(&self.device, &self.bind_group_layout, input)
-            }));
-            self.read_index = 0;
-            self.frame_index = 0;
+            self.buffers = Some(create_trace_buffers(
+                &self.device,
+                &self.pipelines.layout,
+                input,
+            ));
+            return true;
         }
+        false
+    }
 
-        let read_index = self.read_index;
-        let write_index = 1 - read_index;
-        let frame_index = self.frame_index;
-        let frame_seed = self.frame_seed;
-        let camera_moved = input.view_projection != self.previous_view_projection;
-        let geometry_needed = frame_index == 0 || camera_moved;
-        let camera_uniform = CameraUniform {
-            inverse_view_projection: input.inverse_view_projection,
-            previous_view_projection: self.previous_view_projection,
-            camera_position: input.camera_position,
-            viewport_frame: [input.width, input.height, frame_index, frame_seed],
-            path_settings: [
-                input.reflections,
-                input.samples,
-                u32::from(camera_moved),
-                u32::from(geometry_needed),
-            ],
-            path_parameters: [
-                input.history_cap as f32,
-                input.converge_blend_start as f32,
-                input.converge_blend_span as f32,
-                0.0,
-            ],
-        };
-
-        let (camera_buffer, bind_group, width, height, publish_pixels, publish_frequency) = {
-            let buffers = self.buffers.as_ref().expect("scene buffers created above");
-            (
-                buffers.camera.clone(),
-                buffers.bind_groups[read_index].clone(),
-                buffers.width,
-                buffers.height,
-                buffers.display.clone(),
-                buffers.spatial_frequency.clone(),
-            )
-        };
-        let frame_start = Instant::now();
-        profile_scope!(
-            "trace.frame",
-            triangles = input.triangles.len(),
-            width = width,
-            height = height
-        );
-        self.gpu_profiler.begin_frame();
-        profile_scope!("trace.camera_uniform", {
+    /// 编码并提交本帧分到的 `rows`，并用自己的 GPU 上下文记录两个计算阶段的耗时。
+    fn submit(
+        &mut self,
+        input: &TraceInput,
+        params: &FrameParams,
+        rows: &std::ops::Range<u32>,
+    ) -> bool {
+        let count = u32::try_from(rows.len()).unwrap_or(0);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("path tracing frame"),
+            });
+        self.profiler.begin_frame();
+        if count > 0 {
+            if self.ensure_buffers(input) {
+                self.clear_inflight();
+            }
+            let Some(buffers) = self.buffers.as_ref() else {
+                return false;
+            };
+            let width = buffers.width;
+            let geometry_needed = params.frame_index == 0 || params.camera_moved;
+            let camera_uniform = CameraUniform {
+                inverse_view_projection: input.inverse_view_projection,
+                previous_view_projection: params.previous_view_projection,
+                camera_position: input.camera_position,
+                viewport_frame: [
+                    input.width,
+                    input.height,
+                    params.frame_index,
+                    params.frame_seed,
+                ],
+                path_settings: [
+                    input.reflections,
+                    input.samples,
+                    u32::from(params.camera_moved),
+                    u32::from(geometry_needed),
+                ],
+                path_parameters: [
+                    input.history_cap as f32,
+                    input.converge_blend_start as f32,
+                    input.converge_blend_span as f32,
+                    0.0,
+                ],
+                row_bounds: [rows.start, count, 0, 0],
+            };
             self.queue
-                .write_buffer(&camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
-        });
-        if frame_index == 0 {
-            log::info!(
-                "Path tracing started: {}x{}, {} triangles",
-                width,
-                height,
-                input.triangles.len()
-            );
-        }
-        let mut encoder = profile_scope!("trace.encode", {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("path tracing frame"),
-                });
+                .write_buffer(&buffers.camera, 0, bytemuck::bytes_of(&camera_uniform));
+            let bind_group =
+                buffers.bind_groups[params.frame_index as usize % 2][params.read_index].clone();
             let groups_x = width.div_ceil(WORKGROUP_SIZE);
-            let groups_y = height.div_ceil(WORKGROUP_SIZE);
+            let groups_y = count.div_ceil(WORKGROUP_SIZE);
             if geometry_needed {
-                self.gpu_profiler.begin_region(&mut encoder, 0);
-                profile_scope!("trace.dispatch.geometry", {
+                self.profiler.begin_region(&mut encoder, 0);
+                {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("path tracing geometry"),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&self.geometry_pipeline);
+                    pass.set_pipeline(&self.pipelines.geometry);
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.dispatch_workgroups(groups_x, groups_y, 1);
-                });
-                profile_scope!("trace.dispatch.spatial_frequency", {
+                }
+                {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("path tracing spatial frequency"),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&self.spatial_pipeline);
+                    pass.set_pipeline(&self.pipelines.spatial);
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.dispatch_workgroups(groups_x, groups_y, 1);
-                });
-                self.gpu_profiler.end_region(&mut encoder, 0);
+                }
+                self.profiler.end_region(&mut encoder, 0);
             }
-            self.gpu_profiler.begin_region(&mut encoder, 1);
-            profile_scope!("trace.dispatch.paths", {
+            self.profiler.begin_region(&mut encoder, 1);
+            {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("path tracing"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.trace_pipeline);
+                pass.set_pipeline(&self.pipelines.trace);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
-            });
-            self.gpu_profiler.end_region(&mut encoder, 1);
-            encoder
-        });
-        profile_scope!("trace.gpu_queries", {
-            self.gpu_profiler.finish(&mut encoder);
-        });
-        let submission = profile_scope!("trace.submit", { self.queue.submit([encoder.finish()]) });
-        if submission.is_some() {
-            self.submitted = self.submitted.saturating_add(1);
-            if frame_index == 0 {
-                self.first_frame_probe = Some((self.submitted, frame_start));
             }
+            self.profiler.end_region(&mut encoder, 1);
         }
-        self.inflight.push(submission);
-        self.gpu_profiler.submitted();
-        self.read_index = write_index;
-        self.previous_view_projection = input.view_projection;
-        self.frame_index = frame_index.saturating_add(1);
-        self.frame_seed = frame_seed.wrapping_add(0x9e37_79b9);
-        *latest_frame.write().unwrap() = Some(LatestFrame {
-            pixels: publish_pixels,
-            spatial_frequency: publish_frequency,
-            width,
-            height,
-            fps: self.smoothed_fps,
-        });
+        self.profiler.finish(&mut encoder);
+        let submission = self.queue.submit([encoder.finish()]);
+        self.profiler.submitted();
+        self.profiler.report();
+        // 呈现设备即使一行都没分到也要记录提交，其它设备靠它判断整帧是否完成。
+        self.inflight.push(Some(WorkerFrame {
+            submission,
+            frame_index: params.frame_index,
+            rows: rows.clone(),
+        }));
         true
     }
+
+    /// 等待更早的那次提交完成；非呈现设备随即把结果回读并上传到呈现缓冲。
+    /// 返回该次提交对应的帧序号，没有在飞提交时为 `None`。
+    fn retire_oldest(&mut self, present: &PresentTarget) -> Option<u32> {
+        let oldest = self.inflight.take_wait_target()?;
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: oldest.submission,
+            timeout: None,
+        });
+        if self.presenting {
+            return Some(oldest.frame_index);
+        }
+        let Some(buffers) = self.buffers.as_ref() else {
+            return Some(oldest.frame_index);
+        };
+        let count = u32::try_from(oldest.rows.len()).unwrap_or(0);
+        if count == 0 {
+            return Some(oldest.frame_index);
+        }
+        let width = u64::from(buffers.width);
+        let row_pixels = u64::from(count) * width;
+        let display_offset = u64::from(oldest.rows.start) * width * 16;
+        let Some(display_bytes) = read_buffer_blocking(
+            &self.device,
+            &self.queue,
+            &buffers.display[oldest.frame_index as usize % 2],
+            display_offset,
+            row_pixels * 16,
+        ) else {
+            log::error!("显卡 {} 的第 {} 帧回读失败", self.id, oldest.frame_index);
+            return Some(oldest.frame_index);
+        };
+        let frequency_offset = u64::from(oldest.rows.start) * width * 4;
+        let Some(frequency_bytes) = read_buffer_blocking(
+            &self.device,
+            &self.queue,
+            &buffers.spatial_frequency[oldest.frame_index as usize % 2],
+            frequency_offset,
+            row_pixels * 4,
+        ) else {
+            log::error!("显卡 {} 的第 {} 帧回读失败", self.id, oldest.frame_index);
+            return Some(oldest.frame_index);
+        };
+        present.queue.write_buffer(
+            present.display(oldest.frame_index),
+            display_offset,
+            &display_bytes,
+        );
+        present.queue.write_buffer(
+            present.frequency(oldest.frame_index),
+            frequency_offset,
+            &frequency_bytes,
+        );
+        Some(oldest.frame_index)
+    }
+
+    /// 丢弃在飞提交记录；设备换场景或分配变化时调用。
+    fn clear_inflight(&mut self) {
+        self.inflight = InflightSubmissions::default();
+        self.completed_frame = None;
+    }
+}
+
+/// 阻塞读取 `buffer` 的一段字节；用于把其它显卡的结果取回宿主。
+fn read_buffer_blocking(
+    device: &Device,
+    queue: &Queue,
+    buffer: &Buffer,
+    offset: u64,
+    size: u64,
+) -> Option<Vec<u8>> {
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let slice = buffer.slice(offset..offset + size);
+    wgpu::util::DownloadBuffer::read_buffer(device, queue, &slice, move |result| {
+        let _ = sender.send(result);
+    });
+    for _ in 0..100_000 {
+        match receiver.try_recv() {
+            Ok(Ok(download)) => return Some(download.to_vec()),
+            Ok(Err(error)) => {
+                log::error!("其它显卡结果回读失败：{error:?}");
+                return None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+        }
+    }
+    log::error!("其它显卡结果回读超时");
+    None
 }
 
 fn create_trace_buffers(
@@ -908,21 +1251,33 @@ fn create_trace_buffers(
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    let display = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("path tracing display"),
-        size: pixel_buffer_size,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }));
+    let display: [Arc<Buffer>; 2] = std::array::from_fn(|index| {
+        Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(if index == 0 {
+                "path tracing display A"
+            } else {
+                "path tracing display B"
+            }),
+            size: pixel_buffer_size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }))
+    });
     let frequency_buffer_size = pixel_count
         .checked_mul(std::mem::size_of::<f32>())
         .expect("几何空间频率缓冲区大小溢出");
-    let spatial_frequency = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("geometry spatial frequency"),
-        size: u64::try_from(frequency_buffer_size).expect("几何空间频率缓冲区大小溢出"),
-        usage: BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    }));
+    let spatial_frequency: [Arc<Buffer>; 2] = std::array::from_fn(|index| {
+        Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(if index == 0 {
+                "geometry spatial frequency A"
+            } else {
+                "geometry spatial frequency B"
+            }),
+            size: u64::try_from(frequency_buffer_size).expect("几何空间频率缓冲区大小溢出"),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }))
+    });
     let fallback_triangle;
     let triangles: &[TraceTriangle] = if input.triangles.is_empty() {
         fallback_triangle = TraceTriangle::zeroed();
@@ -1021,6 +1376,7 @@ fn create_trace_buffers(
                 input.converge_blend_span as f32,
                 0.0,
             ],
+            row_bounds: [0, input.height, 0, 0],
         }),
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
@@ -1041,85 +1397,87 @@ fn create_trace_buffers(
         }),
         usage: BufferUsages::UNIFORM,
     });
-    let bind_groups = std::array::from_fn(|read_index| {
-        let write_index = 1 - read_index;
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("path tracing history"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pixels[read_index].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: pixels[write_index].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: triangle_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: light.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: spatial_frequency.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: positions[read_index].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: positions[write_index].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: node_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: reference_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: material_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: texture_info_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: texture_pixel_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: texture_weight_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: guides[read_index].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: guides[write_index].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: exact.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: display.as_entire_binding(),
-                },
-            ],
+    let bind_groups = std::array::from_fn(|parity| {
+        std::array::from_fn(|read_index: usize| {
+            let write_index = 1 - read_index;
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("path tracing history"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: camera.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: pixels[read_index].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pixels[write_index].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: triangle_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: light.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: spatial_frequency[parity].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: positions[read_index].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: positions[write_index].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: node_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: reference_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: material_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: texture_info_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: texture_pixel_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: texture_weight_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: guides[read_index].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: guides[write_index].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: exact.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: display[parity].as_entire_binding(),
+                    },
+                ],
+            })
         })
     });
     TraceBuffers {
@@ -1129,15 +1487,43 @@ fn create_trace_buffers(
         bind_groups,
         scene_key: input.scene_key(),
         width: input.width,
-        height: input.height,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InflightSubmissions, gaussian_normalization};
+    use super::{InflightSubmissions, completed_frame, gaussian_normalization};
 
-    /// 帧首取等待目标、帧尾入队；稳态下每帧等待的是两帧之前的提交。
+    /// 只要还有设备没算完同一帧就不能发布，进度不齐时取最慢的那个。
+    #[test]
+    fn publishing_waits_for_every_device_to_finish_the_same_frame() {
+        assert_eq!(
+            completed_frame(&[true, true], &[Some(7), Some(7)]),
+            Some(7),
+            "全部完成同一帧时发布该帧"
+        );
+        assert_eq!(
+            completed_frame(&[true, true], &[Some(8), Some(7)]),
+            Some(7),
+            "进度不一致时退到最慢的设备"
+        );
+        assert_eq!(
+            completed_frame(&[true, true], &[Some(7), None]),
+            None,
+            "有设备还没完成任何帧时不发布"
+        );
+        assert_eq!(
+            completed_frame(&[true, false], &[Some(7), None]),
+            Some(7),
+            "不参与本帧的设备不阻塞发布"
+        );
+        assert_eq!(
+            completed_frame(&[false, false], &[None, None]),
+            None,
+            "没有任何设备参与时不发布"
+        );
+    }
+
     #[test]
     fn inflight_submissions_keep_two_frames_on_the_gpu() {
         let mut inflight = InflightSubmissions::default();
@@ -1176,8 +1562,7 @@ mod tests {
     fn gaussian_energy(sigma_theta: f32, sigma_phi: f32) -> f32 {
         let gaussian = |value: f32, sigma: f32| (-value * value / (2.0 * sigma * sigma)).exp();
         let wrap = |angle: f32| {
-            (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI
+            (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
         };
         const STEPS: usize = 1024;
         let dtheta = std::f32::consts::FRAC_PI_2 / STEPS as f32;
@@ -1205,10 +1590,7 @@ mod tests {
     fn gaussian_reflection_is_energy_conserving() {
         for (sigma_theta, sigma_phi) in [(0.3, 0.4), (0.6, 0.5), (0.2, 0.3), (1.2, 2.0)] {
             let energy = gaussian_energy(sigma_theta, sigma_phi);
-            assert!(
-                (energy - 1.0).abs() < 1e-2,
-                "高斯反射能量 {energy} 偏离 1"
-            );
+            assert!((energy - 1.0).abs() < 1e-2, "高斯反射能量 {energy} 偏离 1");
         }
     }
 
@@ -1217,8 +1599,7 @@ mod tests {
         let (factor, norm) = gaussian_normalization(sigma_theta, sigma_phi);
         let gaussian = |value: f32, sigma: f32| (-value * value / (2.0 * sigma * sigma)).exp();
         let wrap = |angle: f32| {
-            (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI
+            (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
         };
         const STEPS: usize = 1024;
         let dtheta = std::f32::consts::FRAC_PI_2 / STEPS as f32;
