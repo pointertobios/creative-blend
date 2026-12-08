@@ -33,15 +33,32 @@ pub(crate) const MAX_SAMPLES: u32 = 256;
 /// 每像素每帧的默认采样次数。
 pub(crate) const DEFAULT_SAMPLES: u32 = 32;
 
-/// 相机移动时重投影历史可保留的样本数下限：0 表示移动时完全丢弃历史。
+/// 每像素历史样本数上限的下限：0 表示完全丢弃历史，只用当前帧采样。
 pub(crate) const MIN_HISTORY_CAP: u32 = 0;
-/// 相机移动时重投影历史可保留的样本数上限。
+/// 每像素历史样本数上限的最大值。
 pub(crate) const MAX_HISTORY_CAP: u32 = 8192;
-/// 相机移动时重投影历史保留样本数的默认值。
+/// 每像素历史样本数上限的默认值。
 pub(crate) const DEFAULT_HISTORY_CAP: u32 = 256;
 
 fn clamp_history_cap(value: u32) -> u32 {
     value.clamp(MIN_HISTORY_CAP, MAX_HISTORY_CAP)
+}
+
+/// EMA 与精确累积交叉淡入的起止样本数取值范围下限/上限。
+pub(crate) const MIN_CONVERGE_BLEND: u32 = 0;
+pub(crate) const MIN_CONVERGE_BLEND_SPAN: u32 = 1;
+pub(crate) const MAX_CONVERGE_BLEND: u32 = 8192;
+/// 交叉淡入起点（精确累积样本数）的默认值：与默认 `history cap + 2×samples` 一致。
+pub(crate) const DEFAULT_CONVERGE_BLEND_START: u32 = 320;
+/// 交叉淡入跨度（样本数）的默认值。
+pub(crate) const DEFAULT_CONVERGE_BLEND_SPAN: u32 = 320;
+
+fn clamp_converge_blend_start(value: u32) -> u32 {
+    value.clamp(MIN_CONVERGE_BLEND, MAX_CONVERGE_BLEND)
+}
+
+fn clamp_converge_blend_span(value: u32) -> u32 {
+    value.clamp(MIN_CONVERGE_BLEND_SPAN, MAX_CONVERGE_BLEND)
 }
 
 /// 法线来源的 GPU 编码，与 WGSL 中的常量一致。
@@ -271,6 +288,8 @@ struct TraceInput {
     reflections: u32,
     samples: u32,
     history_cap: u32,
+    converge_blend_start: u32,
+    converge_blend_span: u32,
 }
 
 impl TraceInput {
@@ -310,12 +329,15 @@ pub(crate) struct TraceFrame {
     pub settings: PathTracingSettings,
 }
 
-/// 路径追踪菜单可调参数：反射次数、每像素采样次数与移动时的历史样本上限。
+/// 路径追踪菜单可调参数：反射次数、每像素采样次数、每像素历史样本上限，
+/// 以及 EMA 与精确累积交叉淡入的起止样本数。
 #[derive(Clone, Copy)]
 pub(crate) struct PathTracingSettings {
     pub reflections: u32,
     pub samples: u32,
     pub history_cap: u32,
+    pub converge_blend_start: u32,
+    pub converge_blend_span: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -328,6 +350,8 @@ struct TraceKey {
     reflections: u32,
     samples: u32,
     history_cap: u32,
+    converge_blend_start: u32,
+    converge_blend_span: u32,
 }
 
 pub(crate) struct LatestFrame {
@@ -386,6 +410,8 @@ impl PathTracer {
                     storage_entry(13, true),
                     storage_entry(14, true),
                     storage_entry(15, false),
+                    storage_entry(16, false),
+                    storage_entry(17, false),
                 ],
             });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -521,7 +547,7 @@ fn trace_nodes(bvh: &Sbvh) -> Vec<TraceNode> {
 
 struct TraceBuffers {
     camera: Buffer,
-    pixels: [Arc<Buffer>; 2],
+    display: Arc<Buffer>,
     spatial_frequency: Arc<Buffer>,
     bind_groups: [BindGroup; 2],
     scene_key: SceneKey,
@@ -550,6 +576,9 @@ impl PathTracer {
             .clamp(MIN_REFLECTIONS, MAX_REFLECTIONS);
         let samples = frame.settings.samples.clamp(MIN_SAMPLES, MAX_SAMPLES);
         let history_cap = clamp_history_cap(frame.settings.history_cap);
+        let converge_blend_start =
+            clamp_converge_blend_start(frame.settings.converge_blend_start);
+        let converge_blend_span = clamp_converge_blend_span(frame.settings.converge_blend_span);
         let key = TraceKey {
             width: frame.width,
             height: frame.height,
@@ -559,11 +588,13 @@ impl PathTracer {
             reflections,
             samples,
             history_cap,
+            converge_blend_start,
+            converge_blend_span,
         };
         if self.last_key != Some(key) {
             self.last_key = Some(key);
             log::info!(
-                "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {history_cap} history cap",
+                "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {history_cap} history cap, blend {converge_blend_start}+{converge_blend_span} samples",
                 frame.width,
                 frame.height,
                 frame.triangles.len(),
@@ -583,6 +614,8 @@ impl PathTracer {
                 reflections,
                 samples,
                 history_cap,
+                converge_blend_start,
+                converge_blend_span,
             });
         }
         let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
@@ -611,7 +644,12 @@ impl PathTracer {
             camera_position: input.camera_position,
             viewport_frame: [input.width, input.height, frame_index, frame_seed],
             path_settings: [input.reflections, input.samples, u32::from(camera_moved), 0],
-            path_parameters: [input.history_cap as f32, 0.0, 0.0, 0.0],
+            path_parameters: [
+                input.history_cap as f32,
+                input.converge_blend_start as f32,
+                input.converge_blend_span as f32,
+                0.0,
+            ],
         };
         let geometry_needed = frame_index == 0 || camera_moved;
 
@@ -622,7 +660,7 @@ impl PathTracer {
                 buffers.bind_groups[read_index].clone(),
                 buffers.width,
                 buffers.height,
-                buffers.pixels[write_index].clone(),
+                buffers.display.clone(),
                 buffers.spatial_frequency.clone(),
             )
         };
@@ -755,7 +793,7 @@ fn create_trace_buffers(
     .expect("路径追踪像素缓冲区大小溢出");
     // 历史缓冲在 frame 0 会被逐像素完全重写，且在此之前从不读取，
     // 因此无需在 CPU 上填充零再上传，直接创建未初始化缓冲。
-    let pixels = std::array::from_fn(|index| {
+    let pixels: [Arc<Buffer>; 2] = std::array::from_fn(|index| {
         Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(if index == 0 {
                 "path tracing history A"
@@ -791,6 +829,18 @@ fn create_trace_buffers(
             mapped_at_creation: false,
         }))
     });
+    let exact = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("path tracing exact accumulation"),
+        size: pixel_buffer_size,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
+    let display = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("path tracing display"),
+        size: pixel_buffer_size,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
     let frequency_buffer_size = pixel_count
         .checked_mul(std::mem::size_of::<f32>())
         .expect("几何空间频率缓冲区大小溢出");
@@ -892,7 +942,12 @@ fn create_trace_buffers(
             camera_position: input.camera_position,
             viewport_frame: [input.width, input.height, 0, 0],
             path_settings: [input.reflections, input.samples, 0, 0],
-            path_parameters: [input.history_cap as f32, 0.0, 0.0, 0.0],
+            path_parameters: [
+                input.history_cap as f32,
+                input.converge_blend_start as f32,
+                input.converge_blend_span as f32,
+                0.0,
+            ],
         }),
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
@@ -983,12 +1038,20 @@ fn create_trace_buffers(
                     binding: 15,
                     resource: guides[write_index].as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: exact.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: display.as_entire_binding(),
+                },
             ],
         })
     });
     TraceBuffers {
         camera,
-        pixels,
+        display,
         spatial_frequency,
         bind_groups,
         scene_key: input.scene_key(),

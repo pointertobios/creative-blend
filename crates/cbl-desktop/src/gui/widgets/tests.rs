@@ -105,5 +105,5 @@ fn path_tracing_menu_is_placed_after_the_camera_menu() {
 
     assert!(path.x > camera.x);
     assert_eq!(path.y, camera.y);
-    assert_eq!(layer.menus[GuiMenu::PathTracing.index()].rows.len(), 3);
+    assert_eq!(layer.menus[GuiMenu::PathTracing.index()].rows.len(), 5);
 }

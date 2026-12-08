@@ -45,7 +45,7 @@ impl GuiMenu {
     pub(crate) fn row_count(self) -> usize {
         match self {
             GuiMenu::Camera => 2,
-            GuiMenu::PathTracing => 3,
+            GuiMenu::PathTracing => 5,
         }
     }
 }

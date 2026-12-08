@@ -106,14 +106,16 @@ struct ReflectionSample {
 /// 每像素上一帧锚点的几何法线 `xyz` 与材质索引 `w`，用于重投影历史校验。
 @group(0) @binding(14) var<storage, read> previous_guides: array<vec4<f32>>;
 @group(0) @binding(15) var<storage, read_write> next_guides: array<vec4<f32>>;
+/// 无条件等权累积的精确结果：`rgb` 为运行均值，`w` 为已累积样本数。仅相机静止时累积。
+@group(0) @binding(16) var<storage, read_write> exact_accumulation: array<vec4<f32>>;
+/// 呈现缓冲：EMA 与精确累积按样本量交叉淡入后供 `present` 读取。
+@group(0) @binding(17) var<storage, read_write> display_pixels: array<vec4<f32>>;
 
 const PI = 3.141592653589793;
 const LIGHT_CUTOFF_COS = 0.7071067811865476;
 const LEAF_MARKER = 4294967295u;
 const MAX_TRAVERSAL_STACK = 64u;
 const FAR_DISTANCE = 1.0e30;
-/// 精确累积时每像素历史样本数的上限，避免长期运行后浮点精度下降。
-const MAX_SAMPLE_HISTORY = 1.0e7;
 /// 重投影历史校验的法线点积阈值：低于它（夹角过大或背面）视为不同表面。
 /// 取较小正值以容忍曲面相邻三角形的法线差，同时拒绝背面与背景锚点。
 const HISTORY_NORMAL_THRESHOLD = 0.1;
@@ -976,8 +978,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
         anchor_valid = true;
     }
 
-    // 统一为“带长度上限的样本计数累积”：相机静止时历史计数不封顶，保持精确累积收敛；
-    // 相机移动时历史计数由 history cap 封顶，既尽量留住已收敛图像，又保证旧样本能在有限帧内被追平。
+    // 统一为“带长度上限的样本计数累积”：无论相机是否移动，历史计数都由 history cap 封顶，
+    // 旧样本按几何级数衰减。静止时取同像素历史，移动时取重投影且校验通过的历史。
     var history_color = vec3<f32>(0.0);
     var history_count = 0.0;
     if frame > 0u {
@@ -1006,8 +1008,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 }
             }
         } else {
-            // 相机静止：屏幕像素固定，按同像素精确累积，噪声随样本数收敛。
-            history_count = min(previous_positions[pixel_index].w, MAX_SAMPLE_HISTORY);
+            // 相机静止：屏幕像素固定，直接复用同像素历史；同样受 cap 限制使旧样本衰减。
+            history_count = min(previous_positions[pixel_index].w, camera.path_parameters.x);
             history_color = previous_pixels[pixel_index].rgb;
         }
     }
@@ -1022,4 +1024,23 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
         select(vec3<f32>(0.0), anchor_normal, anchor_valid),
         select(0.0, anchor_material, anchor_valid),
     );
+
+    // 无条件等权累积：相机静止时保留全部样本，方差随样本数降到 0 而真正收敛；
+    // 相机移动或首帧重置，使停下后从新样本重新累积。
+    var exact_color = sample_radiance * (1.0 / f32(sample_count));
+    var exact_count = f32(sample_count);
+    if frame > 0u && camera.path_settings.z == 0u {
+        let exact_previous = exact_accumulation[pixel_index];
+        exact_count = exact_previous.w + f32(sample_count);
+        exact_color =
+            (exact_previous.rgb * exact_previous.w + sample_radiance) / exact_count;
+    }
+    exact_accumulation[pixel_index] = vec4<f32>(exact_color, exact_count);
+
+    // 在精确累积达到「Converge blend」起点之前用 EMA 呈现，避免前期帧间闪烁；
+    // 之后在「Blend ramp」跨度内按样本数交叉淡入到精确结果，最终显示无噪的理想图。
+    let fade_start = camera.path_parameters.y;
+    let fade_span = max(camera.path_parameters.z, 1.0);
+    let exact_blend = smoothstep(fade_start, fade_start + fade_span, exact_count);
+    display_pixels[pixel_index] = vec4<f32>(mix(result, exact_color, exact_blend), 1.0);
 }

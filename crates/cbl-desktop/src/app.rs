@@ -5,7 +5,7 @@
 //! - Build 模式滚轮：沿视线前后移动；左 Ctrl+滚轮调整垂直视场角。
 //! - Play 模式滚轮：调整垂直视场角。
 //! - 左上角摄像机菜单：调整 Build 滚轮位移与 FOVb。
-//! - 左上角路径追踪菜单：滚轮依次调整反射次数、每像素采样次数与移动历史样本上限。
+//! - 左上角路径追踪菜单：滚轮依次调整反射次数、每像素采样次数、历史样本上限、交叉淡入起点与跨度。
 //! - 右上角三向轴：GUI 非阻隔区域，指针事件继续传递给世界层。
 //!
 //! 平时使用 `ControlFlow::Wait` 只在输入或尺寸变化时重绘；滚轮移动尚未结束时
@@ -42,8 +42,9 @@ use crate::{
     renderer::{
         Presenter, UserEvent,
         path_tracer::{
-            LatestFrame, MAX_HISTORY_CAP, MAX_REFLECTIONS, MAX_SAMPLES, MIN_HISTORY_CAP,
-            MIN_REFLECTIONS, MIN_SAMPLES, PathTracingSettings,
+            LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS, MAX_SAMPLES,
+            MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS,
+            MIN_SAMPLES, PathTracingSettings,
         },
     },
     world::{
@@ -56,8 +57,10 @@ const WINDOW_TITLE: &str = "creative-blend";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const SCROLL_PIXELS_PER_LINE: f32 = 50.0;
 const GUI_STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
-/// 每个滚轮行调整的移动历史样本上限步长。
+/// 每个滚轮行调整的每像素历史样本上限步长。
 const HISTORY_CAP_STEP: u32 = 16;
+/// 每个滚轮行调整的交叉淡入起止样本数步长。
+const CONVERGE_BLEND_STEP: u32 = 16;
 
 pub struct App {
     gui: Option<GuiLayer>,
@@ -81,6 +84,10 @@ pub struct App {
     sample_wheel: f32,
     history_cap: u32,
     history_cap_wheel: f32,
+    converge_blend_start: u32,
+    converge_blend_start_wheel: f32,
+    converge_blend_span: u32,
+    converge_blend_span_wheel: f32,
     gui_state: GuiState,
     gui_state_store: Option<GuiStateStore>,
     dirty_gui_state_sections: BTreeSet<GuiStateSection>,
@@ -123,10 +130,20 @@ impl App {
             .path_tracing
             .history_cap
             .clamp(MIN_HISTORY_CAP, MAX_HISTORY_CAP);
+        let converge_blend_start = gui_state
+            .path_tracing
+            .converge_blend_start
+            .clamp(MIN_CONVERGE_BLEND, MAX_CONVERGE_BLEND);
+        let converge_blend_span = gui_state
+            .path_tracing
+            .converge_blend_span
+            .clamp(MIN_CONVERGE_BLEND_SPAN, MAX_CONVERGE_BLEND);
         let settings = PathTracingSettings {
             reflections: reflection_count,
             samples: sample_count,
             history_cap,
+            converge_blend_start,
+            converge_blend_span,
         };
         Self {
             gui: None,
@@ -150,6 +167,10 @@ impl App {
             sample_wheel: 0.0,
             history_cap,
             history_cap_wheel: 0.0,
+            converge_blend_start,
+            converge_blend_start_wheel: 0.0,
+            converge_blend_span,
+            converge_blend_span_wheel: 0.0,
             gui_state,
             gui_state_store,
             dirty_gui_state_sections: BTreeSet::new(),
@@ -724,6 +745,14 @@ impl App {
                 menu: GuiMenu::PathTracing,
                 row: 2,
             } => self.adjust_history_cap(vertical),
+            MenuEvent::Row {
+                menu: GuiMenu::PathTracing,
+                row: 3,
+            } => self.adjust_converge_blend_start(vertical),
+            MenuEvent::Row {
+                menu: GuiMenu::PathTracing,
+                row: 4,
+            } => self.adjust_converge_blend_span(vertical),
             _ => {}
         }
     }
@@ -763,7 +792,7 @@ impl App {
         }
     }
 
-    /// 按滚轮行数调整移动时重投影历史的样本上限，每行 `HISTORY_CAP_STEP`，不足一行的滚动量累加到下一次。
+    /// 按滚轮行数调整每像素历史样本上限，每行 `HISTORY_CAP_STEP`，不足一行的滚动量累加到下一次。
     fn adjust_history_cap(&mut self, steps: f32) {
         self.history_cap_wheel += steps;
         let whole = self.history_cap_wheel.trunc();
@@ -781,6 +810,46 @@ impl App {
         }
     }
 
+    /// 按滚轮行数调整交叉淡入起点（精确累积样本数），不足一行的滚动量累加到下一次。
+    fn adjust_converge_blend_start(&mut self, steps: f32) {
+        self.converge_blend_start_wheel += steps;
+        let whole = self.converge_blend_start_wheel.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.converge_blend_start_wheel -= whole;
+        let count =
+            (self.converge_blend_start as i64 + whole as i64 * i64::from(CONVERGE_BLEND_STEP))
+                .clamp(MIN_CONVERGE_BLEND as i64, MAX_CONVERGE_BLEND as i64)
+                as u32;
+        if count != self.converge_blend_start {
+            self.converge_blend_start = count;
+            self.publish_settings();
+            self.mark_gui_state_dirty(GuiStateSection::PathTracing);
+            self.request_redraw();
+        }
+    }
+
+    /// 按滚轮行数调整交叉淡入跨度（样本数），不足一行的滚动量累加到下一次。
+    fn adjust_converge_blend_span(&mut self, steps: f32) {
+        self.converge_blend_span_wheel += steps;
+        let whole = self.converge_blend_span_wheel.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.converge_blend_span_wheel -= whole;
+        let count =
+            (self.converge_blend_span as i64 + whole as i64 * i64::from(CONVERGE_BLEND_STEP))
+                .clamp(MIN_CONVERGE_BLEND_SPAN as i64, MAX_CONVERGE_BLEND as i64)
+                as u32;
+        if count != self.converge_blend_span {
+            self.converge_blend_span = count;
+            self.publish_settings();
+            self.mark_gui_state_dirty(GuiStateSection::PathTracing);
+            self.request_redraw();
+        }
+    }
+
     fn publish_settings(&self) {
         *self.settings.write().unwrap() = self.path_tracing_settings();
     }
@@ -790,6 +859,8 @@ impl App {
             reflections: self.reflection_count,
             samples: self.sample_count,
             history_cap: self.history_cap,
+            converge_blend_start: self.converge_blend_start,
+            converge_blend_span: self.converge_blend_span,
         }
     }
 
@@ -815,6 +886,8 @@ impl App {
         self.gui_state.path_tracing.reflections = self.reflection_count;
         self.gui_state.path_tracing.samples = self.sample_count;
         self.gui_state.path_tracing.history_cap = self.history_cap;
+        self.gui_state.path_tracing.converge_blend_start = self.converge_blend_start;
+        self.gui_state.path_tracing.converge_blend_span = self.converge_blend_span;
         if let Some(gui) = &self.gui {
             self.gui_state.interface.camera_settings_menu.open = gui.menu_open(GuiMenu::Camera);
         }
@@ -1019,6 +1092,8 @@ fn draw_gui(
             let reflections = settings.reflections.to_string();
             let samples = settings.samples.to_string();
             let history = settings.history_cap.to_string();
+            let blend_start = settings.converge_blend_start.to_string();
+            let blend_span = settings.converge_blend_span.to_string();
             gui.draw_parameter_menu(
                 GuiMenu::PathTracing,
                 "Path Tracing / Parameters",
@@ -1026,6 +1101,8 @@ fn draw_gui(
                     ("Reflections", reflections.as_str()),
                     ("Samples", samples.as_str()),
                     ("History cap", history.as_str()),
+                    ("Converge blend", blend_start.as_str()),
+                    ("Blend ramp", blend_span.as_str()),
                 ],
             );
         });
@@ -1059,7 +1136,10 @@ fn handle_menu_button_event(pressed: &mut bool, event: GuiInputEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::path_tracer::{DEFAULT_HISTORY_CAP, DEFAULT_SAMPLES};
+    use crate::renderer::path_tracer::{
+        DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
+        DEFAULT_SAMPLES,
+    };
 
     fn test_app(gui: Option<GuiLayer>) -> App {
         let (world_commands, _world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1071,6 +1151,8 @@ mod tests {
                 reflections: MIN_REFLECTIONS,
                 samples: DEFAULT_SAMPLES,
                 history_cap: DEFAULT_HISTORY_CAP,
+                converge_blend_start: DEFAULT_CONVERGE_BLEND_START,
+                converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
             })),
             latest_frame: Arc::new(RwLock::new(None)),
             world_commands: Some(world_commands),
@@ -1091,6 +1173,10 @@ mod tests {
             sample_wheel: 0.0,
             history_cap: DEFAULT_HISTORY_CAP,
             history_cap_wheel: 0.0,
+            converge_blend_start: DEFAULT_CONVERGE_BLEND_START,
+            converge_blend_start_wheel: 0.0,
+            converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
+            converge_blend_span_wheel: 0.0,
             gui_state: GuiState::default(),
             gui_state_store: None,
             dirty_gui_state_sections: BTreeSet::new(),
@@ -1143,6 +1229,44 @@ mod tests {
         assert_eq!(app.history_cap, MAX_HISTORY_CAP);
         app.adjust_history_cap(-100000.0);
         assert_eq!(app.history_cap, MIN_HISTORY_CAP);
+    }
+
+    #[test]
+    fn converge_blend_start_accumulates_fractional_scroll_and_saturates() {
+        let mut app = test_app(None);
+        assert_eq!(app.converge_blend_start, DEFAULT_CONVERGE_BLEND_START);
+
+        app.adjust_converge_blend_start(0.5);
+        assert_eq!(app.converge_blend_start, DEFAULT_CONVERGE_BLEND_START);
+        app.adjust_converge_blend_start(0.5);
+        assert_eq!(
+            app.converge_blend_start,
+            DEFAULT_CONVERGE_BLEND_START + CONVERGE_BLEND_STEP
+        );
+
+        app.adjust_converge_blend_start(100000.0);
+        assert_eq!(app.converge_blend_start, MAX_CONVERGE_BLEND);
+        app.adjust_converge_blend_start(-100000.0);
+        assert_eq!(app.converge_blend_start, MIN_CONVERGE_BLEND);
+    }
+
+    #[test]
+    fn converge_blend_span_accumulates_fractional_scroll_and_saturates() {
+        let mut app = test_app(None);
+        assert_eq!(app.converge_blend_span, DEFAULT_CONVERGE_BLEND_SPAN);
+
+        app.adjust_converge_blend_span(0.5);
+        assert_eq!(app.converge_blend_span, DEFAULT_CONVERGE_BLEND_SPAN);
+        app.adjust_converge_blend_span(0.5);
+        assert_eq!(
+            app.converge_blend_span,
+            DEFAULT_CONVERGE_BLEND_SPAN + CONVERGE_BLEND_STEP
+        );
+
+        app.adjust_converge_blend_span(100000.0);
+        assert_eq!(app.converge_blend_span, MAX_CONVERGE_BLEND);
+        app.adjust_converge_blend_span(-100000.0);
+        assert_eq!(app.converge_blend_span, MIN_CONVERGE_BLEND_SPAN);
     }
 
     #[test]

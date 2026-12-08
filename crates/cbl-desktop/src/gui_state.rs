@@ -10,7 +10,10 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::renderer::path_tracer::{DEFAULT_HISTORY_CAP, DEFAULT_SAMPLES, MIN_REFLECTIONS};
+use crate::renderer::path_tracer::{
+    DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
+    DEFAULT_SAMPLES, MIN_REFLECTIONS,
+};
 
 const SECTION_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +70,8 @@ pub struct PathTracingGuiState {
     pub reflections: u32,
     pub samples: u32,
     pub history_cap: u32,
+    pub converge_blend_start: u32,
+    pub converge_blend_span: u32,
 }
 
 impl Default for PathTracingGuiState {
@@ -75,6 +80,8 @@ impl Default for PathTracingGuiState {
             reflections: MIN_REFLECTIONS,
             samples: DEFAULT_SAMPLES,
             history_cap: DEFAULT_HISTORY_CAP,
+            converge_blend_start: DEFAULT_CONVERGE_BLEND_START,
+            converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
         }
     }
 }
@@ -280,6 +287,8 @@ mod tests {
         state.path_tracing.reflections = 4;
         state.path_tracing.samples = 64;
         state.path_tracing.history_cap = 512;
+        state.path_tracing.converge_blend_start = 640;
+        state.path_tracing.converge_blend_span = 128;
 
         store
             .save_sections(&state, &[GuiStateSection::CameraBuild])
