@@ -467,7 +467,7 @@ pub(crate) fn spawn_world_task(
 }
 
 /// 世界主循环：每个 tick 把路径追踪交给 `spawn_blocking`，等待期间处理命令并推进相机，
-/// 帧完成后再请求重绘。路径追踪之外的所有世界逻辑都由它驱动。
+/// 提交后请求重绘。路径追踪之外的所有世界逻辑都由它驱动。
 async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<WorldCommand>) {
     let WorldTaskSetup {
         device,

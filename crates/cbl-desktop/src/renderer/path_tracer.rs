@@ -9,7 +9,7 @@ use wgpu::{
     Backend, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, Buffer,
     BufferBindingType, BufferUsages, ComputePipeline, ComputePipelineDescriptor, Device,
     PipelineCompilationOptions, PipelineLayoutDescriptor, PollType, Queue, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, util::DeviceExt,
+    ShaderSource, ShaderStages, SubmissionIndex, util::DeviceExt,
 };
 
 use crate::{
@@ -362,7 +362,38 @@ pub(crate) struct LatestFrame {
     pub fps: f32,
 }
 
+/// 在飞计算提交的 FIFO，最多保留两个。
+///
+/// 帧首用 [`Self::take_wait_target`] 取出需要等待的提交，提交后用 [`Self::push`] 入队，
+/// 因此 GPU 上同时最多执行两帧：本帧的编码与提交能和上一帧的执行重叠，又不会无限排队。
+struct InflightSubmissions<T> {
+    slots: [Option<T>; 2],
+}
+
+impl<T> Default for InflightSubmissions<T> {
+    fn default() -> Self {
+        Self { slots: [None, None] }
+    }
+}
+
+impl<T> InflightSubmissions<T> {
+    fn push(&mut self, submission: Option<T>) {
+        if submission.is_some() {
+            self.slots[0] = self.slots[1].take();
+            self.slots[1] = submission;
+        }
+    }
+
+    /// 两帧都在飞时返回最旧的一个，其余情况返回 `None`（不必等待）。
+    fn take_wait_target(&mut self) -> Option<T> {
+        self.slots[0].take()
+    }
+}
+
 /// 每帧把场景快照交给一个 tokio 任务；任务之间共享这些 GPU 资源。
+///
+/// 计算提交只等待最旧的一帧，因此同时最多两帧在 GPU 上在飞（见
+/// [`PathTracer::wait_oldest_submission`]）：本帧的编码与提交与上一帧的执行重叠。
 pub(crate) struct PathTracer {
     device: Arc<Device>,
     queue: Arc<Queue>,
@@ -377,7 +408,14 @@ pub(crate) struct PathTracer {
     frame_index: u32,
     frame_seed: u32,
     previous_view_projection: [[f32; 4]; 4],
-    last_frame_at: Instant,
+    /// 在飞的计算提交，最多两个。
+    inflight: InflightSubmissions<SubmissionIndex>,
+    /// 上一帧提交完成的时刻，用于计算渲染吞吐；`None` 表示还没有可用的采样。
+    last_completion_at: Option<Instant>,
+    /// 已提交的计算帧数，用于把冷启动计时与具体提交对齐。
+    submitted: u64,
+    /// 需要报告冷启动耗时的「提交编号、编码开始时刻」。
+    first_frame_probe: Option<(u64, Instant)>,
     smoothed_fps: f32,
     last_key: Option<TraceKey>,
 }
@@ -462,7 +500,10 @@ impl PathTracer {
             frame_index: 0,
             frame_seed: random_frame_seed(),
             previous_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-            last_frame_at: Instant::now(),
+            inflight: InflightSubmissions::default(),
+            last_completion_at: None,
+            submitted: 0,
+            first_frame_probe: None,
             smoothed_fps: 0.0,
             last_key: None,
         }
@@ -564,12 +605,62 @@ fn random_frame_seed() -> u32 {
 }
 
 impl PathTracer {
-    /// 渲染一个 tick 的帧。返回 `false` 表示 GPU 提交失败，调用方应停止后续 tick。
+    /// 等待最旧的在飞计算提交完成，把在飞帧数限制为 2，使本帧的编码与提交能和上一帧的
+    /// GPU 执行重叠；返回 `false` 表示等待失败，调用方应停止后续 tick。
+    ///
+    /// 跨帧共享的显存全部由同一队列按提交顺序访问（双缓冲的历史缓冲、单缓冲的
+    /// `exact_accumulation`/`display`、每帧一次的相机 uniform 写入），因此等待只为节奏与
+    /// 吞吐，不是显存安全的必要条件。
+    fn wait_oldest_submission(&mut self) -> bool {
+        let Some(previous) = self.inflight.take_wait_target() else {
+            return true;
+        };
+        let poll_result = profile_scope!("trace.gpu_wait", {
+            self.device.poll(PollType::Wait {
+                submission_index: Some(previous),
+                timeout: None,
+            })
+        });
+        if let Err(error) = poll_result {
+            log::error!("路径追踪计算提交失败：{error}");
+            return false;
+        }
+        let now = Instant::now();
+        let waited = self.submitted.saturating_sub(1);
+        if let Some((probe, started)) = self.first_frame_probe
+            && probe == waited
+        {
+            self.first_frame_probe = None;
+            log::info!(
+                "First path tracing sample completed in {:.2}s",
+                now.duration_since(started).as_secs_f32()
+            );
+        }
+        if let Some(previous_completion) = self.last_completion_at {
+            let elapsed = now.duration_since(previous_completion).as_secs_f32();
+            if elapsed > 0.0 {
+                let current_fps = elapsed.recip();
+                self.smoothed_fps = if self.smoothed_fps == 0.0 {
+                    current_fps
+                } else {
+                    self.smoothed_fps * 0.8 + current_fps * 0.2
+                };
+            }
+        }
+        self.last_completion_at = Some(now);
+        true
+    }
+
+    /// 渲染一个 tick 的帧：先等待最旧的在飞提交，再编码并提交本帧。返回 `false` 表示
+    /// GPU 提交失败，调用方应停止后续 tick。
     pub fn render_frame(
         &mut self,
         frame: TraceFrame,
         latest_frame: &RwLock<Option<LatestFrame>>,
     ) -> bool {
+        if !self.wait_oldest_submission() {
+            return false;
+        }
         let reflections = frame
             .settings
             .reflections
@@ -638,12 +729,18 @@ impl PathTracer {
         let frame_index = self.frame_index;
         let frame_seed = self.frame_seed;
         let camera_moved = input.view_projection != self.previous_view_projection;
+        let geometry_needed = frame_index == 0 || camera_moved;
         let camera_uniform = CameraUniform {
             inverse_view_projection: input.inverse_view_projection,
             previous_view_projection: self.previous_view_projection,
             camera_position: input.camera_position,
             viewport_frame: [input.width, input.height, frame_index, frame_seed],
-            path_settings: [input.reflections, input.samples, u32::from(camera_moved), 0],
+            path_settings: [
+                input.reflections,
+                input.samples,
+                u32::from(camera_moved),
+                u32::from(geometry_needed),
+            ],
             path_parameters: [
                 input.history_cap as f32,
                 input.converge_blend_start as f32,
@@ -651,7 +748,6 @@ impl PathTracer {
                 0.0,
             ],
         };
-        let geometry_needed = frame_index == 0 || camera_moved;
 
         let (camera_buffer, bind_group, width, height, publish_pixels, publish_frequency) = {
             let buffers = self.buffers.as_ref().expect("scene buffers created above");
@@ -731,37 +827,14 @@ impl PathTracer {
             self.gpu_profiler.finish(&mut encoder);
         });
         let submission = profile_scope!("trace.submit", { self.queue.submit([encoder.finish()]) });
+        if submission.is_some() {
+            self.submitted = self.submitted.saturating_add(1);
+            if frame_index == 0 {
+                self.first_frame_probe = Some((self.submitted, frame_start));
+            }
+        }
+        self.inflight.push(submission);
         self.gpu_profiler.submitted();
-        let poll_result = profile_scope!("trace.gpu_wait", {
-            self.device.poll(PollType::Wait {
-                submission_index: submission,
-                timeout: None,
-            })
-        });
-        if let Err(error) = poll_result {
-            log::error!("路径追踪计算提交失败：{error}");
-            return false;
-        }
-        profile_scope!("trace.gpu_report", {
-            self.gpu_profiler.report();
-        });
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_frame_at).as_secs_f32();
-        self.last_frame_at = now;
-        if frame_index == 0 {
-            log::info!(
-                "First path tracing sample completed in {:.2}s",
-                frame_start.elapsed().as_secs_f32()
-            );
-        }
-        if elapsed > 0.0 {
-            let current_fps = elapsed.recip();
-            self.smoothed_fps = if self.smoothed_fps == 0.0 {
-                current_fps
-            } else {
-                self.smoothed_fps * 0.8 + current_fps * 0.2
-            };
-        }
         self.read_index = write_index;
         self.previous_view_projection = input.view_projection;
         self.frame_index = frame_index.saturating_add(1);
@@ -898,7 +971,7 @@ fn create_trace_buffers(
         contents: bytemuck::cast_slice(texture_pixels),
         usage: BufferUsages::STORAGE,
     });
-    let fallback_weights = [0.0_f32];
+    let fallback_weights = [0.0_f32; 2];
     let texture_weights: &[f32] = if input.textures.weights.is_empty() {
         &fallback_weights
     } else {
@@ -1062,7 +1135,22 @@ fn create_trace_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::gaussian_normalization;
+    use super::{InflightSubmissions, gaussian_normalization};
+
+    /// 帧首取等待目标、帧尾入队；稳态下每帧等待的是两帧之前的提交。
+    #[test]
+    fn inflight_submissions_keep_two_frames_on_the_gpu() {
+        let mut inflight = InflightSubmissions::default();
+        assert_eq!(inflight.take_wait_target(), None);
+        inflight.push(Some(1));
+        assert_eq!(inflight.take_wait_target(), None);
+        inflight.push(Some(2));
+        assert_eq!(inflight.take_wait_target(), Some(1));
+        inflight.push(Some(3));
+        assert_eq!(inflight.take_wait_target(), Some(2));
+        inflight.push(Some(4));
+        assert_eq!(inflight.take_wait_target(), Some(3));
+    }
 
     fn validate_wgsl(source: &str) {
         let module = naga::front::wgsl::parse_str(source).expect("WGSL source should parse");
