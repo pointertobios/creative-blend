@@ -219,7 +219,7 @@ fn initial_world_commands() -> [WorldCommand; 3] {
             reflectance: [1.0; 3],
         }),
     };
-    let mut sphere = MeshModel::uv_sphere(48, 16);
+    let mut sphere = MeshModel::uv_sphere(48, 64);
     sphere.surface.reflections = ReflectionSource::Uniform(Reflection::Specular {
         reflectance: [0.99, 0.99, 0.99],
     });
