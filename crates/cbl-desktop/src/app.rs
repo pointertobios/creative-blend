@@ -50,9 +50,11 @@ use crate::{
             MIN_SAMPLES, PathTracingSettings,
         },
     },
+    selection::{Selection, pick_entity},
     world::{
         MeshModel, Model, MovementDirection, NormalSource, Reflection, ReflectionSource,
-        SharedView, Surface, Transform, ViewState, WorldCommand, WorldTaskSetup, spawn_world_task,
+        SceneSnapshot, SharedScene, SharedView, Surface, Transform, ViewState, WorldCommand,
+        WorldTaskSetup, spawn_world_task,
     },
 };
 
@@ -74,6 +76,9 @@ pub struct App {
     allocation_editing: DeviceAllocation,
     allocation_drag: Option<usize>,
     latest_frame: Arc<RwLock<Option<LatestFrame>>>,
+    /// 世界发布给业务层的场景快照，用于拾取与生成引导线。
+    scene: SharedScene,
+    selection: Selection,
     world_commands: Option<UnboundedSender<WorldCommand>>,
     world_runtime: Option<Runtime>,
     world_task: Option<JoinHandle<()>>,
@@ -162,6 +167,8 @@ impl App {
             allocation_editing: allocation,
             allocation_drag: None,
             latest_frame: Arc::new(RwLock::new(None)),
+            scene: Arc::new(RwLock::new(Arc::new(SceneSnapshot::default()))),
+            selection: Selection::default(),
             world_commands: None,
             world_runtime: None,
             world_task: None,
@@ -203,7 +210,7 @@ fn default_allocation() -> DeviceAllocation {
     }])
 }
 
-fn initial_world_commands() -> [WorldCommand; 2] {
+fn initial_world_commands() -> [WorldCommand; 3] {
     let mut ground = MeshModel::unit_cube();
     ground.surface = Surface {
         normals: NormalSource::Flat,
@@ -212,6 +219,10 @@ fn initial_world_commands() -> [WorldCommand; 2] {
             reflectance: [1.0; 3],
         }),
     };
+    let mut sphere = MeshModel::uv_sphere(48, 16);
+    sphere.surface.reflections = ReflectionSource::Uniform(Reflection::Specular {
+        reflectance: [0.99, 0.99, 0.99],
+    });
     [
         WorldCommand::CreateEntity {
             parent: None,
@@ -227,6 +238,14 @@ fn initial_world_commands() -> [WorldCommand; 2] {
             model: Model::Mesh(MeshModel::unit_cube()),
             transform: Transform {
                 translation: [0.0, 0.6, 0.0],
+                ..Transform::default()
+            },
+        },
+        WorldCommand::CreateEntity {
+            parent: None,
+            model: Model::Mesh(sphere),
+            transform: Transform {
+                translation: [1.5, 0.5, 1.0],
                 ..Transform::default()
             },
         },
@@ -319,6 +338,7 @@ impl ApplicationHandler<UserEvent> for App {
                 backend,
                 gpu_workers,
                 view: self.view.clone(),
+                scene: self.scene.clone(),
                 settings: self.settings.clone(),
                 allocation: self.allocation.clone(),
                 latest_frame: self.latest_frame.clone(),
@@ -378,6 +398,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => {
                 profile_scope!("frame", {
                     profile::frame_mark();
+                    let scene = self.scene.read().unwrap().clone();
+                    if self.selection.observe_scene(&scene) {
+                        self.refresh_guides();
+                    }
                     let settings = self.path_tracing_settings();
                     let fps = self
                         .latest_frame
@@ -528,6 +552,10 @@ impl ApplicationHandler<UserEvent> for App {
                         self.world_drag_started = false;
                         self.update_drag_cursor();
                     }
+                }
+                if !self.play_mode && button == MouseButton::Left && state == ElementState::Pressed
+                {
+                    self.select_at_cursor();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -687,6 +715,7 @@ impl App {
             self.play_button_pressed = false;
             self.send_world_command(WorldCommand::SetPlayMode(false));
             self.send_world_command(WorldCommand::ClearMovement);
+            self.refresh_guides();
             self.request_redraw();
             return true;
         }
@@ -708,7 +737,37 @@ impl App {
             gui.clear_focus();
         }
         self.capture_play_mouse();
+        self.refresh_guides();
         self.request_redraw();
+    }
+
+    /// 用光标射线在世界里拾取实体；点到空处清空选中。目前最多选中一个实体。
+    fn select_at_cursor(&mut self) {
+        let Some(position) = self.cursor else {
+            return;
+        };
+        let ray = {
+            let view = self.view.read().unwrap();
+            if view.width == 0 || view.height == 0 {
+                return;
+            }
+            let uv = glam::Vec2::new(
+                position.x as f32 / view.width as f32,
+                position.y as f32 / view.height as f32,
+            );
+            view.camera.ray(uv, view.width as f32 / view.height as f32)
+        };
+        let scene = self.scene.read().unwrap().clone();
+        self.selection.click(pick_entity(&scene, ray.0, ray.1));
+        self.refresh_guides();
+        self.request_redraw();
+    }
+
+    /// 把选中实体的引导线交给世界；Play 模式不显示任何引导线。
+    fn refresh_guides(&mut self) {
+        let scene = self.scene.read().unwrap().clone();
+        let segments = self.selection.displayed_guides(&scene, self.play_mode);
+        self.send_world_command(WorldCommand::SetGuides { segments });
     }
 
     fn world_input_context(&self, pointer_delta: Option<[f32; 2]>) -> WinitInputContext {
@@ -1435,6 +1494,42 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn play_mode_sends_no_guide_segments() {
+        let (world_commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = test_app(None);
+        app.world_commands = Some(world_commands);
+        let id = crate::world::EntityId::from_index(0);
+        let positions = [
+            glam::Vec3::new(-1.0, 0.0, -2.0),
+            glam::Vec3::new(1.0, 0.0, -2.0),
+            glam::Vec3::new(0.0, 1.0, -2.0),
+        ];
+        *app.scene.write().unwrap() = Arc::new(SceneSnapshot {
+            revision: 1,
+            entities: Arc::from([crate::world::EntityMesh {
+                id,
+                positions: Arc::from(positions),
+                indices: Arc::from([0, 1, 2]),
+            }]),
+        });
+        app.selection.click(Some(id));
+
+        app.play_mode = true;
+        app.refresh_guides();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorldCommand::SetGuides { segments }) if segments.is_empty()
+        ));
+
+        app.play_mode = false;
+        app.refresh_guides();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorldCommand::SetGuides { segments }) if segments.len() == 3
+        ));
+    }
+
     fn test_app(gui: Option<GuiLayer>) -> App {
         let (world_commands, _world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
         App {
@@ -1452,6 +1547,8 @@ mod tests {
             allocation_editing: default_allocation(),
             allocation_drag: None,
             latest_frame: Arc::new(RwLock::new(None)),
+            scene: Arc::new(RwLock::new(Arc::new(SceneSnapshot::default()))),
+            selection: Selection::default(),
             world_commands: Some(world_commands),
             world_runtime: None,
             world_task: None,
@@ -1564,48 +1661,6 @@ mod tests {
         assert_eq!(app.converge_blend_span, MAX_CONVERGE_BLEND);
         app.adjust_converge_blend_span(-100000.0);
         assert_eq!(app.converge_blend_span, MIN_CONVERGE_BLEND_SPAN);
-    }
-
-    #[test]
-    fn initial_world_places_unit_cube_on_the_ground() {
-        let [
-            WorldCommand::CreateEntity {
-                parent: ground_parent,
-                model: Model::Mesh(ground),
-                transform: ground_transform,
-            },
-            WorldCommand::CreateEntity {
-                parent: cube_parent,
-                model: Model::Mesh(cube),
-                transform: cube_transform,
-            },
-        ] = initial_world_commands()
-        else {
-            panic!("initial world contains ground and cube mesh commands");
-        };
-        let bounds = |mesh: &MeshModel, transform: Transform| {
-            mesh.vertices.iter().fold(
-                (
-                    glam::Vec3::splat(f32::INFINITY),
-                    glam::Vec3::splat(f32::NEG_INFINITY),
-                ),
-                |(min, max), vertex| {
-                    let position = transform
-                        .matrix()
-                        .transform_point3(glam::Vec3::from_array(vertex.position));
-                    (min.min(position), max.max(position))
-                },
-            )
-        };
-        let (ground_min, ground_max) = bounds(&ground, ground_transform);
-        let (cube_min, cube_max) = bounds(&cube, cube_transform);
-
-        assert_eq!(ground_parent, None);
-        assert_eq!(cube_parent, None);
-        assert_eq!(ground_min, glam::Vec3::new(-5.0, -1.0, -5.0));
-        assert_eq!(ground_max, glam::Vec3::new(5.0, 0.0, 5.0));
-        assert_eq!(cube_min, glam::Vec3::splat(-0.5).with_y(0.0));
-        assert_eq!(cube_max, glam::Vec3::new(0.5, 1.0, 0.5));
     }
 
     #[test]

@@ -1,6 +1,11 @@
+use std::f32::consts::{PI, TAU};
+
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+
+/// 球面的半径，与 [`MeshModel::unit_cube`] 的边长一致，两者直径相同。
+const SPHERE_RADIUS: f32 = 0.5;
 
 /// 顶点：世界展开会分别用 `position` 求几何、用 `normal` 做逐顶点法线插值、
 /// 用 `uv` 采样法线图与参数图。
@@ -81,9 +86,7 @@ pub(crate) enum ReflectionSource {
         triangle_ids: Vec<u32>,
     },
     /// 三个颜色通道各自提供一张高斯形状贴图与一个标量反射强度，顺序为 R、G、B。
-    Map {
-        channels: Box<[GaussianChannel; 3]>,
-    },
+    Map { channels: Box<[GaussianChannel; 3]> },
 }
 
 /// 表面外观：法线来源与反射函数来源。
@@ -141,6 +144,72 @@ impl MeshModel {
             surface: Surface::diffuse_flat([0.85, 0.55, 0.35]),
         }
     }
+
+    /// 经纬网格球，`latitude_divisions` 个纬度带、`longitude_divisions` 个经度带。
+    ///
+    /// 顶点法线取归一化位置，插值后得到光滑球面。`u` 沿经度递增，`v` 从北极到南极。
+    /// 两极为每个经度带各自的顶点，位置相同但 `u` 不同以保持经度连续；极点处的
+    /// 退化三角形不生成索引。
+    ///
+    /// # Panics
+    ///
+    /// 任一方向的等分数少于 2 时 panic。
+    pub fn uv_sphere(latitude_divisions: u32, longitude_divisions: u32) -> Self {
+        assert!(latitude_divisions >= 2, "纬度等分数必须至少为 2");
+        assert!(longitude_divisions >= 2, "经度等分数必须至少为 2");
+
+        let latitude_bands = latitude_divisions as usize;
+        let longitude_bands = longitude_divisions as usize;
+        let mut vertices = Vec::with_capacity((latitude_bands + 1) * (longitude_bands + 1));
+
+        for latitude in 0..=latitude_bands {
+            let theta = PI * latitude as f32 / latitude_divisions as f32;
+            let (sin_theta, cos_theta) = theta.sin_cos();
+            for longitude in 0..=longitude_bands {
+                let phi = TAU * longitude as f32 / longitude_divisions as f32;
+                let (sin_phi, cos_phi) = phi.sin_cos();
+                let normal = Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi);
+                vertices.push(MeshVertex {
+                    position: (normal * SPHERE_RADIUS).to_array(),
+                    normal: normal.to_array(),
+                    uv: [
+                        longitude as f32 / longitude_divisions as f32,
+                        latitude as f32 / latitude_divisions as f32,
+                    ],
+                });
+            }
+        }
+
+        let mut indices = Vec::with_capacity(latitude_bands * longitude_bands * 6);
+        let row = longitude_bands + 1;
+        for latitude in 0..latitude_bands {
+            for longitude in 0..longitude_bands {
+                let north_west = (latitude * row + longitude) as u32;
+                let north_east = north_west + 1;
+                let south_west = ((latitude + 1) * row + longitude) as u32;
+                let south_east = south_west + 1;
+                if latitude != 0 {
+                    indices.extend_from_slice(&[north_west, north_east, south_east]);
+                }
+                if latitude + 1 != latitude_bands {
+                    indices.extend_from_slice(&[north_west, south_east, south_west]);
+                }
+            }
+        }
+
+        Self {
+            vertices,
+            indices,
+            surface: Surface {
+                normals: NormalSource::Vertex {
+                    interpolation: NormalInterpolation::Smooth,
+                },
+                reflections: ReflectionSource::Uniform(Reflection::Diffuse {
+                    reflectance: [0.85; 3],
+                }),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -196,6 +265,28 @@ mod tests {
         for triangle in cube.indices.chunks(3) {
             let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
                 .map(|index| Vec3::from(cube.vertices[index as usize].position));
+            let geometric_normal = (b - a).cross(c - a);
+            let centroid = (a + b + c) / 3.0;
+            assert!(geometric_normal.dot(centroid) > 0.0);
+        }
+    }
+
+    #[test]
+    fn uv_sphere_has_outward_triangles_and_radial_normals() {
+        let sphere = MeshModel::uv_sphere(24, 16);
+        assert_eq!(sphere.vertices.len(), 25 * 17);
+        assert_eq!(sphere.indices.len(), (24 * 16 * 2 - 16 * 2) * 3);
+
+        for vertex in &sphere.vertices {
+            let position = Vec3::from(vertex.position);
+            let normal = Vec3::from(vertex.normal);
+            assert!((position.length() - SPHERE_RADIUS).abs() < 1e-6);
+            assert!((normal - position.normalize()).length() < 1e-6);
+        }
+
+        for triangle in sphere.indices.chunks(3) {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
+                .map(|index| Vec3::from(sphere.vertices[index as usize].position));
             let geometric_normal = (b - a).cross(c - a);
             let centroid = (a + b + c) / 3.0;
             assert!(geometric_normal.dot(centroid) > 0.0);

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 use wgpu::{Backend, Device, Queue};
@@ -20,6 +20,7 @@ use crate::{
     renderer::{
         UserEvent,
         allocation::DeviceAllocation,
+        overlay::GuideSegment,
         path_tracer::{
             LatestFrame, NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
             NORMAL_MODE_VERTEX_SMOOTH, PathTracer, PathTracingSettings, REFLECTION_MODE_DIFFUSE,
@@ -64,7 +65,7 @@ impl DirectionalLight {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct EntityId(u32);
 
 impl EntityId {
@@ -77,6 +78,29 @@ impl EntityId {
         self.0 as usize
     }
 }
+
+/// 一个实体的世界空间顶点位置与三角索引，业务层用它做拾取与按连通性生成引导线。
+pub(crate) struct EntityMesh {
+    pub id: EntityId,
+    pub positions: Arc<[Vec3]>,
+    pub indices: Arc<[u32]>,
+}
+
+/// 世界发布给业务层的场景快照：修订号与逐实体的世界空间网格。
+#[derive(Default)]
+pub(crate) struct SceneSnapshot {
+    pub revision: u64,
+    pub entities: Arc<[EntityMesh]>,
+}
+
+impl SceneSnapshot {
+    pub fn entity(&self, id: EntityId) -> Option<&EntityMesh> {
+        self.entities.iter().find(|entity| entity.id == id)
+    }
+}
+
+/// 世界任务与业务层共享的最新场景快照。
+pub(crate) type SharedScene = Arc<RwLock<Arc<SceneSnapshot>>>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Entity {
@@ -92,6 +116,9 @@ struct World {
     first_root: Option<EntityId>,
     light: DirectionalLight,
     revision: u64,
+    /// 覆盖层线段：世界空间数据，不参与几何构建，也不影响世界修订号。
+    #[serde(skip)]
+    guides: Arc<[GuideSegment]>,
     #[serde(skip)]
     cached_geometry: WorldGeometry,
 }
@@ -103,6 +130,8 @@ struct WorldGeometry {
     materials: Arc<[TraceMaterial]>,
     textures: Arc<SceneTextures>,
     bvh: Arc<Sbvh>,
+    /// 逐实体的世界空间网格，发布给业务层。
+    entities: Arc<[EntityMesh]>,
 }
 
 impl Default for WorldGeometry {
@@ -113,6 +142,7 @@ impl Default for WorldGeometry {
             materials: Arc::from(Vec::new()),
             textures: Arc::default(),
             bvh: Arc::default(),
+            entities: Arc::from(Vec::new()),
         }
     }
 }
@@ -231,12 +261,12 @@ impl World {
                 ),
                 _ => None,
             };
+            let world_positions: Arc<[Vec3]> = mesh
+                .vertices
+                .iter()
+                .map(|vertex| transform.transform_point3(Vec3::from_array(vertex.position)))
+                .collect();
             for (triangle_index, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-                let position = |index: u32| {
-                    transform.transform_point3(glam::Vec3::from_array(
-                        mesh.vertices[index as usize].position,
-                    ))
-                };
                 let normal = |index: u32| {
                     (normal_matrix * glam::Vec3::from_array(mesh.vertices[index as usize].normal))
                         .normalize_or_zero()
@@ -253,16 +283,17 @@ impl World {
                     u32::try_from(data.materials.len()).expect("材质数量超过 u32::MAX");
                 data.materials.push(material);
                 data.triangles.push(TraceTriangle::new(
-                    [
-                        position(indices[0]),
-                        position(indices[1]),
-                        position(indices[2]),
-                    ],
+                    [0, 1, 2].map(|corner| world_positions[indices[corner] as usize]),
                     [normal(indices[0]), normal(indices[1]), normal(indices[2])],
                     [uv(indices[0]), uv(indices[1]), uv(indices[2])],
                     material_index,
                 ));
             }
+            data.entities.push(EntityMesh {
+                id,
+                positions: world_positions,
+                indices: Arc::from(mesh.indices.clone()),
+            });
         }
         data
     }
@@ -280,6 +311,7 @@ impl World {
                 materials: Arc::from(data.materials),
                 textures: Arc::new(data.textures),
                 bvh: Arc::new(bvh),
+                entities: Arc::from(data.entities),
             };
         }
         &self.cached_geometry
@@ -291,6 +323,7 @@ struct WorldGeometryData {
     triangles: Vec<TraceTriangle>,
     materials: Vec<TraceMaterial>,
     textures: SceneTextures,
+    entities: Vec<EntityMesh>,
 }
 
 /// 按实体反射来源为某个三角形生成材质；`reflection_map` 是实体级参数图索引。
@@ -422,6 +455,10 @@ pub(crate) enum WorldCommand {
     },
     SetPlayMode(bool),
     ClearMovement,
+    /// 整体替换覆盖层线段；线段为世界空间、线宽为物理像素，不参与路径追踪。
+    SetGuides {
+        segments: Vec<GuideSegment>,
+    },
     Stop,
 }
 
@@ -455,6 +492,8 @@ pub(crate) struct WorldTaskSetup {
     /// 所有 GPU 计算设备及是否负责呈现。
     pub gpu_workers: Vec<(String, Arc<Device>, Arc<Queue>, bool)>,
     pub view: SharedView,
+    /// 发布给业务层的场景快照。
+    pub scene: SharedScene,
     pub settings: Arc<RwLock<PathTracingSettings>>,
     pub allocation: Arc<RwLock<DeviceAllocation>>,
     pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
@@ -478,6 +517,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         backend,
         gpu_workers,
         view,
+        scene,
         settings,
         allocation,
         latest_frame,
@@ -498,7 +538,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
     loop {
         let trace_settings = *settings.read().unwrap();
         let device_allocation = allocation.read().unwrap().clone();
-        let frame = build_trace_frame(&mut world, &view, trace_settings, device_allocation);
+        let frame = build_trace_frame(&mut world, &view, &scene, trace_settings, device_allocation);
         let join = frame.map(|frame| {
             let tracer = tracer.clone();
             let latest_frame = latest_frame.clone();
@@ -591,6 +631,7 @@ fn apply_command(
             play.clear();
             view.write().unwrap().camera.stop_play_movement();
         }
+        WorldCommand::SetGuides { segments } => world.guides = Arc::from(segments),
     }
     false
 }
@@ -609,10 +650,11 @@ fn advance_camera(view: &SharedView, dt: f32, play_mode: bool, play: &PlayMoveme
 fn build_trace_frame(
     world: &mut World,
     view: &SharedView,
+    scene: &SharedScene,
     settings: PathTracingSettings,
     allocation: DeviceAllocation,
 ) -> Option<TraceFrame> {
-    let (width, height, view_projection, camera_position) = {
+    let (width, height, view_projection, camera_position, camera_forward, pixels_per_world) = {
         let view = view.read().unwrap();
         if view.width == 0 || view.height == 0 {
             return None;
@@ -623,25 +665,43 @@ fn build_trace_frame(
             view.camera
                 .view_projection(view.width as f32 / view.height as f32),
             view.camera.position(),
+            view.camera.direction(),
+            view.camera.pixels_per_world(),
         )
     };
     let revision = world.revision;
     let light = world.light;
+    let guides = world.guides.clone();
     let geometry = profile_scope!("world.geometry", { world.geometry() });
+    publish_scene(scene, revision, &geometry.entities);
     Some(TraceFrame {
         width,
         height,
         world_revision: revision,
         view_projection,
         camera_position,
+        camera_forward,
+        pixels_per_world,
         triangles: geometry.triangles.clone(),
         materials: geometry.materials.clone(),
         textures: geometry.textures.clone(),
         bvh: geometry.bvh.clone(),
         light,
         settings,
+        guides,
         allocation,
     })
+}
+
+/// 几何变化后把新的场景快照发布给业务层；修订号与实体几何都未变时不做任何事。
+fn publish_scene(scene: &SharedScene, revision: u64, entities: &Arc<[EntityMesh]>) {
+    let mut snapshot = scene.write().unwrap();
+    if snapshot.revision != revision || !Arc::ptr_eq(&snapshot.entities, entities) {
+        *snapshot = Arc::new(SceneSnapshot {
+            revision,
+            entities: entities.clone(),
+        });
+    }
 }
 
 #[derive(Default)]
@@ -688,6 +748,35 @@ mod tests {
 
     fn shared_view() -> SharedView {
         Arc::new(RwLock::new(ViewState::default()))
+    }
+
+    /// 打开视口并返回世界帧构建所需的固定参数。
+    fn trace_frame_settings() -> (
+        SharedView,
+        PathTracingSettings,
+        DeviceAllocation,
+        SharedScene,
+    ) {
+        let view = shared_view();
+        {
+            let mut view = view.write().unwrap();
+            view.width = 800;
+            view.height = 600;
+        }
+        (
+            view,
+            PathTracingSettings {
+                reflections: 1,
+                samples: 1,
+                history_cap: 0,
+                converge_blend_start: 0,
+                converge_blend_span: 1,
+            },
+            DeviceAllocation {
+                devices: Vec::new(),
+            },
+            SharedScene::default(),
+        )
     }
 
     #[test]
@@ -867,6 +956,78 @@ mod tests {
 
         assert_eq!(world.entities.len(), 1);
         assert_eq!(world.mesh_instances().len(), 1);
+    }
+
+    /// 引导线命令只替换覆盖层数据：世界修订号与几何不受影响，每个帧快照带上同一份线段。
+    #[test]
+    fn set_guides_command_replaces_the_overlay_segments_of_every_frame() {
+        let mut world = World::default();
+        let (view, settings, allocation, scene) = trace_frame_settings();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        let segment = GuideSegment {
+            start: glam::Vec3::new(-1.0, 0.0, 0.0),
+            end: glam::Vec3::new(1.0, 0.0, 0.0),
+            color: [1.0, 0.5, 0.25],
+            width: 2.0,
+        };
+        let revision = world.revision;
+
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::SetGuides {
+                segments: vec![segment],
+            },
+        );
+        let frame =
+            build_trace_frame(&mut world, &view, &scene, settings, allocation.clone()).unwrap();
+        assert_eq!(frame.guides.as_ref(), [segment]);
+        assert_eq!(frame.world_revision, revision);
+        assert_eq!(
+            frame.pixels_per_world,
+            view.read().unwrap().camera.pixels_per_world()
+        );
+
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::SetGuides {
+                segments: Vec::new(),
+            },
+        );
+        let frame = build_trace_frame(&mut world, &view, &scene, settings, allocation).unwrap();
+        assert!(frame.guides.is_empty());
+    }
+
+    /// 场景快照按实体发布世界空间顶点与三角索引，供业务层拾取与生成引导线。
+    #[test]
+    fn scene_snapshot_publishes_world_space_meshes_per_entity() {
+        let mut world = World::default();
+        let (view, settings, allocation, scene) = trace_frame_settings();
+        let id = world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    translation: [2.0, 3.0, 4.0],
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+
+        build_trace_frame(&mut world, &view, &scene, settings, allocation).unwrap();
+
+        let snapshot = scene.read().unwrap().clone();
+        assert_eq!(snapshot.revision, world.revision);
+        let entity = snapshot.entity(id).expect("快照按实体发布网格");
+        assert_eq!(entity.positions.len(), 24);
+        assert_eq!(entity.positions[0], glam::Vec3::new(2.5, 2.5, 3.5));
+        assert_eq!(entity.indices.len(), 36);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 pub(crate) mod allocation;
 mod gpu_timer;
 mod gui;
+pub(crate) mod overlay;
 pub(crate) mod path_tracer;
 
 use std::sync::{Arc, RwLock};
@@ -21,7 +22,11 @@ use winit::window::Window;
 use crate::{
     gui::GuiLayer,
     profile::profile_scope,
-    renderer::{gpu_timer::GpuProfiler, path_tracer::LatestFrame},
+    renderer::{
+        gpu_timer::GpuProfiler,
+        overlay::{OverlayFrame, OverlayRenderer},
+        path_tracer::LatestFrame,
+    },
 };
 
 /// 后台世界任务发往事件循环的用户事件。
@@ -33,7 +38,7 @@ pub(crate) enum UserEvent {
 }
 
 /// 呈现阶段的 GPU 测量区间，名称即 Tracy 中的 GPU zone 名。
-const GPU_REGIONS: &[&str] = &["gpu.present", "gpu.gui"];
+const GPU_REGIONS: &[&str] = &["gpu.present", "gpu.overlay", "gpu.gui"];
 
 const BACKGROUND: wgpu::Color = wgpu::Color {
     r: 0.02,
@@ -67,6 +72,7 @@ pub struct Presenter {
     bind_group_layout: BindGroupLayout,
     screen_buffer: Buffer,
     gui_renderer: gui::GuiRenderer,
+    overlay_renderer: OverlayRenderer,
     gpu_profiler: GpuProfiler,
     latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     /// 呈现绑定组按像素/频率缓冲缓存；两套历史缓冲交替使用，因此保留少量条目。
@@ -272,6 +278,9 @@ impl Presenter {
         let gui_renderer = profile_scope!("renderer.init.gui", {
             gui::GuiRenderer::new(&device, config.format, config.width, config.height)
         });
+        let overlay_renderer = profile_scope!("renderer.init.overlay", {
+            OverlayRenderer::new(&device, config.format)
+        });
         let gpu_profiler = profile_scope!("renderer.init.gpu_profiler", {
             GpuProfiler::new(&device, &queue, GPU_REGIONS, backend, "wgpu present")
         });
@@ -286,6 +295,7 @@ impl Presenter {
                 bind_group_layout,
                 screen_buffer,
                 gui_renderer,
+                overlay_renderer,
                 gpu_profiler,
                 latest_frame,
                 present_cache: Vec::new(),
@@ -343,6 +353,7 @@ impl Presenter {
             .map(|frame| LatestFrame {
                 pixels: frame.pixels.clone(),
                 spatial_frequency: frame.spatial_frequency.clone(),
+                guides: frame.guides.clone(),
                 width: frame.width,
                 height: frame.height,
                 fps: frame.fps,
@@ -389,13 +400,35 @@ impl Presenter {
             }
         });
         self.gpu_profiler.end_region(&mut encoder, 0);
-        if gui_layer.is_some() {
+        if let Some(frame) = path_frame.as_ref()
+            && frame.width == self.config.width
+            && frame.height == self.config.height
+            && let Some(guides) = &frame.guides
+        {
             self.gpu_profiler.begin_region(&mut encoder, 1);
+            profile_scope!("renderer.overlay_pass", {
+                self.overlay_renderer.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &view,
+                    OverlayFrame {
+                        guides,
+                        display: &frame.pixels,
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                );
+            });
+            self.gpu_profiler.end_region(&mut encoder, 1);
+        }
+        if gui_layer.is_some() {
+            self.gpu_profiler.begin_region(&mut encoder, 2);
             profile_scope!("renderer.gui_pass", {
                 self.gui_renderer
                     .draw(&self.device, &mut encoder, &view, gui_vertices);
             });
-            self.gpu_profiler.end_region(&mut encoder, 1);
+            self.gpu_profiler.end_region(&mut encoder, 2);
         }
         profile_scope!("renderer.gpu_queries", {
             self.gpu_profiler.finish(&mut encoder);
@@ -457,6 +490,31 @@ fn screen_uniform(width: u32, height: u32) -> ScreenUniform {
     ScreenUniform {
         size: [width, height, 0, 0],
     }
+}
+
+/// 预乘 alpha 混合：源颜色已乘过覆盖率，目标颜色按剩余透明度衰减。
+fn premultiplied_alpha_blend() -> BlendState {
+    let component = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    BlendState {
+        color: component,
+        alpha: component,
+    }
+}
+
+/// 解析并校验 WGSL，供各渲染模块的着色器测试复用。
+#[cfg(test)]
+pub(crate) fn validate_wgsl(source: &str) {
+    let module = naga::front::wgsl::parse_str(source).expect("WGSL source should parse");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("WGSL module should validate");
 }
 
 /// 启用 `profile` 且适配器支持时请求 GPU 计时特性，否则不请求。

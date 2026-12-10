@@ -2,6 +2,8 @@ struct Camera {
     inverse_view_projection: mat4x4<f32>,
     previous_view_projection: mat4x4<f32>,
     position: vec4<f32>,
+    /// 摄像机朝向；`xyz` 有效，用于把主射线命中距离换算成视深度。
+    forward: vec4<f32>,
     viewport_frame: vec4<u32>,
     /// `x` 反射次数、`y` 每像素采样数、`z` 相机是否移动、
     /// `w` 本帧是否运行了几何阶段（其中心命中可被 `trace` 复用）。
@@ -115,7 +117,8 @@ struct ReflectionSample {
 @group(0) @binding(15) var<storage, read_write> next_guides: array<vec4<f32>>;
 /// 无条件等权累积的精确结果：`rgb` 为运行均值，`w` 为已累积样本数。仅相机静止时累积。
 @group(0) @binding(16) var<storage, read_write> exact_accumulation: array<vec4<f32>>;
-/// 呈现缓冲：EMA 与精确累积按样本量交叉淡入后供 `present` 读取。
+/// 呈现缓冲：`rgb` 为 EMA 与精确累积交叉淡入后的辐射，`a` 为中心主射线的视深度
+/// （未命中为 -1），供覆盖层做隐藏线消除。`present` 只输出 `rgb`，alpha 固定为 1。
 @group(0) @binding(17) var<storage, read_write> display_pixels: array<vec4<f32>>;
 
 const PI = 3.141592653589793;
@@ -950,6 +953,15 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if !geometry_ran {
         center_hit = trace_primary_ray(camera.position.xyz, center_direction);
     }
+    // 遮挡深度写进 display 的 alpha：几何阶段把中心命中距离留在 `next_positions.x`，
+    // 几何阶段未运行时用刚追踪的命中。视深度与投影的 `clip.w` 同量纲，未命中写 -1。
+    let stored_distance = select(-1.0, next_positions[pixel_index].x, geometry_ran);
+    let center_distance = select(stored_distance, center_hit.distance, center_hit.found);
+    let occlusion_depth = select(
+        -1.0,
+        center_distance * dot(center_direction, camera.forward.xyz),
+        center_distance >= 0.0,
+    );
 
     let sample_count = max(camera.path_settings.y, 1u);
     let seed_base = pixel_index * 747796405u + frame_seed * 2891336453u;
@@ -1086,5 +1098,5 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let fade_start = camera.path_parameters.y;
     let fade_span = max(camera.path_parameters.z, 1.0);
     let exact_blend = smoothstep(fade_start, fade_start + fade_span, exact_count);
-    display_pixels[pixel_index] = vec4<f32>(mix(result, exact_color, exact_blend), 1.0);
+    display_pixels[pixel_index] = vec4<f32>(mix(result, exact_color, exact_blend), occlusion_depth);
 }

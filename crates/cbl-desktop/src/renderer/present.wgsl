@@ -56,5 +56,5 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
     let denoising_strength = 0.90 * (1.0 - center_frequency);
     let denoised_color = mix(center.rgb, filtered_color / total_weight, denoising_strength);
-    return vec4<f32>(denoised_color, center.a);
+    return vec4<f32>(denoised_color, 1.0);
 }

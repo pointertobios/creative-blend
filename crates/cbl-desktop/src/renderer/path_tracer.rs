@@ -19,6 +19,7 @@ use crate::{
 
 use super::allocation::DeviceAllocation;
 use super::gpu_timer::GpuProfiler;
+use super::overlay::{GuideFrame, GuideSegment};
 
 const WORKGROUP_SIZE: u32 = 8;
 
@@ -276,6 +277,7 @@ struct TraceInput {
     view_projection: [[f32; 4]; 4],
     inverse_view_projection: [[f32; 4]; 4],
     camera_position: [f32; 4],
+    camera_forward: [f32; 4],
     triangles: Arc<[TraceTriangle]>,
     materials: Arc<[TraceMaterial]>,
     textures: Arc<SceneTextures>,
@@ -317,12 +319,17 @@ pub(crate) struct TraceFrame {
     pub world_revision: u64,
     pub view_projection: Mat4,
     pub camera_position: Vec3,
+    pub camera_forward: Vec3,
+    /// 摄像机前方单位深度处每世界单位的物理像素数。
+    pub pixels_per_world: f32,
     pub triangles: Arc<[TraceTriangle]>,
     pub materials: Arc<[TraceMaterial]>,
     pub textures: Arc<SceneTextures>,
     pub bvh: Arc<Sbvh>,
     pub light: DirectionalLight,
     pub settings: PathTracingSettings,
+    /// 本帧要叠加的空间引导线；空切片表示不画覆盖层。不参与光学模拟与历史累积。
+    pub guides: Arc<[GuideSegment]>,
     /// 本帧各采样设备的整屏行分工。
     pub allocation: DeviceAllocation,
 }
@@ -355,9 +362,33 @@ struct TraceKey {
 pub(crate) struct LatestFrame {
     pub pixels: Arc<Buffer>,
     pub spatial_frequency: Arc<Buffer>,
+    /// 与该帧画面同一相机的引导线快照；`None` 表示本帧不画覆盖层。
+    pub guides: Option<Arc<GuideFrame>>,
     pub width: u32,
     pub height: u32,
     pub fps: f32,
+}
+
+/// 按帧序号奇偶保存已提交帧的引导线快照，与 `display` 的双缓冲一一对应。
+///
+/// 发布帧 `N` 时取同一奇偶槽位；`N + 2` 在同一帧发布之后才提交，因此两个槽位足够。
+#[derive(Default)]
+struct GuideFrames {
+    slots: [Option<Arc<GuideFrame>>; 2],
+}
+
+impl GuideFrames {
+    fn submit(&mut self, frame_index: u32, frame: Arc<GuideFrame>) {
+        self.slots[frame_index as usize % 2] = Some(frame);
+    }
+
+    fn published(&self, frame_index: u32) -> Option<Arc<GuideFrame>> {
+        self.slots[frame_index as usize % 2].clone()
+    }
+
+    fn clear(&mut self) {
+        self.slots = [None, None];
+    }
 }
 
 /// 在飞计算提交的 FIFO，最多保留两个。
@@ -469,6 +500,8 @@ pub(crate) struct PathTracer {
     publish_buffers: Option<PublishBuffers>,
     /// 最近一次发布出去的帧序号，避免同一帧重复发布。
     published_frame: Option<u32>,
+    /// 已提交帧的引导线快照，按帧序号奇偶保存。
+    guide_frames: GuideFrames,
     last_key: Option<TraceKey>,
     last_allocation: Option<DeviceAllocation>,
 }
@@ -507,6 +540,7 @@ impl PathTracer {
             smoothed_fps: 0.0,
             publish_buffers: None,
             published_frame: None,
+            guide_frames: GuideFrames::default(),
             last_key: None,
             last_allocation: None,
         }
@@ -545,6 +579,8 @@ struct CameraUniform {
     inverse_view_projection: [[f32; 4]; 4],
     previous_view_projection: [[f32; 4]; 4],
     camera_position: [f32; 4],
+    /// 摄像机朝向；`xyz` 有效。
+    forward: [f32; 4],
     viewport_frame: [u32; 4],
     path_settings: [u32; 4],
     path_parameters: [f32; 4],
@@ -683,6 +719,7 @@ impl PathTracer {
                 view_projection: frame.view_projection.to_cols_array_2d(),
                 inverse_view_projection: frame.view_projection.inverse().to_cols_array_2d(),
                 camera_position: frame.camera_position.extend(1.0).to_array(),
+                camera_forward: frame.camera_forward.extend(0.0).to_array(),
                 triangles: frame.triangles,
                 materials: frame.materials,
                 textures: frame.textures,
@@ -761,6 +798,14 @@ impl PathTracer {
             previous_view_projection: self.previous_view_projection,
             read_index,
         };
+        self.guide_frames.submit(
+            frame_index,
+            Arc::new(GuideFrame {
+                segments: frame.guides.clone(),
+                view_projection: frame.view_projection,
+                pixels_per_world: frame.pixels_per_world,
+            }),
+        );
 
         for index in 0..self.workers.len() {
             let rows = assignments[index].clone().unwrap_or(0..0);
@@ -819,6 +864,7 @@ impl PathTracer {
         let (width, height) = (publish.width, publish.height);
         let published_display = publish.display.clone();
         let published_frequency = publish.spatial_frequency.clone();
+        let guides = self.guide_frames.published(frame_index);
 
         let device = self.workers[self.presenting].device.clone();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -858,6 +904,7 @@ impl PathTracer {
         *latest_frame.write().unwrap() = Some(LatestFrame {
             pixels: published_display,
             spatial_frequency: published_frequency,
+            guides,
             width,
             height,
             fps: self.smoothed_fps,
@@ -890,6 +937,7 @@ impl PathTracer {
             worker.clear_inflight();
         }
         self.published_frame = None;
+        self.guide_frames.clear();
     }
 }
 
@@ -1022,6 +1070,7 @@ impl GpuWorker {
                 inverse_view_projection: input.inverse_view_projection,
                 previous_view_projection: params.previous_view_projection,
                 camera_position: input.camera_position,
+                forward: input.camera_forward,
                 viewport_frame: [
                     input.width,
                     input.height,
@@ -1368,6 +1417,7 @@ fn create_trace_buffers(
             inverse_view_projection: input.inverse_view_projection,
             previous_view_projection: input.view_projection,
             camera_position: input.camera_position,
+            forward: input.camera_forward,
             viewport_frame: [input.width, input.height, 0, 0],
             path_settings: [input.reflections, input.samples, 0, 0],
             path_parameters: [
@@ -1492,7 +1542,15 @@ fn create_trace_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::{InflightSubmissions, completed_frame, gaussian_normalization};
+    use std::sync::Arc;
+
+    use glam::{Mat4, Vec3};
+
+    use super::{GuideFrames, InflightSubmissions, completed_frame, gaussian_normalization};
+    use crate::renderer::{
+        overlay::{GuideFrame, GuideSegment},
+        validate_wgsl,
+    };
 
     /// 只要还有设备没算完同一帧就不能发布，进度不齐时取最慢的那个。
     #[test]
@@ -1538,14 +1596,36 @@ mod tests {
         assert_eq!(inflight.take_wait_target(), Some(3));
     }
 
-    fn validate_wgsl(source: &str) {
-        let module = naga::front::wgsl::parse_str(source).expect("WGSL source should parse");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("WGSL module should validate");
+    fn guide_frame(marker: f32) -> Arc<GuideFrame> {
+        Arc::new(GuideFrame {
+            segments: Arc::from([GuideSegment {
+                start: Vec3::new(marker, 0.0, 0.0),
+                end: Vec3::new(marker, 1.0, 0.0),
+                color: [1.0; 3],
+                width: 2.0,
+            }]),
+            view_projection: Mat4::IDENTITY,
+            pixels_per_world: 100.0,
+        })
+    }
+
+    /// 覆盖层跟着已发布的那一帧走：帧 `N` 的快照按 `N % 2` 存放，
+    /// 只会在 `N + 2` 提交时被覆盖。
+    #[test]
+    fn guide_snapshots_follow_the_published_frame_parity() {
+        let mut frames = GuideFrames::default();
+        assert!(frames.published(0).is_none());
+
+        frames.submit(0, guide_frame(0.0));
+        frames.submit(1, guide_frame(1.0));
+        assert_eq!(frames.published(0).unwrap().segments[0].start.x, 0.0);
+        assert_eq!(frames.published(1).unwrap().segments[0].start.x, 1.0);
+
+        frames.submit(2, guide_frame(2.0));
+        assert_eq!(frames.published(2).unwrap().segments[0].start.x, 2.0);
+
+        frames.clear();
+        assert!(frames.published(0).is_none());
     }
 
     #[test]

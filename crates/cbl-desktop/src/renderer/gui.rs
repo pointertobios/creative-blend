@@ -12,6 +12,8 @@ use wgpu::{
 
 use crate::{gui::GuiVertex, profile::profile_scope};
 
+use super::premultiplied_alpha_blend;
+
 const ANTIALIAS_SAMPLE_COUNT: u32 = 4;
 const GUI_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
@@ -262,17 +264,5 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
         width,
         height,
         depth_or_array_layers: 1,
-    }
-}
-
-fn premultiplied_alpha_blend() -> BlendState {
-    let component = wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::One,
-        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-        operation: wgpu::BlendOperation::Add,
-    };
-    BlendState {
-        color: component,
-        alpha: component,
     }
 }

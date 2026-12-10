@@ -8,7 +8,7 @@
 use std::f32::consts::PI;
 
 use glam::{
-    Mat4, Vec3,
+    Mat4, Vec2, Vec3, Vec4,
     camera::rh::{proj::directx, view},
 };
 
@@ -103,6 +103,11 @@ impl Camera {
         self.fovb
     }
 
+    /// 摄像机前方单位深度处，长度为一个世界单位的线段投影出的物理像素数。
+    pub fn pixels_per_world(&self) -> f32 {
+        self.fovb * 200.0
+    }
+
     /// Build 模式下每格滚轮对应的目标移动距离系数。
     pub fn build_move_distance(&self) -> f32 {
         self.move_per_line
@@ -164,6 +169,16 @@ impl Camera {
             .map_or(DEFAULT_REFERENCE_HEIGHT, |height| height as f32);
         let fov_y = fov_y_from_fovb(self.fovb(), height);
         directx::perspective(fov_y, aspect, NEAR, FAR) * self.view()
+    }
+
+    /// 经过视口归一化坐标 `uv`（左上 `(0, 0)`、右下 `(1, 1)`）的射线，返回起点与单位方向。
+    pub fn ray(&self, uv: Vec2, aspect: f32) -> (Vec3, Vec3) {
+        let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let far = self.view_projection(aspect).inverse() * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
+        (
+            self.position,
+            (far.truncate() / far.w - self.position).normalize(),
+        )
     }
 
     /// 按屏幕像素位移旋转视线：水平拖动让视线向右转，竖直拖动向上/下看。
@@ -526,6 +541,47 @@ mod tests {
             assert!((baseline[i] - larger[i]).abs() < 1e-3);
             assert!((baseline[i] - wider[i]).abs() < 1e-3);
             assert!((baseline[i] - camera.fovb() * 200.0).abs() < 1e-3);
+        }
+    }
+
+    /// 覆盖层的深度判定与路径追踪写进 alpha 的深度同量纲：投影的 `clip.w`
+    /// 等于沿视线方向的距离 `distance · dot(ray, forward)`。
+    /// 视口归一化坐标对应的射线必须与投影一致：中心射线即视线方向，
+    /// 左上/右下象限分别偏向屏幕的上/右与下/左。
+    #[test]
+    fn ray_through_viewport_coordinates_follows_the_projection() {
+        let mut camera = Camera::default();
+        camera.resize(1280, 800);
+        let aspect = 1280.0 / 800.0;
+        let forward = camera.direction();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+
+        let (origin, center) = camera.ray(Vec2::splat(0.5), aspect);
+        assert_eq!(origin, camera.position());
+        assert!(center.abs_diff_eq(forward, 1e-4), "center={center:?}");
+
+        let (_, corner) = camera.ray(Vec2::new(0.75, 0.25), aspect);
+        assert!(corner.dot(right) > 0.0);
+        assert!(corner.dot(up) > 0.0);
+    }
+
+    #[test]
+    fn clip_w_is_the_distance_along_the_view_direction() {
+        let mut camera = Camera::default();
+        camera.resize(1280, 800);
+        let view_projection = camera.view_projection(1280.0 / 800.0);
+        let forward = camera.direction();
+
+        for point in [
+            Vec3::ZERO,
+            Vec3::new(-1.0, 0.5, 2.0),
+            Vec3::new(3.0, -2.0, 1.0),
+        ] {
+            let offset = point - camera.position();
+            let clip = view_projection * point.extend(1.0);
+            assert!(clip.w > 0.0);
+            assert!((clip.w - offset.dot(forward)).abs() < 1e-5);
         }
     }
 
