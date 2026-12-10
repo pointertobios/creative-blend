@@ -100,6 +100,7 @@ struct ReflectionSample {
 @group(0) @binding(2) var<storage, read_write> next_pixels: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 @group(0) @binding(4) var<uniform> light: Light;
+/// 每像素的几何边缘强度（0 为平坦，1 为轮廓或折边），供 `present` 的边缘感知滤波使用。
 @group(0) @binding(5) var<storage, read_write> spatial_frequency: array<f32>;
 @group(0) @binding(6) var<storage, read> previous_positions: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> next_positions: array<vec4<f32>>;
@@ -113,7 +114,8 @@ struct ReflectionSample {
 /// 每像素上一帧锚点的几何法线 `xyz` 与材质索引 `w`，用于重投影历史校验。
 @group(0) @binding(14) var<storage, read> previous_guides: array<vec4<f32>>;
 /// 每像素历史锚点的几何法线 `xyz` 与材质索引 `w`：上一帧由 `trace` 写入，
-/// 本帧先由 `geometry` 写入中心命中供 `trace` 复用，再被 `trace` 覆盖为最终锚点。
+/// 本帧先由 `geometry` 写入中心命中供 `trace` 复用，再被 `trace` 覆盖为最终锚点；
+/// 随后的 `spatial` 读取覆盖后的几何法线生成边缘遮罩。
 @group(0) @binding(15) var<storage, read_write> next_guides: array<vec4<f32>>;
 /// 无条件等权累积的精确结果：`rgb` 为运行均值，`w` 为已累积样本数。仅相机静止时累积。
 @group(0) @binding(16) var<storage, read_write> exact_accumulation: array<vec4<f32>>;
@@ -175,21 +177,32 @@ fn radical_inverse_base2(index: u32) -> f32 {
     return f32(reverse_bits(index)) * 2.3283064365386963e-10;
 }
 
-/// 对任意采样次数都均匀铺满 [0,1)² 的 2D Hammersley 点集，
-/// 再按 (像素, 帧, 维度) 做 Cranley–Patterson 旋转以逐帧去相关。
-fn low_discrepancy_sample2d(
+/// 一个像素在一帧内的采样序列位置。
+///
+/// `rotation_seed` 只由像素与帧决定、同一帧内所有样本共用：Cranley–Patterson 旋转
+/// 必须让整族点一起平移，若随 `sample_index` 变化，Hammersley 的分层会退化成
+/// 独立的均匀随机。1D 采样器的逐样本种子由 `sample_seed` 派生。
+struct SampleSequence {
+    rotation_seed: u32,
     sample_index: u32,
     sample_count: u32,
-    seed: u32,
-    dimension: u32,
-) -> vec2<f32> {
+}
+
+/// 从序列位置派生逐样本种子，供截断/环绕正态与通道选择使用。
+fn sample_seed(sequence: SampleSequence) -> u32 {
+    return sequence.rotation_seed + sequence.sample_index * 277803737u;
+}
+
+/// 对任意采样次数都均匀铺满 [0,1)² 的 2D Hammersley 点集，
+/// 再按 (像素, 帧, 维度) 做 Cranley–Patterson 旋转以逐帧去相关。
+fn low_discrepancy_sample2d(sequence: SampleSequence, dimension: u32) -> vec2<f32> {
     let base = vec2<f32>(
-        (f32(sample_index) + 0.5) / f32(max(sample_count, 1u)),
-        radical_inverse_base2(sample_index),
+        (f32(sequence.sample_index) + 0.5) / f32(max(sequence.sample_count, 1u)),
+        radical_inverse_base2(sequence.sample_index),
     );
     let offset = vec2<f32>(
-        random(seed + dimension * 2u),
-        random(seed + dimension * 2u + 1u),
+        random(sequence.rotation_seed + dimension * 2u),
+        random(sequence.rotation_seed + dimension * 2u + 1u),
     );
     return fract(base + offset);
 }
@@ -430,13 +443,31 @@ fn geometric_normal(triangle: Triangle) -> vec3<f32> {
     return safe_normalize(cross(triangle.edge1.xyz, triangle.edge2.xyz));
 }
 
-/// 中心像素的主射线命中暂存在 `next_positions`（该缓冲在几何阶段空闲，
-/// 随后会被 `trace` 完整重写）。这里只读取自身和四邻，
-/// 避免每个像素重复计算四次邻域主射线。
+/// 一个像素的中心命中：`distance` 是中心射线的命中距离，`normal` 是朝向视点的几何法线。
+struct CenterHit {
+    found: bool,
+    distance: f32,
+    normal: vec3<f32>,
+}
+
+/// 从本帧写好的锚点还原中心命中；`display_pixels` 的 alpha 为 -1 表示中心射线未命中。
+fn center_hit_at(pixel_index: u32) -> CenterHit {
+    if display_pixels[pixel_index].a < 0.0 {
+        return CenterHit(false, 0.0, vec3<f32>(0.0));
+    }
+    let offset = next_positions[pixel_index].xyz - camera.position.xyz;
+    var normal = next_guides[pixel_index].xyz;
+    if dot(normal, offset) > 0.0 {
+        normal = -normal;
+    }
+    return CenterHit(true, length(offset), normal);
+}
+
+/// 读取中心像素与 4 邻的中心命中，生成降噪用的几何边缘遮罩。
+/// 数据来自本帧 `trace` 写入的锚点与视深度，因此每帧都要重新生成。
 fn geometry_spatial_frequency(pixel: vec2<u32>, pixel_index: u32) -> f32 {
     let width = camera.viewport_frame.x;
-    let center = next_positions[pixel_index];
-    let center_found = center.x >= 0.0;
+    let center = center_hit_at(pixel_index);
     let offsets = array<vec2<i32>, 4>(
         vec2<i32>(-1, 0),
         vec2<i32>(1, 0),
@@ -456,15 +487,14 @@ fn geometry_spatial_frequency(pixel: vec2<u32>, pixel_index: u32) -> f32 {
             minimum_pixel,
             maximum_pixel,
         ));
-        let neighbor = next_positions[neighbor_pixel.y * width + neighbor_pixel.x];
-        let neighbor_found = neighbor.x >= 0.0;
-        if center_found != neighbor_found {
+        let neighbor = center_hit_at(neighbor_pixel.y * width + neighbor_pixel.x);
+        if center.found != neighbor.found {
             return 1.0;
         }
-        if center_found {
-            let normal_difference = 1.0 - clamp(dot(center.yzw, neighbor.yzw), 0.0, 1.0);
-            let depth_difference = abs(center.x - neighbor.x)
-                / max(max(center.x, neighbor.x), 1.0);
+        if center.found {
+            let normal_difference = 1.0 - clamp(dot(center.normal, neighbor.normal), 0.0, 1.0);
+            let depth_difference = abs(center.distance - neighbor.distance)
+                / max(max(center.distance, neighbor.distance), 1.0);
             frequency = max(frequency, max(normal_difference, depth_difference * 8.0));
         }
     }
@@ -665,9 +695,7 @@ fn sample_wrapped_normal(sigma: f32, seed: u32) -> f32 {
 fn sample_reflection(
     surface: SurfaceHit,
     incoming: vec3<f32>,
-    seed: u32,
-    sample_index: u32,
-    sample_count: u32,
+    sequence: SampleSequence,
     dimension: u32,
 ) -> ReflectionSample {
     if surface.reflection_mode == REFLECTION_SPECULAR {
@@ -677,7 +705,7 @@ fn sample_reflection(
         return ReflectionSample(reflected, surface.reflectance);
     }
     if surface.reflection_mode == REFLECTION_DIFFUSE {
-        let uv = low_discrepancy_sample2d(sample_index, sample_count, seed, dimension);
+        let uv = low_discrepancy_sample2d(sequence, dimension);
         let direction = cosine_hemisphere_in_frame(
             uv.x,
             uv.y,
@@ -688,6 +716,7 @@ fn sample_reflection(
         return ReflectionSample(direction, surface.reflectance);
     }
 
+    let seed = sample_seed(sequence) + dimension * 2u;
     if surface.reflection_mode == REFLECTION_MAP {
         return sample_mapped_reflection(surface, incoming, seed);
     }
@@ -800,19 +829,10 @@ fn sample_light(
     surface: SurfaceHit,
     position: vec3<f32>,
     incoming: vec3<f32>,
-    seed: u32,
-    sample_index: u32,
+    sequence: SampleSequence,
     dimension: u32,
-    sample_count: u32,
 ) -> vec3<f32> {
-    let sample = sample_reflection(
-        surface,
-        incoming,
-        seed,
-        sample_index,
-        sample_count,
-        dimension,
-    );
+    let sample = sample_reflection(surface, incoming, sequence, dimension);
     let radiance = angular_radiance(sample.direction);
     if radiance <= 0.0 || is_occluded(position + surface.normal * 0.0001, sample.direction) {
         return vec3<f32>(0.0);
@@ -826,15 +846,12 @@ fn trace_reflections(
     hit: Candidate,
     position: vec3<f32>,
     incoming: vec3<f32>,
-    seed: u32,
-    sample_index: u32,
+    sequence: SampleSequence,
     reflections: u32,
-    sample_count: u32,
 ) -> vec3<f32> {
     var current_hit = hit;
     var current_position = position;
     var current_incoming = incoming;
-    var current_seed = seed;
     var sample_dimension = 1u;
     var remaining = max(reflections, 1u);
     var throughput = vec3<f32>(1.0);
@@ -846,20 +863,11 @@ fn trace_reflections(
                     surface,
                     current_position,
                     current_incoming,
-                    current_seed,
-                    sample_index,
+                    sequence,
                     sample_dimension,
-                    sample_count,
                 );
         }
-        let sample = sample_reflection(
-            surface,
-            current_incoming,
-            current_seed,
-            sample_index,
-            sample_count,
-            sample_dimension,
-        );
+        let sample = sample_reflection(surface, current_incoming, sequence, sample_dimension);
         throughput *= sample.weight;
         let ray_origin = current_position + surface.normal * 0.0001;
         let next_hit = trace_primary_ray(ray_origin, sample.direction);
@@ -869,15 +877,13 @@ fn trace_reflections(
         current_position = ray_origin + sample.direction * next_hit.distance;
         current_incoming = sample.direction;
         current_hit = next_hit;
-        current_seed += 2u;
         sample_dimension += 1u;
         remaining -= 1u;
     }
     return throughput;
 }
 
-/// 追踪每个像素的中心主射线，把命中暂存进 `next_positions`（`.x` 为距离，
-/// 未命中为 -1；`.yzw` 为朝向视点的几何法线，供空间频率使用），
+/// 追踪每个像素的中心主射线，把命中距离写入 `next_positions.x`（未命中为 -1），
 /// 并把未翻转的几何法线与材质写入 `next_guides`，供 `trace` 直接复用为历史锚点。
 /// 仅在场景重建或相机移动时调度。
 @compute @workgroup_size(8, 8)
@@ -897,24 +903,22 @@ fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let far_point = camera.inverse_view_projection * vec4<f32>(ndc, 1.0, 1.0);
     let direction = normalize(far_point.xyz / far_point.w - camera.position.xyz);
     let hit = trace_primary_ray(camera.position.xyz, direction);
-    var normal = vec3<f32>(0.0);
     var guide = vec4<f32>(0.0);
     if hit.found {
         let geometric = geometric_normal(triangles[hit.index]);
         guide = vec4<f32>(geometric, f32(triangles[hit.index].material.x));
-        normal = geometric;
-        if dot(normal, direction) > 0.0 {
-            normal = -normal;
-        }
     }
+    // `trace` 只需要这里算出的中心命中距离；法线与材质走 `next_guides`。
     next_positions[pixel_index] = vec4<f32>(
         select(-1.0, hit.distance, hit.found),
-        normal,
+        0.0,
+        0.0,
+        0.0,
     );
     next_guides[pixel_index] = guide;
 }
 
-/// 读取主射线命中缓冲的 4 邻域，生成降噪用的几何边缘遮罩。
+/// 由本帧写好的锚点与中心视深度生成降噪用的几何边缘遮罩，每帧调度。
 @compute @workgroup_size(8, 8)
 fn spatial(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
@@ -964,15 +968,15 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     );
 
     let sample_count = max(camera.path_settings.y, 1u);
-    let seed_base = pixel_index * 747796405u + frame_seed * 2891336453u;
+    let rotation_seed = pixel_index * 747796405u + frame_seed * 2891336453u;
     var sample_radiance = vec3<f32>(0.0);
     var sample_hit_count = 0u;
     var first_hit_position = vec3<f32>(0.0);
     var first_hit_normal = vec3<f32>(0.0);
     var first_hit_material = 0.0;
     for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
-        let seed = seed_base + sample_index * 277803737u;
-        let jitter = low_discrepancy_sample2d(sample_index, sample_count, seed, 0u);
+        let sequence = SampleSequence(rotation_seed, sample_index, sample_count);
+        let jitter = low_discrepancy_sample2d(sequence, 0u);
         let pixel = vec2<f32>(f32(invocation.x), f32(y)) + jitter;
         let ndc = vec2<f32>(
             2.0 * pixel.x / f32(width) - 1.0,
@@ -993,10 +997,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 hit,
                 hit_position,
                 ray_direction,
-                seed + 2u,
-                sample_index,
+                sequence,
                 camera.path_settings.x,
-                sample_count,
             );
         }
     }

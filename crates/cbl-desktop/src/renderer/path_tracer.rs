@@ -1108,15 +1108,6 @@ impl GpuWorker {
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.dispatch_workgroups(groups_x, groups_y, 1);
                 }
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("path tracing spatial frequency"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipelines.spatial);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.dispatch_workgroups(groups_x, groups_y, 1);
-                }
                 self.profiler.end_region(&mut encoder, 0);
             }
             self.profiler.begin_region(&mut encoder, 1);
@@ -1126,6 +1117,16 @@ impl GpuWorker {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.pipelines.trace);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            }
+            // 边缘遮罩取自本帧的锚点与视深度，必须在 `trace` 之后。
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("path tracing spatial frequency"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.spatial);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             }
