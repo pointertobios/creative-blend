@@ -1,6 +1,6 @@
 struct Parameters {
     view_projection: mat4x4<f32>,
-    /// `xy` 是视口的物理像素尺寸。
+    /// `xy` 是视口的物理像素尺寸，`zw` 是视口左上角在窗口中的像素偏移。
     viewport: vec4<f32>,
     /// `x` 是摄像机前方单位深度处每世界单位的物理像素数，`y` 是深度判定容差（像素）。
     depth: vec4<f32>,
@@ -133,7 +133,9 @@ fn distance_to_segment(point: vec2<f32>, start: vec2<f32>, end: vec2<f32>) -> f3
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let offset = distance_to_segment(input.position.xy, input.start, input.end);
+    // 视口在窗口中的位置决定 `@builtin(position)` 与视口内像素坐标的偏移。
+    let viewport_position = input.position.xy - parameters.viewport.zw;
+    let offset = distance_to_segment(viewport_position, input.start, input.end);
     var coverage = 1.0 - smoothstep(input.half_width - 0.5, input.half_width + 0.5, offset);
     // 线宽不足 1 像素时按宽度淡出，而不是强行画满 1 像素。
     coverage *= min(input.half_width * 2.0, 1.0);
@@ -143,9 +145,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
     // 扩张后的四角与中心线不共面，插值 `w` 的偏差随线宽增长；这里按片元在中心线上的
     // 参数重建精确的中心线深度（`1/w` 沿屏幕上的直线线性变化）。
-    let t = segment_parameter(input.position.xy, input.start, input.end);
+    let t = segment_parameter(viewport_position, input.start, input.end);
     let view_depth = 1.0 / mix(1.0 / input.start_depth, 1.0 / input.end_depth, t);
-    let pixel = vec2<u32>(input.position.xy);
+    let pixel = vec2<u32>(viewport_position);
     let index = pixel.y * u32(parameters.viewport.x) + pixel.x;
     let scene_depth = pixels[index].a;
     let bias = parameters.depth.y * view_depth / parameters.depth.x;

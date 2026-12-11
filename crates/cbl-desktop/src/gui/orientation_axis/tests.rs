@@ -2,20 +2,24 @@ use super::*;
 use crate::gui::GuiLayer;
 
 #[test]
-fn orientation_axis_draws_within_the_window_bounds() {
+fn orientation_axis_draws_within_its_viewport_corner() {
     let mut layer = GuiLayer::new(400, 300);
     let axis_region = layer.control_rect(layer.axis_region);
-    assert_eq!(axis_region.x, 300.0);
-    assert_eq!(axis_region.y, AXIS_MARGIN);
+    assert_eq!(axis_region.x, 180.0);
+    assert_eq!(axis_region.y, 82.0);
     assert!(!layer.ui.blocks_events(layer.axis_region).unwrap());
     layer.draw_orientation_axis(&Camera::default());
 
+    let min_x = 2.0 * axis_region.x / 400.0 - 1.0;
+    let max_x = 2.0 * (axis_region.x + axis_region.width) / 400.0 - 1.0;
+    let max_y = 1.0 - 2.0 * axis_region.y / 300.0;
+    let min_y = 1.0 - 2.0 * (axis_region.y + axis_region.height) / 300.0;
     assert!(!layer.vertices.is_empty());
     assert!(layer.vertices.iter().all(|vertex| {
-        (-1.0..=1.0).contains(&vertex.position[0])
-            && (-1.0..=1.0).contains(&vertex.position[1])
-            && vertex.position[0] > 0.0
-            && vertex.position[1] > 0.0
+        vertex.position[0] >= min_x - 1e-6
+            && vertex.position[0] <= max_x + 1e-6
+            && vertex.position[1] >= min_y - 1e-6
+            && vertex.position[1] <= max_y + 1e-6
     }));
 }
 

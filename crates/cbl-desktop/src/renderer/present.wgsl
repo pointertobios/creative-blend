@@ -1,4 +1,5 @@
 struct Screen {
+    /// `xy` 是路径追踪画面的像素尺寸，`zw` 是画面左上角在窗口中的像素偏移。
     size: vec4<u32>,
 };
 
@@ -24,7 +25,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let coordinate = vec2<i32>(position.xy);
+    let coordinate = vec2<i32>(position.xy) - vec2<i32>(screen.size.zw);
     let dimensions = vec2<i32>(screen.size.xy);
     let maximum_coordinate = dimensions - vec2<i32>(1);
     let pixel_index = u32(coordinate.y) * screen.size.x + u32(coordinate.x);

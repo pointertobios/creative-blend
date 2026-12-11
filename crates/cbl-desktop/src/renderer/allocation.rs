@@ -1,6 +1,6 @@
 //! 采样设备及其任务占比的模型。
 //!
-//! 占比描述各显卡在整屏像素行上的分工，所有可计算设备的占比之和恒为 1。
+//! 占比描述各显卡在视口像素行上的分工，所有可计算设备的占比之和恒为 1。
 //! 调整某一台的占比时，其余可计算设备按当前占比等比缩放以维持总和。
 
 /// 采样设备的计算能力类别。
@@ -12,7 +12,7 @@ pub(crate) enum SamplingDeviceKind {
     UnavailableGpu,
 }
 
-/// 参与整屏分工的一台采样设备及其占比（0..=1）。
+/// 参与视口分工的一台采样设备及其占比（0..=1）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SamplingDevice {
     /// 跨运行稳定的标识，用于持久化占比。
@@ -20,7 +20,7 @@ pub(crate) struct SamplingDevice {
     /// 展示给用户的设备名。
     pub name: String,
     pub kind: SamplingDeviceKind,
-    /// 整屏像素行的占比。
+    /// 视口像素行的占比。
     pub share: f32,
 }
 

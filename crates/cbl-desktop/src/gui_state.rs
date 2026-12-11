@@ -22,9 +22,19 @@ static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiState {
+    pub window: Option<WindowGeometry>,
     pub camera: CameraGuiState,
     pub interface: InterfaceGuiState,
     pub path_tracing: PathTracingGuiState,
+}
+
+/// 窗口的位置与大小（物理像素）；位置是窗口左上角在桌面坐标系中的坐标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// 相机 UI 设置，不包含运行期摄像机位置和朝向。
@@ -110,6 +120,7 @@ pub struct CameraSettingsMenuState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GuiStateSection {
+    Window,
     CameraLens,
     CameraBuild,
     CameraSettingsMenu,
@@ -148,6 +159,7 @@ impl GuiStateStore {
     /// 按语义分区加载状态；缺少分区文件时使用该分区的默认值。
     pub fn load(&self) -> StateResult<GuiState> {
         Ok(GuiState {
+            window: self.load_section(GuiStateSection::Window)?,
             camera: CameraGuiState {
                 lens: self.load_section(GuiStateSection::CameraLens)?,
                 build: self.load_section(GuiStateSection::CameraBuild)?,
@@ -165,6 +177,9 @@ impl GuiStateStore {
     pub fn save_sections(&self, state: &GuiState, sections: &[GuiStateSection]) -> StateResult<()> {
         for section in sections {
             match section {
+                GuiStateSection::Window => {
+                    self.save_section(*section, &state.window)?;
+                }
                 GuiStateSection::CameraLens => {
                     self.save_section(*section, &state.camera.lens)?;
                 }
@@ -221,6 +236,7 @@ impl GuiStateStore {
 
     fn section_path(&self, section: GuiStateSection) -> PathBuf {
         let relative = match section {
+            GuiStateSection::Window => Path::new("window/geometry.json"),
             GuiStateSection::CameraLens => Path::new("camera/lens.json"),
             GuiStateSection::CameraBuild => Path::new("camera/build.json"),
             GuiStateSection::CameraSettingsMenu => Path::new("interface/camera_settings_menu.json"),
@@ -290,7 +306,15 @@ mod tests {
                 .as_nanos()
         ));
         let store = GuiStateStore::open(&root).unwrap();
-        let mut state = GuiState::default();
+        let mut state = GuiState {
+            window: Some(WindowGeometry {
+                x: -40,
+                y: 60,
+                width: 1440,
+                height: 900,
+            }),
+            ..GuiState::default()
+        };
         state.camera.lens.vertical_fov_radians = 0.8;
         state.camera.build.wheel_distance = 0.35;
         state.interface.camera_settings_menu.open = true;
@@ -317,11 +341,13 @@ mod tests {
         );
         assert!(!loaded.interface.camera_settings_menu.open);
         assert_eq!(loaded.path_tracing, PathTracingGuiState::default());
+        assert_eq!(loaded.window, None, "窗口几何分区尚未保存");
 
         store
             .save_sections(
                 &state,
                 &[
+                    GuiStateSection::Window,
                     GuiStateSection::CameraLens,
                     GuiStateSection::CameraSettingsMenu,
                     GuiStateSection::PathTracing,
@@ -329,6 +355,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.load().unwrap(), state);
+        assert_eq!(
+            store
+                .load_section::<Option<WindowGeometry>>(GuiStateSection::Window)
+                .unwrap(),
+            state.window
+        );
         assert_eq!(
             store
                 .load_section::<PathTracingGuiState>(GuiStateSection::PathTracing)

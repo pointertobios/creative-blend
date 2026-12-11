@@ -86,16 +86,30 @@ pub(crate) struct EntityMesh {
     pub indices: Arc<[u32]>,
 }
 
-/// 世界发布给业务层的场景快照：修订号与逐实体的世界空间网格。
+/// 场景里的一个实体节点，按树的先序排列；`depth` 是相对根实体的缩进层级。
+pub(crate) struct SceneNode {
+    pub id: EntityId,
+    pub name: String,
+    pub depth: u32,
+}
+
+/// 世界发布给业务层的场景快照：修订号、逐实体的世界空间网格与实体树。
 #[derive(Default)]
 pub(crate) struct SceneSnapshot {
     pub revision: u64,
     pub entities: Arc<[EntityMesh]>,
+    pub nodes: Arc<[SceneNode]>,
 }
 
 impl SceneSnapshot {
+    /// 实体在本快照中的网格；分组实体没有网格。
     pub fn entity(&self, id: EntityId) -> Option<&EntityMesh> {
         self.entities.iter().find(|entity| entity.id == id)
+    }
+
+    /// 实体是否存在于快照的实体树中。
+    pub fn contains(&self, id: EntityId) -> bool {
+        self.nodes.iter().any(|node| node.id == id)
     }
 }
 
@@ -104,6 +118,7 @@ pub(crate) type SharedScene = Arc<RwLock<Arc<SceneSnapshot>>>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Entity {
+    pub name: String,
     pub model: Model,
     pub transform: Transform,
     first_child: Option<EntityId>,
@@ -132,6 +147,8 @@ struct WorldGeometry {
     bvh: Arc<Sbvh>,
     /// 逐实体的世界空间网格，发布给业务层。
     entities: Arc<[EntityMesh]>,
+    /// 实体树节点，发布给业务层。
+    nodes: Arc<[SceneNode]>,
 }
 
 impl Default for WorldGeometry {
@@ -143,14 +160,27 @@ impl Default for WorldGeometry {
             textures: Arc::default(),
             bvh: Arc::default(),
             entities: Arc::from(Vec::new()),
+            nodes: Arc::from(Vec::new()),
         }
     }
 }
 
 impl World {
+    #[cfg(test)]
     fn add_entity(
         &mut self,
         parent: Option<EntityId>,
+        model: Model,
+        transform: Transform,
+    ) -> Result<EntityId, EntityId> {
+        self.add_named_entity(parent, "Entity", model, transform)
+    }
+
+    /// 在 `parent`（`None` 为根）的最后追加一个实体；父实体不存在时返回该 id 且不修改世界。
+    fn add_named_entity(
+        &mut self,
+        parent: Option<EntityId>,
+        name: impl Into<String>,
         model: Model,
         transform: Transform,
     ) -> Result<EntityId, EntityId> {
@@ -164,6 +194,7 @@ impl World {
             u32::try_from(self.entities.len()).expect("world contains more than u32::MAX entities"),
         );
         self.entities.push(Entity {
+            name: name.into(),
             model,
             transform,
             first_child: None,
@@ -196,6 +227,40 @@ impl World {
             }
         }
         Ok(id)
+    }
+
+    /// 按先序把实体树展开成节点列表，子实体排在父实体之后。
+    fn scene_nodes(&self) -> Vec<SceneNode> {
+        let mut nodes = Vec::with_capacity(self.entities.len());
+        let mut pending: Vec<(EntityId, u32)> = Vec::new();
+        let mut roots = Vec::new();
+        let mut root = self.first_root;
+        while let Some(id) = root {
+            roots.push(id);
+            root = self.entities[id.index()].next_sibling;
+        }
+        pending.extend(roots.into_iter().rev().map(|id| (id, 0)));
+        while let Some((id, depth)) = pending.pop() {
+            let entity = &self.entities[id.index()];
+            nodes.push(SceneNode {
+                id,
+                name: entity.name.clone(),
+                depth,
+            });
+            let mut child = entity.first_child;
+            let mut children = Vec::new();
+            while let Some(child_id) = child {
+                children.push(child_id);
+                child = self.entities[child_id.index()].next_sibling;
+            }
+            pending.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|child_id| (child_id, depth + 1)),
+            );
+        }
+        nodes
     }
 
     fn mesh_instances(&self) -> Vec<(EntityId, Mat4)> {
@@ -312,6 +377,7 @@ impl World {
                 textures: Arc::new(data.textures),
                 bvh: Arc::new(bvh),
                 entities: Arc::from(data.entities),
+                nodes: Arc::from(self.scene_nodes()),
             };
         }
         &self.cached_geometry
@@ -430,6 +496,7 @@ pub(crate) enum MovementDirection {
 pub(crate) enum WorldCommand {
     CreateEntity {
         parent: Option<EntityId>,
+        name: String,
         model: Model,
         transform: Transform,
     },
@@ -462,7 +529,7 @@ pub(crate) enum WorldCommand {
     Stop,
 }
 
-/// 主线程读取、世界任务写入的视角快照：相机与窗口尺寸。
+/// 主线程读取、世界任务写入的视角快照：相机与视口尺寸。
 pub(crate) struct ViewState {
     pub camera: Camera,
     pub width: u32,
@@ -483,7 +550,7 @@ pub(crate) type SharedView = Arc<RwLock<ViewState>>;
 
 /// 单个世界 tick 的最大时长，避免长时间停顿后相机一次走完剩余路程。
 const MAX_WORLD_TICK: Duration = Duration::from_millis(50);
-/// 尚无有效窗口尺寸时世界循环的休眠间隔，避免空转。
+/// 尚无有效视口尺寸时世界循环的休眠间隔，避免空转。
 const IDLE_SLEEP: Duration = Duration::from_millis(16);
 
 /// 启动后台世界任务所需的共享资源与初始命令。
@@ -592,10 +659,11 @@ fn apply_command(
         WorldCommand::Stop => return true,
         WorldCommand::CreateEntity {
             parent,
+            name,
             model,
             transform,
         } => {
-            if let Err(parent) = world.add_entity(parent, model, transform) {
+            if let Err(parent) = world.add_named_entity(parent, name, model, transform) {
                 log::error!("无法创建实体：父实体索引 {} 不存在", parent.0);
             }
         }
@@ -673,7 +741,7 @@ fn build_trace_frame(
     let light = world.light;
     let guides = world.guides.clone();
     let geometry = profile_scope!("world.geometry", { world.geometry() });
-    publish_scene(scene, revision, &geometry.entities);
+    publish_scene(scene, revision, &geometry.entities, &geometry.nodes);
     Some(TraceFrame {
         width,
         height,
@@ -694,12 +762,21 @@ fn build_trace_frame(
 }
 
 /// 几何变化后把新的场景快照发布给业务层；修订号与实体几何都未变时不做任何事。
-fn publish_scene(scene: &SharedScene, revision: u64, entities: &Arc<[EntityMesh]>) {
+fn publish_scene(
+    scene: &SharedScene,
+    revision: u64,
+    entities: &Arc<[EntityMesh]>,
+    nodes: &Arc<[SceneNode]>,
+) {
     let mut snapshot = scene.write().unwrap();
-    if snapshot.revision != revision || !Arc::ptr_eq(&snapshot.entities, entities) {
+    if snapshot.revision != revision
+        || !Arc::ptr_eq(&snapshot.entities, entities)
+        || !Arc::ptr_eq(&snapshot.nodes, nodes)
+    {
         *snapshot = Arc::new(SceneSnapshot {
             revision,
             entities: entities.clone(),
+            nodes: nodes.clone(),
         });
     }
 }
@@ -949,13 +1026,48 @@ mod tests {
             &mut play_mode,
             WorldCommand::CreateEntity {
                 parent: None,
+                name: "Cube".to_owned(),
                 model: Model::Mesh(MeshModel::unit_cube()),
                 transform: Transform::default(),
             },
         );
 
         assert_eq!(world.entities.len(), 1);
+        assert_eq!(world.entities[0].name, "Cube");
         assert_eq!(world.mesh_instances().len(), 1);
+    }
+
+    #[test]
+    fn create_entity_commands_attach_children_to_the_given_parent() {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        for (parent, name) in [(None, "Cube"), (Some(EntityId::from_index(0)), "Sphere")] {
+            apply_command(
+                &mut world,
+                &view,
+                &mut play,
+                &mut play_mode,
+                WorldCommand::CreateEntity {
+                    parent,
+                    name: name.to_owned(),
+                    model: Model::Mesh(MeshModel::unit_cube()),
+                    transform: Transform::default(),
+                },
+            );
+        }
+
+        let nodes = world.scene_nodes();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "Cube");
+        assert_eq!(nodes[0].depth, 0);
+        assert_eq!(nodes[1].name, "Sphere");
+        assert_eq!(nodes[1].depth, 1);
+        assert_eq!(
+            world.entities[EntityId::from_index(0).index()].first_child,
+            Some(EntityId::from_index(1))
+        );
     }
 
     /// 引导线命令只替换覆盖层数据：世界修订号与几何不受影响，每个帧快照带上同一份线段。

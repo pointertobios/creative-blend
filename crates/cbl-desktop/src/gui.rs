@@ -2,6 +2,12 @@
 //!
 //! UI 通过声明矩形区域和阻隔标记来路由指针输入，并可在区域内提交矩形、线段和三角形。
 //! 非阻隔区域只绘制，不接收输入，事件继续交给世界层。
+//!
+//! 窗口外壳由顶部菜单栏与工具栏、底部状态栏、左右可调宽度的侧栏组成，中间区域是世界视口；
+//! 三向轴悬浮在视口右上角，视口本身不阻隔事件。
+//!
+//! 菜单栏同时是自绘标题栏：空白处由应用拖动窗口，右端依次是最小化、最大化与关闭按钮。
+//! 左侧栏显示世界实体树，行高亮与选中实体一致，先序列出全部实体，超出的行不显示。
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
@@ -16,13 +22,19 @@ pub use crate::ui::{UiEvent as GuiInputEvent, UiRect as GuiRect};
 pub(crate) use widgets::AllocationLayout;
 
 mod font;
+mod layout;
 mod orientation_axis;
+mod shell;
 mod style;
+mod tree;
 mod widgets;
 
 pub type GuiRegionId = ControlId;
+pub(crate) use layout::SidebarSide;
+pub(crate) use shell::WindowControlState;
+pub(crate) use tree::EntityTreeRow;
 
-/// 左上角可展开的参数菜单。
+/// 工具栏里可展开的参数菜单。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GuiMenu {
     Camera,
@@ -58,11 +70,36 @@ pub(crate) enum MenuEvent {
     Row { menu: GuiMenu, row: usize },
 }
 
+/// 菜单栏右侧的自绘窗口按钮。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowControl {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl WindowControl {
+    pub(crate) const ALL: [WindowControl; 3] = [
+        WindowControl::Minimize,
+        WindowControl::Maximize,
+        WindowControl::Close,
+    ];
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
 struct MenuRegions {
     scope: GuiRegionId,
     button: GuiRegionId,
     panel: GuiRegionId,
     rows: Vec<GuiRegionId>,
+}
+
+struct SidebarRegions {
+    panel: GuiRegionId,
+    handle: GuiRegionId,
 }
 
 #[repr(C)]
@@ -85,10 +122,18 @@ pub struct GuiLayer {
     height: u32,
     scale_factor: f64,
     ui: UiTree,
+    menu_bar_region: GuiRegionId,
+    window_buttons: [GuiRegionId; 3],
+    toolbar_region: GuiRegionId,
+    status_bar_region: GuiRegionId,
+    sidebar_regions: [SidebarRegions; 2],
+    sidebar_widths: [f32; 2],
+    resizing_sidebar: Option<SidebarSide>,
+    entity_tree_rows: Vec<GuiRegionId>,
+    viewport_region: GuiRegionId,
     axis_region: GuiRegionId,
     play_button_region: GuiRegionId,
     menus: Vec<MenuRegions>,
-    world_fps_region: GuiRegionId,
     allocation_panel_region: GuiRegionId,
     allocation_device_count: usize,
     vertices: Vec<GuiVertex>,
@@ -107,53 +152,30 @@ impl GuiLayer {
             scale_factor.is_finite() && scale_factor > 0.0,
             "GUI 缩放因子必须是正有限数"
         );
-        let (logical_width, logical_height) = logical_size(width, height, scale_factor);
-        let axis_rect = orientation_axis::axis_rect(logical_width, logical_height);
         let font_system = FontSystem::new();
         let system_font_family = font::system_font_family(&font_system);
         let mut ui = UiTree::new();
         let root = ui.root();
-        let axis_region = ui.add_control(root, Some(axis_rect), false);
-        let play_button_region = ui.add_control(
-            root,
-            Some(widgets::play_button_rect(logical_width, logical_height)),
-            true,
-        );
+        let menu_bar_region = ui.add_control(root, None, true);
+        let window_buttons = WindowControl::ALL.map(|_| ui.add_control(root, None, true));
+        let toolbar_region = ui.add_control(root, None, true);
+        let status_bar_region = ui.add_control(root, None, true);
+        let sidebar_regions = SidebarSide::ALL.map(|_| {
+            let panel = ui.add_control(root, None, true);
+            let handle = ui.add_control(root, None, true);
+            SidebarRegions { panel, handle }
+        });
+        let viewport_region = ui.add_control(root, None, false);
+        let axis_region = ui.add_control(viewport_region, None, false);
+        let play_button_region = ui.add_control(root, None, true);
         let menus = GuiMenu::ALL
             .into_iter()
             .map(|menu| {
                 let scope = ui.add_control(root, None, false);
-                let button = ui.add_control(
-                    scope,
-                    Some(widgets::menu_button_rect(
-                        logical_width,
-                        logical_height,
-                        menu,
-                    )),
-                    true,
-                );
-                let panel = ui.add_control(
-                    scope,
-                    Some(widgets::menu_panel_rect(
-                        logical_width,
-                        logical_height,
-                        menu,
-                    )),
-                    true,
-                );
+                let button = ui.add_control(scope, None, true);
+                let panel = ui.add_control(scope, None, true);
                 let rows = (0..menu.row_count())
-                    .map(|row| {
-                        ui.add_control(
-                            panel,
-                            Some(widgets::menu_row_rect(
-                                logical_width,
-                                logical_height,
-                                menu,
-                                row,
-                            )),
-                            true,
-                        )
-                    })
+                    .map(|_| ui.add_control(panel, None, true))
                     .collect();
                 ui.on_focus_lose(scope, move |_| {
                     vec![UiAction::SetVisible {
@@ -170,11 +192,6 @@ impl GuiLayer {
                 }
             })
             .collect();
-        let world_fps_region = ui.add_control(
-            root,
-            Some(world_fps_rect(logical_width, logical_height)),
-            false,
-        );
         let allocation_panel_region = ui.add_control(root, None, true);
         ui.set_visible(allocation_panel_region, false);
         let mut layer = Self {
@@ -182,10 +199,18 @@ impl GuiLayer {
             height,
             scale_factor,
             ui,
+            menu_bar_region,
+            window_buttons,
+            toolbar_region,
+            status_bar_region,
+            sidebar_regions,
+            sidebar_widths: [layout::SIDEBAR_DEFAULT_WIDTH; 2],
+            resizing_sidebar: None,
+            entity_tree_rows: Vec::new(),
+            viewport_region,
             axis_region,
             play_button_region,
             menus,
-            world_fps_region,
             allocation_panel_region,
             allocation_device_count: 2,
             vertices: Vec::new(),
@@ -220,7 +245,7 @@ impl GuiLayer {
         self.ui.set_bounds(id, Some(rect)) && self.ui.set_blocks_events(id, blocks_events)
     }
 
-    /// 更新窗口尺寸和右上角三向轴区域的位置。
+    /// 更新窗口尺寸并重排外壳、三向轴与菜单区域。
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
@@ -238,35 +263,124 @@ impl GuiLayer {
 
     fn update_layout(&mut self) {
         let (width, height) = logical_size(self.width, self.height, self.scale_factor);
+        let shell = self.shell();
+        self.ui
+            .set_bounds(self.menu_bar_region, Some(shell.menu_bar));
+        for control in WindowControl::ALL {
+            self.ui.set_bounds(
+                self.window_buttons[control.index()],
+                Some(shell.window_button(control)),
+            );
+        }
+        self.ui.set_bounds(self.toolbar_region, Some(shell.toolbar));
+        self.ui
+            .set_bounds(self.status_bar_region, Some(shell.status_bar));
+        for side in SidebarSide::ALL {
+            let regions = &self.sidebar_regions[side.index()];
+            self.ui.set_bounds(regions.panel, Some(shell.sidebar(side)));
+            self.ui.set_bounds(regions.handle, Some(shell.handle(side)));
+        }
+        self.update_entity_tree(shell.sidebar(SidebarSide::Left));
+        self.ui
+            .set_bounds(self.viewport_region, Some(shell.viewport));
         self.ui.set_bounds(
             self.axis_region,
-            Some(orientation_axis::axis_rect(width, height)),
+            Some(orientation_axis::axis_rect(shell.viewport)),
         );
         self.ui.set_bounds(
             self.play_button_region,
-            Some(widgets::play_button_rect(width, height)),
+            Some(widgets::play_button_rect(shell.toolbar)),
         );
         for menu in GuiMenu::ALL {
             let (button, panel, rows) = {
                 let regions = &self.menus[menu.index()];
                 (regions.button, regions.panel, regions.rows.clone())
             };
-            self.ui
-                .set_bounds(button, Some(widgets::menu_button_rect(width, height, menu)));
-            self.ui
-                .set_bounds(panel, Some(widgets::menu_panel_rect(width, height, menu)));
+            self.ui.set_bounds(
+                button,
+                Some(widgets::menu_button_rect(shell.toolbar, width, menu)),
+            );
+            self.ui.set_bounds(
+                panel,
+                Some(widgets::menu_panel_rect(shell.toolbar, width, height, menu)),
+            );
             for (row, region) in rows.into_iter().enumerate() {
                 self.ui.set_bounds(
                     region,
-                    Some(widgets::menu_row_rect(width, height, menu, row)),
+                    Some(widgets::menu_row_rect(
+                        shell.toolbar,
+                        width,
+                        height,
+                        menu,
+                        row,
+                    )),
                 );
             }
         }
-        self.ui
-            .set_bounds(self.world_fps_region, Some(world_fps_rect(width, height)));
         let allocation = widgets::allocation_layout(width, height, self.allocation_device_count);
         self.ui
             .set_bounds(self.allocation_panel_region, Some(allocation.panel));
+    }
+
+    /// 当前逻辑尺寸下的外壳布局。
+    pub(crate) fn shell(&self) -> layout::ShellLayout {
+        let (width, height) = self.logical_size();
+        layout::shell_layout(
+            width,
+            height,
+            self.sidebar_widths[SidebarSide::Left.index()],
+            self.sidebar_widths[SidebarSide::Right.index()],
+        )
+    }
+
+    /// 侧栏当前显示的宽度；窗口过窄时可能小于请求宽度。
+    pub(crate) fn sidebar_width(&self, side: SidebarSide) -> f32 {
+        self.shell().sidebar(side).width
+    }
+
+    /// 设置侧栏宽度；结果限制在最小宽度与「另一侧栏保持、世界视口保留最小宽度」之间。
+    pub(crate) fn set_sidebar_width(&mut self, side: SidebarSide, width: f32) {
+        let (window_width, _) = self.logical_size();
+        let other = self.shell().sidebar(side.other()).width;
+        let budget = layout::sidebar_width_budget(window_width);
+        let maximum = (budget - other).max(0.0);
+        let minimum = layout::SIDEBAR_MIN_WIDTH.min(maximum);
+        self.sidebar_widths[side.index()] = width.clamp(minimum, maximum);
+        self.update_layout();
+    }
+
+    /// 逻辑坐标落在哪一侧的侧栏拖拽手柄上。
+    pub(crate) fn sidebar_handle_at(&self, point: [f64; 2]) -> Option<SidebarSide> {
+        let shell = self.shell();
+        SidebarSide::ALL
+            .into_iter()
+            .find(|side| shell.handle(*side).contains(point))
+    }
+
+    /// 拖动中的侧栏；`None` 时不强调任何手柄。
+    pub(crate) fn set_resizing_sidebar(&mut self, side: Option<SidebarSide>) {
+        self.resizing_sidebar = side;
+    }
+
+    /// 世界视口的逻辑矩形。
+    pub(crate) fn viewport_rect(&self) -> GuiRect {
+        self.control_rect(self.viewport_region)
+    }
+
+    /// 世界视口的物理像素矩形 `[x, y, width, height]`，宽高至少为 1。
+    pub(crate) fn viewport_physical(&self) -> [u32; 4] {
+        let rect = self.viewport_rect();
+        let scale = self.scale_factor as f32;
+        let x = (rect.x * scale).round().max(0.0) as u32;
+        let y = (rect.y * scale).round().max(0.0) as u32;
+        let right = ((rect.x + rect.width) * scale).round().max(0.0) as u32;
+        let bottom = ((rect.y + rect.height) * scale).round().max(0.0) as u32;
+        [
+            x,
+            y,
+            right.saturating_sub(x).max(1),
+            bottom.saturating_sub(y).max(1),
+        ]
     }
 
     pub(crate) fn logical_position(&self, position: [f64; 2]) -> [f64; 2] {
@@ -393,6 +507,32 @@ impl GuiLayer {
         events
     }
 
+    /// 取出并清空菜单栏窗口按钮收到的输入。
+    pub(crate) fn take_window_control_events(&mut self) -> Vec<(WindowControl, GuiInputEvent)> {
+        let mut events = Vec::new();
+        for control in WindowControl::ALL {
+            let region = self.window_buttons[control.index()];
+            for event in self.take_events(region) {
+                events.push((control, event));
+            }
+        }
+        events
+    }
+
+    /// 逻辑坐标是否位于菜单栏上可拖动窗口的空白区（窗口按钮之外）。
+    pub(crate) fn window_drag_area_at(&self, point: [f64; 2]) -> bool {
+        let shell = self.shell();
+        shell.menu_bar.contains(point) && self.window_control_at(point).is_none()
+    }
+
+    /// 逻辑坐标下的窗口按钮。
+    pub(crate) fn window_control_at(&self, point: [f64; 2]) -> Option<WindowControl> {
+        let shell = self.shell();
+        WindowControl::ALL
+            .into_iter()
+            .find(|control| shell.window_button(*control).contains(point))
+    }
+
     /// 取出并清空指定区域收到的输入事件。
     pub fn take_events(&mut self, region: GuiRegionId) -> Vec<GuiInputEvent> {
         self.ui.take_events(region)
@@ -405,19 +545,20 @@ impl GuiLayer {
 
     pub(crate) fn draw_world_render_fps(&mut self, fps: Option<f32>) {
         let text = fps.map_or_else(|| "-- fps".to_owned(), |fps| format!("{fps:.1} fps"));
+        let rect = self.control_rect(self.status_bar_region);
+        let text_y = ((rect.height - style::TEXT_FONT_SIZE * 1.25) * 0.5).max(0.0);
         self.draw_text(
-            self.world_fps_region,
+            self.status_bar_region,
             &text,
-            [8.0, 5.0],
-            14.0,
-            [0.95, 0.96, 0.98, 1.0],
+            [10.0, text_y],
+            style::TEXT_FONT_SIZE,
+            shell::COLOR_STATUS_TEXT,
         );
     }
 
     fn control_rect(&self, control: GuiRegionId) -> GuiRect {
         self.ui.bounds(control).expect("GUI control has bounds")
     }
-
     /// 绘制一个填充矩形，坐标以区域左上角为原点。
     pub fn draw_rect(&mut self, region: GuiRegionId, rect: GuiRect, color: [f32; 4]) {
         let Some(region_rect) = self.ui.bounds(region) else {
@@ -660,15 +801,6 @@ fn logical_size(width: u32, height: u32, scale_factor: f64) -> (f32, f32) {
         (width as f64 / scale_factor) as f32,
         (height as f64 / scale_factor) as f32,
     )
-}
-
-fn world_fps_rect(width: f32, height: f32) -> GuiRect {
-    GuiRect {
-        x: 8.0,
-        y: (height - 36.0).max(0.0),
-        width: (width - 16.0).clamp(0.0, 170.0),
-        height: 28.0,
-    }
 }
 
 #[cfg(test)]

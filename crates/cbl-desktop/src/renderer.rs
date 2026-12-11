@@ -50,7 +50,28 @@ const BACKGROUND: wgpu::Color = wgpu::Color {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct ScreenUniform {
+    /// `xy` 是路径追踪画面的物理像素尺寸，`zw` 是它在窗口中的左上角偏移。
     size: [u32; 4],
+}
+
+/// 世界视口在窗口中的物理像素矩形。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Viewport {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Viewport {
+    fn from_size(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: width.max(1),
+            height: height.max(1),
+        }
+    }
 }
 
 /// 一块物理 GPU 及其计算设备；`presenting` 表示它负责呈现（其余 GPU 结果回传到它）。
@@ -68,6 +89,7 @@ pub struct Presenter {
     device: Arc<Device>,
     queue: Arc<Queue>,
     config: SurfaceConfiguration,
+    viewport: Viewport,
     pipeline: RenderPipeline,
     bind_group_layout: BindGroupLayout,
     screen_buffer: Buffer,
@@ -270,9 +292,10 @@ impl Presenter {
             multiview_mask: None,
             cache: None,
         });
+        let viewport = Viewport::from_size(config.width, config.height);
         let screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("screen dimensions"),
-            contents: bytemuck::bytes_of(&screen_uniform(config.width, config.height)),
+            contents: bytemuck::bytes_of(&screen_uniform(&viewport)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let gui_renderer = profile_scope!("renderer.init.gui", {
@@ -291,6 +314,7 @@ impl Presenter {
                 device: device.clone(),
                 queue: queue.clone(),
                 config,
+                viewport,
                 pipeline,
                 bind_group_layout,
                 screen_buffer,
@@ -306,6 +330,8 @@ impl Presenter {
     }
 
     /// 跟随窗口尺寸重建表面配置；宽或高为 0（最小化）时忽略。
+    ///
+    /// 视口重置为整个窗口，随后应由 [`Presenter::set_viewport`] 提交实际世界视口。
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -315,12 +341,28 @@ impl Presenter {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
             self.gui_renderer.resize(&self.device, width, height);
-            self.queue.write_buffer(
-                &self.screen_buffer,
-                0,
-                bytemuck::bytes_of(&screen_uniform(width, height)),
-            );
+            self.set_viewport(Viewport::from_size(width, height));
         });
+    }
+
+    /// 设置世界画面在窗口中的物理像素矩形，并更新呈现用的尺寸与偏移。
+    pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
+        let viewport = Viewport {
+            x: viewport.x.min(self.config.width.saturating_sub(1)),
+            y: viewport.y.min(self.config.height.saturating_sub(1)),
+            width: viewport
+                .width
+                .clamp(1, self.config.width.saturating_sub(viewport.x).max(1)),
+            height: viewport
+                .height
+                .clamp(1, self.config.height.saturating_sub(viewport.y).max(1)),
+        };
+        self.viewport = viewport;
+        self.queue.write_buffer(
+            &self.screen_buffer,
+            0,
+            bytemuck::bytes_of(&screen_uniform(&viewport)),
+        );
     }
 
     /// 显示最近一次已提交的路径追踪结果，不等待计算任务完成。
@@ -362,7 +404,7 @@ impl Presenter {
             path_frame
                 .as_ref()
                 .filter(|frame| {
-                    frame.width == self.config.width && frame.height == self.config.height
+                    frame.width == self.viewport.width && frame.height == self.viewport.height
                 })
                 .map(|frame| self.create_present_bind_group(frame))
         });
@@ -394,6 +436,20 @@ impl Presenter {
                 multiview_mask: None,
             });
             if let Some(bind_group) = &bind_group {
+                pass.set_viewport(
+                    self.viewport.x as f32,
+                    self.viewport.y as f32,
+                    self.viewport.width as f32,
+                    self.viewport.height as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(
+                    self.viewport.x,
+                    self.viewport.y,
+                    self.viewport.width,
+                    self.viewport.height,
+                );
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -401,8 +457,8 @@ impl Presenter {
         });
         self.gpu_profiler.end_region(&mut encoder, 0);
         if let Some(frame) = path_frame.as_ref()
-            && frame.width == self.config.width
-            && frame.height == self.config.height
+            && frame.width == self.viewport.width
+            && frame.height == self.viewport.height
             && let Some(guides) = &frame.guides
         {
             self.gpu_profiler.begin_region(&mut encoder, 1);
@@ -417,6 +473,7 @@ impl Presenter {
                         display: &frame.pixels,
                         width: frame.width,
                         height: frame.height,
+                        origin: [self.viewport.x, self.viewport.y],
                     },
                 );
             });
@@ -486,9 +543,9 @@ impl Presenter {
     }
 }
 
-fn screen_uniform(width: u32, height: u32) -> ScreenUniform {
+fn screen_uniform(viewport: &Viewport) -> ScreenUniform {
     ScreenUniform {
-        size: [width, height, 0, 0],
+        size: [viewport.width, viewport.height, viewport.x, viewport.y],
     }
 }
 
@@ -564,8 +621,20 @@ fn create_worker_device(adapter: &wgpu::Adapter) -> Option<(Device, Queue)> {
 
 #[cfg(test)]
 mod tests {
-    use super::backend_rank;
+    use super::{Viewport, backend_rank, screen_uniform};
     use wgpu::Backend;
+
+    #[test]
+    fn screen_uniform_packs_viewport_size_then_offset() {
+        let uniform = screen_uniform(&Viewport {
+            x: 12,
+            y: 34,
+            width: 56,
+            height: 78,
+        });
+
+        assert_eq!(uniform.size, [56, 78, 12, 34]);
+    }
 
     #[test]
     fn backend_rank_prefers_compute_capable_backends() {

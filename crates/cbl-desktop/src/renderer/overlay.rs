@@ -53,6 +53,8 @@ pub(crate) struct OverlayFrame<'a> {
     pub display: &'a Arc<Buffer>,
     pub width: u32,
     pub height: u32,
+    /// 视口左上角在窗口中的物理像素偏移。
+    pub origin: [u32; 2],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -198,6 +200,7 @@ impl OverlayRenderer {
             display,
             width,
             height,
+            origin,
         } = overlay;
         if frame.segments.is_empty() {
             return;
@@ -207,7 +210,12 @@ impl OverlayRenderer {
             0,
             bytemuck::bytes_of(&OverlayUniform {
                 view_projection: frame.view_projection.to_cols_array_2d(),
-                viewport: [width as f32, height as f32, 0.0, 0.0],
+                viewport: [
+                    width as f32,
+                    height as f32,
+                    origin[0] as f32,
+                    origin[1] as f32,
+                ],
                 depth: [frame.pixels_per_world, DEPTH_BIAS_PIXELS, 0.0, 0.0],
             }),
         );
@@ -230,6 +238,15 @@ impl OverlayRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_viewport(
+            origin[0] as f32,
+            origin[1] as f32,
+            width as f32,
+            height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(origin[0], origin[1], width, height);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..4, 0..instances);

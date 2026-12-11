@@ -67,11 +67,16 @@ impl Selection {
         self.selected.extend(hit);
     }
 
+    /// 实体是否在选中集合里。
+    pub fn is_selected(&self, id: EntityId) -> bool {
+        self.selected.contains(&id)
+    }
+
     /// 当前要显示的引导线；`playing` 为 true（Play 模式）时不显示任何线段。
     ///
     /// 同一个实体第一次访问时生成并缓存线段，之后命中缓存。
     pub fn displayed_guides(&mut self, scene: &SceneSnapshot, playing: bool) -> Vec<GuideSegment> {
-        self.selected.retain(|id| scene.entity(*id).is_some());
+        self.selected.retain(|id| scene.contains(*id));
         if playing {
             return Vec::new();
         }
@@ -217,7 +222,7 @@ fn ray_triangle_distance(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::{EntityMesh, MeshModel};
+    use crate::world::{EntityMesh, MeshModel, SceneNode};
 
     fn id(index: u32) -> EntityId {
         EntityId::from_index(index)
@@ -251,9 +256,19 @@ mod tests {
     }
 
     fn scene(revision: u64, entities: Vec<EntityMesh>) -> SceneSnapshot {
+        let nodes = entities
+            .iter()
+            .enumerate()
+            .map(|(index, entity)| SceneNode {
+                id: entity.id,
+                name: format!("Entity {index}"),
+                depth: 0,
+            })
+            .collect();
         SceneSnapshot {
             revision,
             entities: entities.into(),
+            nodes,
         }
     }
 

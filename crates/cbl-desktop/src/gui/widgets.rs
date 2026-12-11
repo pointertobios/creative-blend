@@ -2,9 +2,9 @@ use super::style::TEXT_FONT_SIZE;
 use super::{GuiLayer, GuiMenu, GuiRect, GuiRegionId};
 use crate::renderer::allocation::DeviceAllocation;
 
-const PLAY_BUTTON_SIZE: f32 = 36.0;
-const PLAY_BUTTON_MARGIN: f32 = 12.0;
-const MENU_BUTTON_HEIGHT: f32 = 28.0;
+const PLAY_BUTTON_SIZE: f32 = 30.0;
+const PLAY_BUTTON_MARGIN: f32 = 8.0;
+const MENU_BUTTON_HEIGHT: f32 = 26.0;
 const MENU_BUTTON_GAP: f32 = 6.0;
 const MENU_PANEL_WIDTH: f32 = 236.0;
 const MENU_HEADER_HEIGHT: f32 = 20.0;
@@ -19,11 +19,11 @@ const COLOR_VALUE: [f32; 4] = [0.94, 0.97, 0.98, 1.0];
 const COLOR_ACCENT: [f32; 4] = [0.20, 0.68, 0.82, 1.0];
 const COLOR_PANEL: [f32; 4] = [0.035, 0.045, 0.060, 0.96];
 
-pub(super) fn play_button_rect(width: f32, height: f32) -> GuiRect {
-    let size = PLAY_BUTTON_SIZE.min(width).min(height);
+pub(super) fn play_button_rect(toolbar: GuiRect) -> GuiRect {
+    let size = PLAY_BUTTON_SIZE.min(toolbar.height).min(toolbar.width);
     GuiRect {
-        x: PLAY_BUTTON_MARGIN.min((width - size).max(0.0)),
-        y: PLAY_BUTTON_MARGIN.min((height - size).max(0.0)),
+        x: toolbar.x + PLAY_BUTTON_MARGIN.min((toolbar.width - size).max(0.0)),
+        y: toolbar.y + ((toolbar.height - size) * 0.5).max(0.0),
         width: size,
         height: size,
     }
@@ -36,8 +36,8 @@ fn menu_button_width(menu: GuiMenu) -> f32 {
     }
 }
 
-pub(super) fn menu_button_rect(width: f32, height: f32, menu: GuiMenu) -> GuiRect {
-    let play_button = play_button_rect(width, height);
+pub(super) fn menu_button_rect(toolbar: GuiRect, width: f32, menu: GuiMenu) -> GuiRect {
+    let play_button = play_button_rect(toolbar);
     let mut x = play_button.x + play_button.width + MENU_BUTTON_GAP;
     for previous in GuiMenu::ALL {
         if previous == menu {
@@ -46,16 +46,17 @@ pub(super) fn menu_button_rect(width: f32, height: f32, menu: GuiMenu) -> GuiRec
         x += menu_button_width(previous) + MENU_BUTTON_GAP;
     }
     let x = x.min(width);
+    let height = MENU_BUTTON_HEIGHT.min(toolbar.height);
     GuiRect {
         x,
-        y: play_button.y,
+        y: toolbar.y + ((toolbar.height - height) * 0.5).max(0.0),
         width: menu_button_width(menu).min((width - x).max(0.0)),
-        height: MENU_BUTTON_HEIGHT.min(height),
+        height,
     }
 }
 
-pub(super) fn menu_panel_rect(width: f32, height: f32, menu: GuiMenu) -> GuiRect {
-    let button = menu_button_rect(width, height, menu);
+pub(super) fn menu_panel_rect(toolbar: GuiRect, width: f32, height: f32, menu: GuiMenu) -> GuiRect {
+    let button = menu_button_rect(toolbar, width, menu);
     let panel_width = MENU_PANEL_WIDTH.min((width - button.x).max(0.0));
     let rows = menu.row_count();
     let content_height = if rows == 0 {
@@ -66,21 +67,23 @@ pub(super) fn menu_panel_rect(width: f32, height: f32, menu: GuiMenu) -> GuiRect
             + (rows as f32 - 1.0) * MENU_ROW_GAP
     };
     let panel_height = (MENU_HEADER_HEIGHT + content_height).min(height);
-    let preferred_y = button.y + button.height + MENU_BUTTON_GAP;
+    let preferred_y = toolbar.y + toolbar.height + MENU_BUTTON_GAP;
     GuiRect {
         x: button.x,
-        y: if preferred_y + panel_height <= height {
-            preferred_y
-        } else {
-            (height - panel_height).max(0.0)
-        },
+        y: preferred_y.min((height - panel_height).max(0.0)),
         width: panel_width,
         height: panel_height,
     }
 }
 
-pub(super) fn menu_row_rect(width: f32, height: f32, menu: GuiMenu, row: usize) -> GuiRect {
-    let panel = menu_panel_rect(width, height, menu);
+pub(super) fn menu_row_rect(
+    toolbar: GuiRect,
+    width: f32,
+    height: f32,
+    menu: GuiMenu,
+    row: usize,
+) -> GuiRect {
+    let panel = menu_panel_rect(toolbar, width, height, menu);
     GuiRect {
         x: panel.x + 6.0,
         y: panel.y

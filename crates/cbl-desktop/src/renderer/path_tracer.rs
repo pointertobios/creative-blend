@@ -330,7 +330,7 @@ pub(crate) struct TraceFrame {
     pub settings: PathTracingSettings,
     /// 本帧要叠加的空间引导线；空切片表示不画覆盖层。不参与光学模拟与历史累积。
     pub guides: Arc<[GuideSegment]>,
-    /// 本帧各采样设备的整屏行分工。
+    /// 本帧各采样设备的视口行分工。
     pub allocation: DeviceAllocation,
 }
 
@@ -911,7 +911,7 @@ impl PathTracer {
         });
     }
 
-    /// 呈现缓冲按整屏尺寸创建，分辨率变化时重建。
+    /// 呈现缓冲按视口尺寸创建，分辨率变化时重建。
     fn ensure_publish_buffers(&mut self, width: u32, height: u32) {
         let matches = self
             .publish_buffers

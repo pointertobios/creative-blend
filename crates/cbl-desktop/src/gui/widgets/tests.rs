@@ -16,7 +16,7 @@ fn play_button_uses_flat_geometry_and_blocks_clicks() {
     let camera_button = layer.control_rect(camera_button(&layer));
     assert_eq!(play_button.width, play_button.height);
     assert!(play_button.height > camera_button.height);
-    assert_eq!(play_button.y, camera_button.y);
+    assert!(play_button.y < camera_button.y);
     assert_eq!(
         layer
             .vertices
@@ -25,16 +25,16 @@ fn play_button_uses_flat_geometry_and_blocks_clicks() {
             .count(),
         3
     );
-    assert!(layer.play_button_contains([20.0, 20.0]));
-    assert!(!layer.play_button_contains([200.0, 20.0]));
+    assert!(layer.play_button_contains([20.0, 40.0]));
+    assert!(!layer.play_button_contains([200.0, 40.0]));
     let min_x = layer
         .vertices
         .iter()
         .map(|vertex| vertex.position[0])
         .fold(f32::INFINITY, f32::min);
-    assert!((min_x + 0.94).abs() < 1e-6);
+    assert!((min_x + 0.96).abs() < 1e-6);
     assert!(layer.route_event(
-        [20.0, 20.0],
+        [20.0, 40.0],
         GuiInputEvent::MouseInput {
             button: MouseButton::Left,
             state: ElementState::Pressed,
@@ -51,9 +51,9 @@ fn gui_layout_and_hit_testing_follow_the_window_scale_factor() {
         state: ElementState::Pressed,
     };
 
-    assert_eq!(layer.control_rect(layer.axis_region).x, 300.0);
-    assert!(layer.play_button_contains([60.0, 60.0]));
-    assert!(layer.route_event([60.0, 60.0], click));
+    assert_eq!(layer.control_rect(layer.axis_region).x, 180.0);
+    assert!(layer.play_button_contains([60.0, 80.0]));
+    assert!(layer.route_event([60.0, 80.0], click));
 
     layer.begin_frame();
     layer.draw_play_button();
@@ -63,7 +63,7 @@ fn gui_layout_and_hit_testing_follow_the_window_scale_factor() {
         .map(|vertex| vertex.position[0])
         .fold(f32::INFINITY, f32::min);
     assert!(play_button.width > 0.0);
-    assert!((left + 0.94).abs() < 1e-6);
+    assert!((left + 0.96).abs() < 1e-6);
 }
 
 #[test]

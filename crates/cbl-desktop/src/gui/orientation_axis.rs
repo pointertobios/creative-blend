@@ -26,11 +26,12 @@ struct ProjectedAxis {
     color: [f32; 4],
 }
 
-pub(super) fn axis_rect(width: f32, height: f32) -> GuiRect {
-    let size = AXIS_REGION_SIZE.min(width).min(height);
+/// 三向轴悬浮在世界视口右上角，不阻隔指针事件。
+pub(super) fn axis_rect(viewport: GuiRect) -> GuiRect {
+    let size = AXIS_REGION_SIZE.min(viewport.width).min(viewport.height);
     GuiRect {
-        x: (width - size - AXIS_MARGIN).max(0.0),
-        y: AXIS_MARGIN.min(height - size),
+        x: (viewport.x + viewport.width - size - AXIS_MARGIN).max(viewport.x),
+        y: viewport.y + AXIS_MARGIN.min((viewport.height - size).max(0.0)),
         width: size,
         height: size,
     }
