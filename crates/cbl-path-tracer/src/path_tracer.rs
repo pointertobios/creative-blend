@@ -374,8 +374,8 @@ impl PathTracer {
             .expect("至少需要一个负责呈现的 GPU");
         let workers: Vec<GpuWorker> = gpus
             .into_iter()
-            .map(|(id, device, queue, presenting)| {
-                GpuWorker::new(id, device, queue, presenting, backend)
+            .map(|(name, device, queue, presenting)| {
+                GpuWorker::new(name, device, queue, presenting, backend)
             })
             .collect();
         let weights = balance::even_weights(workers.len());
@@ -864,7 +864,7 @@ impl PathTracer {
         self.workers
             .iter()
             .zip(&self.weights)
-            .map(|(worker, weight)| format!("{} {:.0}%", worker.id, weight * 100.0))
+            .map(|(worker, weight)| format!("{} {:.0}%", worker.name, weight * 100.0))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -882,10 +882,10 @@ impl PathTracer {
                 match worker.last_load {
                     Some((rows, elapsed)) => format!(
                         "{} {role} {rows} rows {:.1} ms",
-                        worker.id,
+                        worker.name,
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    None => format!("{} {role} -", worker.id),
+                    None => format!("{} {role} -", worker.name),
                 }
             })
             .collect::<Vec<_>>()
@@ -1158,7 +1158,7 @@ impl OpenFrame {
                     if worker.presenting {
                         return Err(());
                     }
-                    log::error!("显卡 {} 无法提交路径追踪分块，跳过该块", worker.id);
+                    log::error!("显卡 {} 无法提交路径追踪分块，跳过该块", worker.name);
                     done.store(true, Ordering::Release);
                 }
                 if first {
@@ -1263,7 +1263,8 @@ impl PresentTarget {
 /// 区别仅在于负责呈现的设备把结果直接写进呈现缓冲（它的提交还会分块），
 /// 其余设备在提交完成后回读结果并上传。
 struct GpuWorker {
-    id: String,
+    /// 适配器名称，同时用作 Tracy 中 GPU 上下文的名称。
+    name: String,
     device: Arc<Device>,
     queue: Arc<Queue>,
     pipelines: GpuPipelines,
@@ -1295,7 +1296,7 @@ struct GpuWorker {
 
 impl GpuWorker {
     fn new(
-        id: String,
+        name: String,
         device: Arc<Device>,
         queue: Arc<Queue>,
         presenting: bool,
@@ -1309,11 +1310,11 @@ impl GpuWorker {
                 &queue,
                 &["gpu.trace.geometry", "gpu.trace.paths"],
                 backend,
-                &format!("wgpu trace {id}"),
+                &name,
             )
         });
         Self {
-            id,
+            name,
             device,
             queue,
             pipelines,
@@ -1530,7 +1531,7 @@ impl GpuWorker {
         let frame_index = oldest.frame_index;
         let rows = oldest.rows.clone();
         if !self.begin_upload(frame_index, &rows) {
-            log::error!("显卡 {} 的第 {frame_index} 帧无法开始回传", self.id);
+            log::error!("显卡 {} 的第 {frame_index} 帧无法开始回传", self.name);
             let Some(oldest) = self.inflight.pop_front() else {
                 return;
             };
@@ -1662,7 +1663,7 @@ impl GpuWorker {
                     );
                     drop(mapped);
                 }
-                Err(error) => log::error!("显卡 {} 的回传缓冲无法读取：{error:?}", self.id),
+                Err(error) => log::error!("显卡 {} 的回传缓冲无法读取：{error:?}", self.name),
             }
         }
         staging.unmap();

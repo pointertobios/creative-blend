@@ -13,8 +13,8 @@
 //! 超出的行不显示。
 
 use cbl_uifw::{
-    CheckGroup, ControlId, MenuBar, MenuEvent as BarMenuEvent, MenuSpec, Shell, TreeRow, TreeView,
-    Ui,
+    CheckGroup, ControlId, MenuBar, MenuEvent as BarMenuEvent, MenuSpec, Painter, Shell, TreeRow,
+    TreeView, Ui,
 };
 
 use crate::edit_mode::EditMode;
@@ -101,23 +101,32 @@ impl GuiLayer {
     }
 
     pub(crate) fn with_scale_factor(width: u32, height: u32, scale_factor: f64) -> Self {
-        let mut ui = Ui::with_scale_factor(width, height, scale_factor);
-        let shell = Shell::new(&mut ui);
+        Self::with_painter(Painter::new(width, height, scale_factor))
+    }
+
+    /// 用后台构建好的画笔建立界面。
+    pub(crate) fn with_painter(painter: Painter) -> Self {
+        let mut ui = profile_scope!("gui.init.ui", { Ui::with_painter(painter) });
+        let shell = profile_scope!("gui.init.shell", { Shell::new(&mut ui) });
         let axis_region = ui
             .tree_mut()
             .add_control(shell.viewport_control(), None, false);
         let play_button_region = ui.declare_region(GuiRect::ZERO, true);
-        let menus = MenuBar::new(
-            &mut ui,
-            GuiMenu::ALL
-                .into_iter()
-                .map(|menu| MenuSpec::new(menu.label(), menu.row_count())),
-            shell.layout().menu_bar,
-        );
-        let entity_tree =
-            TreeView::new(&mut ui, shell.sidebar_panel(SidebarSide::Left), "Entities");
-        let mut edit_modes =
-            CheckGroup::new(&mut ui, shell.toolbar_control(), edit_modes::specs(), true);
+        let menus = profile_scope!("gui.init.menus", {
+            MenuBar::new(
+                &mut ui,
+                GuiMenu::ALL
+                    .into_iter()
+                    .map(|menu| MenuSpec::new(menu.label(), menu.row_count())),
+                shell.layout().menu_bar,
+            )
+        });
+        let entity_tree = profile_scope!("gui.init.entity_tree", {
+            TreeView::new(&mut ui, shell.sidebar_panel(SidebarSide::Left), "Entities")
+        });
+        let mut edit_modes = profile_scope!("gui.init.edit_modes", {
+            CheckGroup::new(&mut ui, shell.toolbar_control(), edit_modes::specs(), true)
+        });
         edit_modes.select(Some(EditMode::Normal.index()));
         let mut layer = Self {
             ui,
@@ -128,7 +137,7 @@ impl GuiLayer {
             axis_region,
             play_button_region,
         };
-        layer.update_layout();
+        profile_scope!("gui.init.layout", { layer.update_layout() });
         layer
     }
 

@@ -6,6 +6,7 @@ use cbl_path_tracer::{GpuProfiler, LatestFrame};
 use cbl_uifw::render::GuiRenderer;
 use std::sync::{Arc, RwLock};
 
+use tokio::runtime::Handle;
 use wgpu::{
     Backend, Backends, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState,
     Buffer, BufferBindingType, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
@@ -28,6 +29,8 @@ use crate::{
 pub(crate) enum UserEvent {
     /// 表面纹理的获取结果；取图可能阻塞到垂直同步，因此在阻塞任务里完成。
     SurfaceFrame(CurrentSurfaceTexture),
+    /// 后台构建好的画笔；主线程用它建立 GUI 控件树。
+    GuiReady(Box<cbl_uifw::Painter>),
 }
 
 /// 呈现阶段的 GPU 测量区间，名称即 Tracy 中的 GPU zone 名。
@@ -81,14 +84,70 @@ impl Viewport {
     }
 }
 
-/// 一块物理 GPU 及其计算设备；`presenting` 表示它负责呈现（其余 GPU 结果回传到它）。
-pub(crate) struct AdapterEntry {
+/// 呈现层初始化后交给世界任务的 GPU 资源。
+pub(crate) struct PresentedGpu {
+    pub backend: Backend,
+    pub info: wgpu::AdapterInfo,
+    pub device: Arc<Device>,
+    pub queue: Arc<Queue>,
+    /// 其余 GPU 的计算设备；后台线程创建完成后一次性发来。
+    pub compute: std::sync::mpsc::Receiver<Vec<ComputeGpu>>,
+}
+
+/// 一块参与采样的非呈现 GPU 及其计算设备。
+pub(crate) struct ComputeGpu {
     pub name: String,
-    /// 跨运行稳定的设备标识。
-    pub id: String,
-    pub presenting: bool,
-    /// 计算设备与队列；创建失败时为 `None`。
-    pub device: Option<(Arc<Device>, Arc<Queue>)>,
+    pub device: Device,
+    pub queue: Queue,
+}
+
+/// 窗口就绪前在后台线程创建好的呈现资源；不含表面与交换链。
+///
+/// [`Presenter::new`] 用它跳过实例、适配器与设备的等待；创建失败或与表面不兼容时退回完整初始化。
+pub(crate) struct GpuPrewarm {
+    instance: Instance,
+    adapter: wgpu::Adapter,
+    device: Device,
+    queue: Queue,
+    compute: std::sync::mpsc::Receiver<Vec<ComputeGpu>>,
+}
+
+impl GpuPrewarm {
+    /// 创建呈现 GPU 的实例、适配器与设备；任何一步失败都返回 `None`。
+    ///
+    /// 选定呈现适配器后立即并行准备其余 GPU 的计算设备。不接触窗口，因此可以在事件循环
+    /// 启动前于阻塞线程运行；`handle` 只用于驱动 wgpu 的异步初始化。
+    pub(crate) fn create(handle: &Handle) -> Option<Self> {
+        let instance = profile_scope!("gpu_prewarm.instance", { Instance::default() });
+        let adapter = profile_scope!("gpu_prewarm.adapter", {
+            handle
+                .block_on(instance.request_adapter(&RequestAdapterOptions {
+                    power_preference: PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                }))
+                .ok()?
+        });
+        let info = adapter.get_info();
+        // GL 的实例与其表面上下文有线程亲和性，仍留在事件循环线程完整初始化。
+        if info.backend == Backend::Gl {
+            return None;
+        }
+        let compute = spawn_compute_devices(handle, instance.clone(), info);
+        let (device, queue) = profile_scope!("gpu_prewarm.device", {
+            handle
+                .block_on(adapter.request_device(&presentation_device_descriptor(&adapter)))
+                .ok()?
+        });
+        Some(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            compute,
+        })
+    }
 }
 
 pub struct Presenter {
@@ -107,6 +166,8 @@ pub struct Presenter {
     gui_renderer: GuiRenderer,
     overlay_renderer: OverlayRenderer,
     gpu_profiler: GpuProfiler,
+    /// 后台线程正在创建的 GPU 计时器；就绪后在下一次绘制时替换。
+    profiler_pending: Option<std::sync::mpsc::Receiver<GpuProfiler>>,
     latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     /// 呈现绑定组按像素/频率缓冲缓存；两套历史缓冲交替使用，因此保留少量条目。
     present_cache: Vec<(Arc<Buffer>, Arc<Buffer>, BindGroup)>,
@@ -115,226 +176,184 @@ pub struct Presenter {
 impl Presenter {
     /// 为窗口创建表面与显示管线，并把共享设备/队列交给调用方用于后台路径追踪。
     ///
+    /// `prewarm` 是窗口就绪前在后台线程建好的呈现资源；适配器与表面不兼容或创建失败时，
+    /// 退回在当前线程完成完整初始化。`handle` 用来驱动 wgpu 的异步初始化，调用线程不能处于
+    /// 异步上下文中。
+    ///
     /// # Panics
     ///
     /// 窗口无法作为渲染目标、系统没有可用的图形适配器，或设备创建失败时 panic。
     pub fn new(
         window: Arc<Window>,
         latest_frame: Arc<RwLock<Option<LatestFrame>>>,
-    ) -> (Self, Backend, Vec<AdapterEntry>) {
+        prewarm: Option<GpuPrewarm>,
+        handle: &Handle,
+    ) -> (Self, PresentedGpu) {
         let size = window.inner_size();
-        let instance = Instance::default();
-        let surface = Arc::new(
-            instance
-                .create_surface(window.clone())
-                .expect("无法为窗口创建渲染表面"),
-        );
-        let adapter = profile_scope!("renderer.init.adapter", {
-            pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
-                power_preference: PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                ..Default::default()
-            }))
-            .expect("没有可用的图形适配器")
+        let prewarmed = prewarm.and_then(|prewarm| {
+            profile_scope!("renderer.init.surface", {
+                let surface = prewarm.instance.create_surface(window.clone()).ok()?;
+                surface.get_default_config(
+                    &prewarm.adapter,
+                    size.width.max(1),
+                    size.height.max(1),
+                )?;
+                Some((prewarm, surface))
+            })
         });
+        let (surface, adapter, device, queue, compute) = match prewarmed {
+            Some((prewarm, surface)) => {
+                let GpuPrewarm {
+                    adapter,
+                    device,
+                    queue,
+                    compute,
+                    ..
+                } = prewarm;
+                (surface, adapter, Arc::new(device), Arc::new(queue), compute)
+            }
+            None => {
+                let instance = profile_scope!("renderer.init.instance", { Instance::default() });
+                let surface = profile_scope!("renderer.init.surface", {
+                    instance
+                        .create_surface(window.clone())
+                        .expect("无法为窗口创建渲染表面")
+                });
+                let adapter = profile_scope!("renderer.init.adapter", {
+                    handle
+                        .block_on(instance.request_adapter(&RequestAdapterOptions {
+                            power_preference: PowerPreference::HighPerformance,
+                            compatible_surface: Some(&surface),
+                            force_fallback_adapter: false,
+                            ..Default::default()
+                        }))
+                        .expect("没有可用的图形适配器")
+                });
+                let (device, queue) = profile_scope!("renderer.init.device", {
+                    handle
+                        .block_on(adapter.request_device(&presentation_device_descriptor(&adapter)))
+                        .expect("无法创建图形设备")
+                });
+                let compute = spawn_compute_devices(handle, instance, adapter.get_info());
+                (surface, adapter, Arc::new(device), Arc::new(queue), compute)
+            }
+        };
+        let surface = Arc::new(surface);
         log::info!("{:?}", adapter.get_info());
         let presenting_info = adapter.get_info();
         let backend = presenting_info.backend;
-        // 枚举所有适配器并按物理设备去重：同一块 GPU 在 Vulkan/GL 等不同后端下只保留一条，
-        // 优先 Vulkan/DX12/Metal；拥有呈现表面的适配器所在组负责呈现，其余组只参与计算。
-        let enumerated = pollster::block_on(instance.enumerate_adapters(Backends::all()));
-        let mut groups: Vec<((u32, u32), Vec<wgpu::Adapter>)> = Vec::new();
-        for candidate in enumerated {
-            let info = candidate.get_info();
-            let is_presenting_candidate = info.backend == presenting_info.backend
-                && info.device == presenting_info.device
-                && info.name == presenting_info.name;
-            // 同一物理设备的 OpenGL 副本无法承担计算，直接忽略（呈现适配器除外）。
-            if !is_presenting_candidate && info.backend == Backend::Gl {
-                continue;
-            }
-            let key = (info.vendor, info.device);
-            match groups.iter_mut().find(|(group_key, _)| *group_key == key) {
-                Some((_, members)) => members.push(candidate),
-                None => groups.push((key, vec![candidate])),
-            }
-        }
-        let (device, queue) = profile_scope!("renderer.init.device", {
-            pollster::block_on(adapter.request_device(&DeviceDescriptor {
-                label: Some("cbl"),
-                required_features: timestamp_features(&adapter),
-                required_limits: {
-                    // 路径追踪一次绑定 12 个存储缓冲，超过 WebGPU 默认的 8 个。
-                    let mut limits = wgpu::Limits::default();
-                    limits.max_storage_buffers_per_shader_stage = adapter
-                        .limits()
-                        .max_storage_buffers_per_shader_stage
-                        .max(12);
-                    limits
-                },
-                ..Default::default()
-            }))
-            .expect("无法创建图形设备")
-        });
-        let device = Arc::new(device);
-        let queue = Arc::new(queue);
-        let mut adapters = Vec::new();
-        for (worker_count, (_, candidates)) in groups.into_iter().enumerate() {
-            let presenting_position = candidates.iter().position(|candidate| {
-                let info = candidate.get_info();
-                info.backend == presenting_info.backend
-                    && info.device == presenting_info.device
-                    && info.name == presenting_info.name
-            });
-            let chosen = presenting_position.unwrap_or_else(|| {
-                candidates
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, candidate)| backend_rank(candidate.get_info().backend))
-                    .map(|(position, _)| position)
-                    .unwrap_or(0)
-            });
-            let info = candidates[chosen].get_info();
-            let presenting = presenting_position.is_some();
-            let device = if presenting {
-                Some((device.clone(), queue.clone()))
-            } else if matches!(
-                info.backend,
-                Backend::Vulkan | Backend::Metal | Backend::Dx12
-            ) {
-                match create_worker_device(&candidates[chosen]) {
-                    Some((device, queue)) => Some((Arc::new(device), Arc::new(queue))),
-                    None => {
-                        log::warn!("适配器 {} 不满足路径追踪限制，暂不参与计算", info.name);
-                        None
-                    }
-                }
+
+        let config = profile_scope!("renderer.init.surface_config", {
+            let caps = surface.get_capabilities(&adapter);
+            let format = caps
+                .formats
+                .iter()
+                .find(|format| format.has_srgb_suffix())
+                .copied()
+                .unwrap_or(caps.formats[0]);
+            let mut config = surface
+                .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+                .expect("窗口表面不支持任何纹理格式");
+            config.format = format;
+            // 调整区要透出桌面与窗口阴影，表面必须使用能保留 alpha 的合成方式。
+            config.alpha_mode = if caps
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PreMultiplied)
+            {
+                CompositeAlphaMode::PreMultiplied
+            } else if caps
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PostMultiplied)
+            {
+                CompositeAlphaMode::PostMultiplied
             } else {
-                log::warn!("适配器 {} 后端不支持计算，暂不参与计算", info.name);
-                None
+                CompositeAlphaMode::Opaque
             };
-            adapters.push(AdapterEntry {
-                name: info.name,
-                id: format!("gpu:{worker_count}"),
-                presenting,
-                device,
+            // 呈现与显示器刷新同步：取图像会等到下一个刷新周期，界面随之每次刷新只出一帧。
+            config.present_mode = PresentMode::Fifo;
+            surface.configure(&device, &config);
+            config
+        });
+
+        let (bind_group_layout, pipeline) = profile_scope!("renderer.init.present_pipeline", {
+            let shader = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("path tracing presentation"),
+                source: ShaderSource::Wgsl(include_str!("renderer/present.wgsl").into()),
             });
-        }
-        for adapter in &adapters {
-            crate::profile::message(format!(
-                "adapter {} = {} (presenting: {}, computes: {})",
-                adapter.id,
-                adapter.name,
-                adapter.presenting,
-                adapter.device.is_some()
-            ));
-        }
-
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .find(|format| format.has_srgb_suffix())
-            .copied()
-            .unwrap_or(caps.formats[0]);
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .expect("窗口表面不支持任何纹理格式");
-        config.format = format;
-        // 调整区要透出桌面与窗口阴影，表面必须使用能保留 alpha 的合成方式。
-        config.alpha_mode = if caps
-            .alpha_modes
-            .contains(&CompositeAlphaMode::PreMultiplied)
-        {
-            CompositeAlphaMode::PreMultiplied
-        } else if caps
-            .alpha_modes
-            .contains(&CompositeAlphaMode::PostMultiplied)
-        {
-            CompositeAlphaMode::PostMultiplied
-        } else {
-            CompositeAlphaMode::Opaque
-        };
-        // 呈现与显示器刷新同步：取图像会等到下一个刷新周期，界面随之每次刷新只出一帧。
-        config.present_mode = PresentMode::Fifo;
-        surface.configure(&device, &config);
-
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("path tracing presentation"),
-            source: ShaderSource::Wgsl(include_str!("renderer/present.wgsl").into()),
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("path tracing presentation"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+            let bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("path tracing presentation"),
+                    entries: &[
+                        BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: ShaderStages::FRAGMENT,
+                            ty: BindingType::Buffer {
+                                ty: BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: ShaderStages::FRAGMENT,
+                            ty: BindingType::Buffer {
+                                ty: BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: ShaderStages::FRAGMENT,
+                            ty: BindingType::Buffer {
+                                ty: BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("path tracing presentation"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("path tracing presentation"),
+                layout: Some(&pipeline_layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[],
                 },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("path tracing presentation"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("path tracing presentation"),
-            layout: Some(&pipeline_layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                targets: &[Some(ColorTargetState {
-                    format: config.format,
-                    blend: Some(BlendState::REPLACE),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: config.format,
+                        blend: Some(BlendState::REPLACE),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            (bind_group_layout, pipeline)
         });
         let viewport = Viewport::from_size(config.width, config.height);
-        let backdrop_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("content backdrop"),
-            source: ShaderSource::Wgsl(include_str!("renderer/backdrop.wgsl").into()),
-        });
         let backdrop_pipeline = profile_scope!("renderer.init.backdrop_pipeline", {
+            let backdrop_shader = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("content backdrop"),
+                source: ShaderSource::Wgsl(include_str!("renderer/backdrop.wgsl").into()),
+            });
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some("content backdrop"),
                 layout: None,
@@ -361,10 +380,12 @@ impl Presenter {
                 cache: None,
             })
         });
-        let screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("screen dimensions"),
-            contents: bytemuck::bytes_of(&screen_uniform(&viewport)),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let screen_buffer = profile_scope!("renderer.init.screen_buffer", {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("screen dimensions"),
+                contents: bytemuck::bytes_of(&screen_uniform(&viewport)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
         });
         let gui_renderer = profile_scope!("renderer.init.gui", {
             GuiRenderer::new(&device, config.format, config.width, config.height)
@@ -372,9 +393,21 @@ impl Presenter {
         let overlay_renderer = profile_scope!("renderer.init.overlay", {
             OverlayRenderer::new(&device, config.format)
         });
-        let gpu_profiler = profile_scope!("renderer.init.gpu_profiler", {
-            GpuProfiler::new(&device, &queue, GPU_REGIONS, backend, "wgpu present")
-        });
+        let gpu_profiler = GpuProfiler::disabled();
+        let profiler_pending = {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let device = device.clone();
+            let queue = queue.clone();
+            let handle = handle.clone();
+            let context_name = presenting_info.name.clone();
+            handle.spawn_blocking(move || {
+                let profiler = profile_scope!("renderer.init.gpu_profiler", {
+                    GpuProfiler::new(&device, &queue, GPU_REGIONS, backend, &context_name)
+                });
+                let _ = sender.send(profiler);
+            });
+            receiver
+        };
 
         (
             Self {
@@ -391,11 +424,17 @@ impl Presenter {
                 gui_renderer,
                 overlay_renderer,
                 gpu_profiler,
+                profiler_pending: Some(profiler_pending),
                 latest_frame,
                 present_cache: Vec::new(),
             },
-            backend,
-            adapters,
+            PresentedGpu {
+                backend,
+                info: presenting_info,
+                device,
+                queue,
+                compute,
+            },
         )
     }
 
@@ -404,7 +443,8 @@ impl Presenter {
     /// 视口与内容矩形都重置为整个窗口，随后应由 [`Presenter::set_viewport`] 与
     /// [`Presenter::set_content`] 提交实际矩形。
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || (self.config.width == width && self.config.height == height)
+        {
             return;
         }
         profile_scope!("renderer.resize", {
@@ -447,10 +487,21 @@ impl Presenter {
         self.content = Viewport::from_array(content).clamp(self.config.width, self.config.height);
     }
 
+    /// 当前表面配置的物理像素尺寸。
+    pub(crate) fn window_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
     /// 把已取到的表面纹理绘制为最近一次提交的路径追踪结果；取图与等待垂直同步都在
     /// 阻塞任务里完成，这里不再阻塞。
     pub fn render(&mut self, gui_layer: Option<&GuiLayer>, frame: SurfaceTexture) {
         profile_scope!("renderer.render");
+        if let Some(receiver) = self.profiler_pending.as_ref()
+            && let Ok(profiler) = receiver.try_recv()
+        {
+            self.gpu_profiler = profiler;
+            self.profiler_pending = None;
+        }
         let view = profile_scope!("renderer.create_view", {
             frame
                 .texture
@@ -677,8 +728,106 @@ fn backend_rank(backend: Backend) -> u8 {
     }
 }
 
+/// 呈现设备的创建参数：路径追踪一次绑定 12 个存储缓冲，超过 WebGPU 默认的 8 个。
+fn presentation_device_descriptor(adapter: &wgpu::Adapter) -> DeviceDescriptor<'_> {
+    let mut limits = wgpu::Limits::default();
+    limits.max_storage_buffers_per_shader_stage = adapter
+        .limits()
+        .max_storage_buffers_per_shader_stage
+        .max(12);
+    DeviceDescriptor {
+        label: Some("cbl"),
+        required_features: timestamp_features(adapter),
+        required_limits: limits,
+        ..Default::default()
+    }
+}
+
+/// 在阻塞线程上枚举其余 GPU 并创建计算设备；结果通过返回的接收端交给世界任务。
+fn spawn_compute_devices(
+    handle: &Handle,
+    instance: Instance,
+    presenting: wgpu::AdapterInfo,
+) -> std::sync::mpsc::Receiver<Vec<ComputeGpu>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let task_handle = handle.clone();
+    handle.spawn_blocking(move || {
+        let devices = profile_scope!("gpu_prewarm.compute", {
+            let mut devices = Vec::new();
+            for (name, adapter) in profile_scope!("gpu_prewarm.compute.enumerate", {
+                compute_adapters(&instance, &presenting, &task_handle)
+            }) {
+                match create_worker_device(&adapter, &task_handle) {
+                    Some((device, queue)) => devices.push(ComputeGpu {
+                        name,
+                        device,
+                        queue,
+                    }),
+                    None => log::warn!("适配器 {name} 不满足路径追踪限制，暂不参与计算"),
+                }
+            }
+            devices
+        });
+        let _ = sender.send(devices);
+    });
+    receiver
+}
+
+/// 枚举呈现设备之外可用于路径追踪的 GPU；同一物理设备只保留后端最优的一份。
+///
+/// 会在阻塞线程上枚举所有适配器，因此只应由世界任务在初始化时调用。
+fn compute_adapters(
+    instance: &Instance,
+    presenting: &wgpu::AdapterInfo,
+    handle: &Handle,
+) -> Vec<(String, wgpu::Adapter)> {
+    let enumerated = handle.block_on(instance.enumerate_adapters(Backends::all()));
+    let mut groups: Vec<((u32, u32), Vec<wgpu::Adapter>)> = Vec::new();
+    for candidate in enumerated {
+        let info = candidate.get_info();
+        // 同一物理设备的 OpenGL 副本无法承担计算，直接忽略。
+        if !same_adapter(&info, presenting) && info.backend == Backend::Gl {
+            continue;
+        }
+        let key = (info.vendor, info.device);
+        match groups.iter_mut().find(|(group_key, _)| *group_key == key) {
+            Some((_, members)) => members.push(candidate),
+            None => groups.push((key, vec![candidate])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(_, candidates)| {
+            let chosen = candidates
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, candidate)| backend_rank(candidate.get_info().backend))
+                .map(|(position, _)| position)
+                .unwrap_or(0);
+            let info = candidates[chosen].get_info();
+            if same_adapter(&info, presenting) {
+                return None;
+            }
+            if !matches!(
+                info.backend,
+                Backend::Vulkan | Backend::Metal | Backend::Dx12
+            ) {
+                log::warn!("适配器 {} 后端不支持计算，暂不参与计算", info.name);
+                return None;
+            }
+            let mut candidates = candidates;
+            Some((info.name, candidates.swap_remove(chosen)))
+        })
+        .collect()
+}
+
+/// 两个适配器信息是否描述同一块 GPU 的同一后端。
+pub(crate) fn same_adapter(left: &wgpu::AdapterInfo, right: &wgpu::AdapterInfo) -> bool {
+    left.backend == right.backend && left.device == right.device && left.name == right.name
+}
+
 /// 为一块参与采样的显卡创建计算设备；不满足路径追踪资源限制时返回 `None`。
-fn create_worker_device(adapter: &wgpu::Adapter) -> Option<(Device, Queue)> {
+fn create_worker_device(adapter: &wgpu::Adapter, handle: &Handle) -> Option<(Device, Queue)> {
     let adapter_limits = adapter.limits();
     if adapter_limits.max_storage_buffers_per_shader_stage < 12 {
         return None;
@@ -689,13 +838,14 @@ fn create_worker_device(adapter: &wgpu::Adapter) -> Option<(Device, Queue)> {
         max_buffer_size: adapter_limits.max_buffer_size,
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&DeviceDescriptor {
-        label: Some("cbl worker"),
-        required_features: timestamp_features(adapter),
-        required_limits: limits,
-        ..Default::default()
-    }))
-    .ok()
+    handle
+        .block_on(adapter.request_device(&DeviceDescriptor {
+            label: Some("cbl worker"),
+            required_features: timestamp_features(adapter),
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .ok()
 }
 
 #[cfg(test)]

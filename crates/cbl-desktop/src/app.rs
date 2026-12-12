@@ -21,6 +21,10 @@
 //!
 //! 界面在后台阻塞任务里取下一张表面纹理：取图会等到垂直同步，事件循环本身不等待；
 //! 取到后重绘一次，只取世界任务最近发布完成的一整帧。
+//!
+//! 呈现 GPU 的实例、适配器与设备在创建事件循环之前就交给阻塞任务准备，与事件循环和窗口
+//! 创建并行；GUI 的字体系统同样在后台构建。窗口与呈现层就绪后立即出帧，GUI 就绪前的帧把
+//! 整个窗口作为视口。
 
 use std::{
     collections::BTreeSet,
@@ -33,6 +37,7 @@ use cbl_path_tracer::{
     MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS, MIN_SAMPLES,
     PathTracingSettings,
 };
+use cbl_uifw::Painter;
 use tokio::{
     runtime::{Builder, Runtime},
     sync::mpsc::UnboundedSender,
@@ -62,7 +67,7 @@ use crate::{
     },
     gui_state::{GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
     profile::{self, profile_scope, profile_span},
-    renderer::{Presenter, UserEvent, Viewport},
+    renderer::{GpuPrewarm, Presenter, UserEvent, Viewport},
     selection::{Selection, pick_entity},
     world::{
         EntityId, MeshModel, Model, MovementDirection, NormalSource, Reflection, ReflectionSource,
@@ -98,10 +103,10 @@ struct GuiStateWriter {
 }
 
 impl GuiStateWriter {
-    fn spawn(runtime: &Runtime, store: GuiStateStore) -> Self {
+    fn spawn(handle: &tokio::runtime::Handle, store: GuiStateStore) -> Self {
         let (requests, mut receiver) =
             tokio::sync::mpsc::unbounded_channel::<(GuiState, Vec<GuiStateSection>)>();
-        let task = runtime.spawn(async move {
+        let task = handle.spawn(async move {
             while let Some((state, sections)) = receiver.recv().await {
                 let store = store.clone();
                 let record = move || store.save_sections(&state, &sections);
@@ -116,10 +121,10 @@ impl GuiStateWriter {
     }
 
     /// 等已投递的写入全部完成；调用前必须先丢弃 `Self::requests`。
-    fn finish(self, runtime: &Runtime) {
+    fn finish(self, handle: &tokio::runtime::Handle) {
         let Self { requests, task } = self;
         drop(requests);
-        let _ = runtime.block_on(task);
+        let _ = handle.block_on(task);
     }
 }
 
@@ -189,7 +194,10 @@ pub struct App {
     /// 最近一次提交给世界的覆盖层线段，用于避免相机静止时重复发送。
     sent_guides: Option<Vec<GuideSegment>>,
     world_commands: Option<UnboundedSender<WorldCommand>>,
-    world_runtime: Option<Runtime>,
+    /// 整个程序共用的 tokio runtime：世界任务、后台阻塞工作与事件循环派发的任务都在它上面运行。
+    runtime: Runtime,
+    /// 窗口就绪前在后台线程预热的呈现资源；`resumed` 里取出等待。
+    gpu_prewarm: Option<std::sync::mpsc::Receiver<Option<GpuPrewarm>>>,
     world_task: Option<JoinHandle<()>>,
     /// 后台取图任务是否正在进行。
     acquiring_surface: bool,
@@ -230,6 +238,11 @@ pub struct App {
 }
 
 impl App {
+    /// 全局 tokio runtime 的句柄；任何时机都可以用它派发任务。
+    fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
+    }
+
     /// 窗口创建参数：有保存的几何时恢复位置与大小，否则使用初始尺寸。
     ///
     /// 窗口背景透明，只有外壳内容与调整区阴影是不透明或半透明的；平台不支持通过参数设置
@@ -251,7 +264,14 @@ impl App {
     }
 
     /// 创建应用；`event_loop_proxy` 把后台取图任务的结果送回事件循环。
-    pub fn new(event_loop_proxy: EventLoopProxy<UserEvent>) -> Self {
+    ///
+    /// `runtime` 与 `gpu_prewarm` 由 [`start_runtime_and_prewarm`] 提前准备好，让呈现 GPU 的
+    /// 初始化与事件循环、窗口创建并行。
+    pub fn new(
+        event_loop_proxy: EventLoopProxy<UserEvent>,
+        runtime: Runtime,
+        gpu_prewarm: std::sync::mpsc::Receiver<Option<GpuPrewarm>>,
+    ) -> Self {
         let (gui_state_store, gui_state) = match GuiStateStore::open_default() {
             Ok(store) => {
                 let state = match store.load() {
@@ -317,7 +337,8 @@ impl App {
             edit_mode: EditMode::default(),
             sent_guides: None,
             world_commands: None,
-            world_runtime: None,
+            runtime,
+            gpu_prewarm: Some(gpu_prewarm),
             world_task: None,
             acquiring_surface: false,
             acquired_surface: None,
@@ -350,6 +371,25 @@ impl App {
             event_loop_proxy: Some(event_loop_proxy),
         }
     }
+}
+
+/// 创建全局 tokio runtime，并立即在阻塞任务里预热呈现 GPU。
+///
+/// 预热不接触窗口，放在创建事件循环之前即可覆盖其后的窗口初始化时间。
+pub(crate) fn start_runtime_and_prewarm() -> (Runtime, std::sync::mpsc::Receiver<Option<GpuPrewarm>>)
+{
+    let runtime = profile_scope!("runtime.init", {
+        Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("无法创建 Tokio runtime")
+    });
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = runtime.handle().clone();
+    runtime.spawn_blocking(move || {
+        let _ = sender.send(GpuPrewarm::create(&handle));
+    });
+    (runtime, receiver)
 }
 
 /// 首启场景里的根实体；父子关系由 [`pending_entities`] 在父实体出现后补上。
@@ -423,78 +463,78 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let window = Arc::new(
-            event_loop
-                .create_window(self.window_attributes())
-                .expect("无法创建窗口"),
-        );
+        let window = profile_scope!("app.create_window", {
+            Arc::new(
+                event_loop
+                    .create_window(self.window_attributes())
+                    .expect("无法创建窗口"),
+            )
+        });
         let size = window.inner_size();
-        let mut gui = GuiLayer::with_scale_factor(size.width, size.height, window.scale_factor());
-        gui.set_menu_open(
-            GuiMenu::Camera,
-            self.gui_state.interface.camera_settings_menu.open,
-        );
-        let viewport = gui.viewport_physical();
-        {
-            let mut view = self.view.write().unwrap();
-            view.camera.resize(viewport[2], viewport[3]);
-            if let Err(error) = view.camera.restore_gui_settings(&self.gui_state.camera) {
-                log::error!("无法恢复摄像机设置，使用默认值：{error}");
-                self.gui_state.camera = Default::default();
-            }
-            view.width = viewport[2];
-            view.height = viewport[3];
+        let scale_factor = window.scale_factor();
+        let handle = self.runtime_handle();
+        self.gui_state_writer = profile_scope!("app.gui_state_writer", {
+            self.gui_state_store
+                .clone()
+                .map(|store| GuiStateWriter::spawn(&handle, store))
+        });
+        // 字体系统要查询字体配置并解析字体文件，放到阻塞线程构建；GUI 就绪前先用全窗口视口出帧。
+        if let Some(proxy) = self.event_loop_proxy.clone() {
+            handle.spawn_blocking(move || {
+                profile_scope!("app.painter_init");
+                let painter = Painter::new(size.width, size.height, scale_factor);
+                let _ = proxy.send_event(UserEvent::GuiReady(Box::new(painter)));
+            });
+        } else {
+            let gui = profile_scope!("app.gui_init", {
+                let mut gui = GuiLayer::with_scale_factor(size.width, size.height, scale_factor);
+                gui.set_menu_open(
+                    GuiMenu::Camera,
+                    self.gui_state.interface.camera_settings_menu.open,
+                );
+                gui
+            });
+            self.gui = Some(gui);
         }
-        self.gui = Some(gui);
-        let (presenter, backend, adapters) = profile_scope!("renderer.init", {
-            Presenter::new(window.clone(), self.latest_frame.clone())
+        let prewarm = profile_scope!("app.gpu_prewarm_wait", {
+            self.gpu_prewarm
+                .take()
+                .and_then(|receiver| receiver.recv().ok().flatten())
+        });
+        let (presenter, gpu) = profile_scope!("renderer.init", {
+            Presenter::new(window.clone(), self.latest_frame.clone(), prewarm, &handle)
         });
         self.presenter = Some(presenter);
         self.apply_viewport();
-        let gpu_workers: Vec<_> = adapters
-            .iter()
-            .filter_map(|entry| {
-                entry.device.as_ref().map(|(device, queue)| {
-                    (
-                        entry.id.clone(),
-                        device.clone(),
-                        queue.clone(),
-                        entry.presenting,
-                    )
-                })
-            })
-            .collect();
+        self.restore_view_settings();
 
-        let (world_commands, world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
-        self.world_commands = Some(world_commands);
-        let runtime = profile_scope!("world_runtime.init", {
-            Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("无法创建世界 Tokio runtime")
+        let (world_commands, world_command_receiver) = profile_scope!("app.world_channel", {
+            tokio::sync::mpsc::unbounded_channel()
         });
-        self.gui_state_writer = self
-            .gui_state_store
-            .clone()
-            .map(|store| GuiStateWriter::spawn(&runtime, store));
-        let world_task = spawn_world_task(
-            &runtime,
-            WorldTaskSetup {
-                backend,
-                gpu_workers,
-                view: self.view.clone(),
-                scene: self.scene.clone(),
-                settings: self.settings.clone(),
-                present_interval: self.present_interval.clone(),
-                latest_frame: self.latest_frame.clone(),
-                initial_commands: initial_world_commands().to_vec(),
-            },
-            world_command_receiver,
-        );
-        self.pending_entities = pending_entities();
-        self.world_runtime = Some(runtime);
-        self.world_task = Some(world_task);
-        self.window = Some(window);
+        self.world_commands = Some(world_commands);
+        let initial_commands = profile_scope!("app.initial_commands", {
+            initial_world_commands().to_vec()
+        });
+        let world_task = profile_scope!("app.spawn_world_task", {
+            spawn_world_task(
+                &handle,
+                WorldTaskSetup {
+                    gpu,
+                    view: self.view.clone(),
+                    scene: self.scene.clone(),
+                    settings: self.settings.clone(),
+                    present_interval: self.present_interval.clone(),
+                    latest_frame: self.latest_frame.clone(),
+                    initial_commands,
+                },
+                world_command_receiver,
+            )
+        });
+        self.pending_entities = profile_scope!("app.pending_entities", { pending_entities() });
+        profile_scope!("app.install", {
+            self.world_task = Some(world_task);
+            self.window = Some(window);
+        });
         self.update_present_interval();
         self.request_surface_frame();
     }
@@ -502,6 +542,30 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         profile_scope!("user_event");
         match event {
+            UserEvent::GuiReady(painter) => {
+                profile_scope!("app.gui_ready");
+                if self.gui.is_some() {
+                    return;
+                }
+                let gui = profile_scope!("app.gui_build", {
+                    let mut gui = GuiLayer::with_painter(*painter);
+                    if let Some(window) = &self.window {
+                        gui.set_scale_factor(window.scale_factor());
+                        let size = window.inner_size();
+                        gui.resize(size.width, size.height);
+                    }
+                    gui.set_menu_open(
+                        GuiMenu::Camera,
+                        self.gui_state.interface.camera_settings_menu.open,
+                    );
+                    gui
+                });
+                self.gui = Some(gui);
+                self.apply_viewport();
+                // 视口高度变了，按保存的 FOV 重新换算像素基准倍率。
+                self.restore_view_settings();
+                self.request_redraw();
+            }
             UserEvent::SurfaceFrame(frame) => {
                 profile::message(match &frame {
                     CurrentSurfaceTexture::Success(_) => "surface: acquired",
@@ -1411,21 +1475,19 @@ impl App {
         self.request_redraw();
     }
 
-    /// 通知世界任务停止并等待其结束，随后丢弃 runtime。
+    /// 通知世界任务停止并等待其结束；runtime 随 [`App`] 析构。
     fn shutdown_world(&mut self) {
         profile_scope!("app.shutdown_world");
         if let Some(sender) = self.world_commands.take() {
             let _ = sender.send(WorldCommand::Stop);
         }
-        let Some(runtime) = self.world_runtime.take() else {
-            return;
-        };
+        let handle = self.runtime_handle();
         if let Some(task) = self.world_task.take() {
-            let _ = runtime.block_on(task);
+            let _ = handle.block_on(task);
         }
         // 等最后一次 GUI 状态写入落盘，否则进程退出会把投递出去的快照丢掉。
         if let Some(writer) = self.gui_state_writer.take() {
-            writer.finish(&runtime);
+            writer.finish(&handle);
         }
     }
 
@@ -1798,27 +1860,55 @@ impl App {
     }
 
     /// 世界只按视口尺寸渲染；呈现层把画面画进视口，GUI 占据其余区域。
+    ///
+    /// GUI 尚未构建时整个世界窗口都作为视口，先让路径追踪按全窗口尺寸开始出帧。
     fn apply_viewport(&mut self) {
         profile_scope!("app.apply_viewport");
-        let Some(gui) = self.gui.as_ref() else {
-            return;
+        let (content, viewport) = match self.gui.as_ref() {
+            Some(gui) => (gui.content_physical(), {
+                let [x, y, width, height] = gui.viewport_physical();
+                Viewport {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            }),
+            None => {
+                let Some(presenter) = self.presenter.as_ref() else {
+                    return;
+                };
+                let (width, height) = presenter.window_size();
+                (
+                    [0, 0, width, height],
+                    Viewport {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                )
+            }
         };
-        let [x, y, width, height] = gui.viewport_physical();
-        let content = gui.content_physical();
         {
             let mut view = self.view.write().unwrap();
-            view.camera.resize(width, height);
-            view.width = width;
-            view.height = height;
+            view.camera.resize(viewport.width, viewport.height);
+            view.width = viewport.width;
+            view.height = viewport.height;
         }
         if let Some(presenter) = &mut self.presenter {
-            presenter.set_viewport(Viewport {
-                x,
-                y,
-                width,
-                height,
-            });
+            presenter.set_viewport(viewport);
             presenter.set_content(content);
+        }
+    }
+
+    /// 按保存的设置恢复摄像机 FOV 与滚轮步长；要在视口尺寸确定之后调用。
+    fn restore_view_settings(&mut self) {
+        profile_scope!("app.restore_view");
+        let mut view = self.view.write().unwrap();
+        if let Err(error) = view.camera.restore_gui_settings(&self.gui_state.camera) {
+            log::error!("无法恢复摄像机设置，使用默认值：{error}");
+            self.gui_state.camera = Default::default();
         }
     }
 
@@ -2000,15 +2090,12 @@ impl App {
         let Some(proxy) = self.event_loop_proxy.clone() else {
             return;
         };
-        let Some(runtime) = self.world_runtime.as_ref().map(Runtime::handle) else {
-            return;
-        };
         let Some(presenter) = self.presenter.as_ref() else {
             return;
         };
         let surface = presenter.surface();
         self.acquiring_surface = true;
-        runtime.spawn_blocking(move || {
+        self.runtime.spawn_blocking(move || {
             profile_scope!("surface.acquire");
             let frame = surface.get_current_texture();
             let _ = proxy.send_event(UserEvent::SurfaceFrame(frame));
@@ -2309,6 +2396,19 @@ mod tests {
         DEFAULT_SAMPLES,
     };
 
+    /// 阻塞任务可以借 runtime 句柄驱动 future；GPU 预热依赖这一点。
+    #[test]
+    fn blocking_tasks_can_drive_futures_with_the_runtime_handle() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        let handle = runtime.handle().clone();
+        let value = runtime.block_on(runtime.spawn_blocking(move || handle.block_on(async { 7 })));
+        assert_eq!(value.expect("阻塞任务"), 7);
+    }
+
     /// 后台写入器按投递顺序落盘，并且 `finish` 会把已投递的快照全部写完。
     #[test]
     fn gui_state_writer_flushes_every_queued_snapshot() {
@@ -2323,7 +2423,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("测试 runtime");
-        let writer = GuiStateWriter::spawn(&runtime, store.clone());
+        let writer = GuiStateWriter::spawn(runtime.handle(), store.clone());
         let mut state = GuiState::default();
         state.path_tracing.samples = 7;
         writer
@@ -2335,7 +2435,7 @@ mod tests {
             .requests
             .send((state, vec![GuiStateSection::PathTracing]))
             .expect("投递第二次保存");
-        writer.finish(&runtime);
+        writer.finish(runtime.handle());
 
         let stored: PathTracingGuiState = store
             .load_section(GuiStateSection::PathTracing)
@@ -2478,7 +2578,11 @@ mod tests {
             edit_mode: EditMode::default(),
             sent_guides: None,
             world_commands: Some(world_commands),
-            world_runtime: None,
+            runtime: Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("测试 runtime"),
+            gpu_prewarm: None,
             world_task: None,
             acquiring_surface: false,
             acquired_surface: None,

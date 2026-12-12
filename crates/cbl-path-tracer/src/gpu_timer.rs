@@ -36,6 +36,18 @@ pub struct GpuProfiler {
 }
 
 impl GpuProfiler {
+    /// 空操作实例；用于后台线程还在创建真正的计时器、但绘制已经开始的阶段。
+    pub fn disabled() -> Self {
+        #[cfg(feature = "profile")]
+        {
+            Self { inner: None }
+        }
+        #[cfg(not(feature = "profile"))]
+        {
+            Self {}
+        }
+    }
+
     /// `labels` 是每个测量区间在 Tracy 中显示的 GPU zone 名称，区间数量超过 16 时不启用；
     /// `context_name` 是该 GPU 上下文在 Tracy 中的名称。
     ///

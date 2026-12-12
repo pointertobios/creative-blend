@@ -16,12 +16,12 @@ use cbl_path_tracer::{
 };
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
-use tokio::{runtime::Runtime, sync::mpsc::UnboundedReceiver, task::JoinHandle};
-use wgpu::{Backend, Device, Queue};
+use tokio::{runtime::Handle, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
 use crate::{
     camera::Camera,
-    profile::{profile_scope, profile_span},
+    profile::{profile_scope, profile_span, register_task_row},
+    renderer::{ComputeGpu, PresentedGpu},
 };
 #[cfg(test)]
 use model::EnvelopeModel;
@@ -538,9 +538,8 @@ const BUSY_SLEEP: Duration = Duration::from_millis(1);
 
 /// 启动后台世界任务所需的共享资源与初始命令。
 pub(crate) struct WorldTaskSetup {
-    pub backend: Backend,
-    /// 所有 GPU 计算设备及是否负责呈现。
-    pub gpu_workers: Vec<(String, Arc<Device>, Arc<Queue>, bool)>,
+    /// 呈现层建好的 GPU 资源；其余参与采样的 GPU 由世界任务自行枚举并创建设备。
+    pub gpu: PresentedGpu,
     pub view: SharedView,
     /// 发布给业务层的场景快照。
     pub scene: SharedScene,
@@ -553,20 +552,20 @@ pub(crate) struct WorldTaskSetup {
 
 /// 在 tokio runtime 上启动世界主循环，返回其任务句柄。
 pub(crate) fn spawn_world_task(
-    runtime: &Runtime,
+    handle: &Handle,
     setup: WorldTaskSetup,
     commands: UnboundedReceiver<WorldCommand>,
 ) -> JoinHandle<()> {
-    runtime.spawn(world_loop(setup, commands))
+    handle.spawn(world_loop(setup, commands))
 }
 
 /// 世界主循环：每个 tick 把路径追踪交给 `spawn_blocking`，等待期间处理命令并推进相机。
 /// 追踪器还有块没提交完（等 GPU 完成回调）时返回 `Busy`，循环短暂休眠后重试；提交完成由
 /// 设备回调通知，不阻塞等待 GPU。呈现节奏由界面自己决定，这里只管发布完成的帧。
 async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<WorldCommand>) {
+    let _task_row = register_task_row("world");
     let WorldTaskSetup {
-        backend,
-        gpu_workers,
+        gpu,
         view,
         scene,
         settings,
@@ -582,7 +581,32 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             return;
         }
     }
-    let tracer = Arc::new(Mutex::new(PathTracer::new(backend, gpu_workers)));
+    let tracer = tokio::task::spawn_blocking(move || {
+        profile_scope!("world.gpu_workers_init");
+        let PresentedGpu {
+            backend,
+            info,
+            device,
+            queue,
+            compute,
+        } = gpu;
+        let mut gpu_workers = vec![(info.name.clone(), device, queue, true)];
+        for ComputeGpu {
+            name,
+            device,
+            queue,
+        } in compute.recv().unwrap_or_default()
+        {
+            gpu_workers.push((name, Arc::new(device), Arc::new(queue), false));
+        }
+        for (name, _, _, presenting) in &gpu_workers {
+            crate::profile::message(format!("adapter {name} (presenting: {presenting})"));
+        }
+        PathTracer::new(backend, gpu_workers)
+    })
+    .await
+    .expect("路径追踪器初始化任务失败");
+    let tracer = Arc::new(Mutex::new(tracer));
     let mut last_tick = Instant::now();
 
     loop {

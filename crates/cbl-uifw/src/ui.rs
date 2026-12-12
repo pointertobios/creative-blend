@@ -37,13 +37,19 @@ impl Ui {
     }
 
     pub fn with_scale_factor(width: u32, height: u32, scale_factor: f64) -> Self {
+        Self::with_painter(Painter::new(width, height, scale_factor))
+    }
+
+    /// 用已构建的画笔创建界面；尺寸与缩放因子取自画笔。
+    pub fn with_painter(painter: Painter) -> Self {
+        let [width, height] = painter.physical_size();
         Self {
             width,
             height,
-            scale_factor,
+            scale_factor: painter.scale_factor(),
             enabled: true,
             tree: Tree::new(),
-            painter: Painter::new(width, height, scale_factor),
+            painter,
         }
     }
 

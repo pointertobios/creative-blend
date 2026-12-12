@@ -17,7 +17,9 @@ use cosmic_text::{
 };
 use wgpu::vertex_attr_array;
 
-use crate::font::system_font_family;
+use crate::font::{
+    desktop_font_family, new_font_system, system_font_family as candidate_font_family,
+};
 use crate::geometry::Rect;
 use crate::profile::profile_scope;
 
@@ -136,8 +138,11 @@ impl Painter {
             scale_factor.is_finite() && scale_factor > 0.0,
             "缩放因子必须是正有限数"
         );
-        let font_system = FontSystem::new();
-        let system_font_family = system_font_family(&font_system);
+        let desktop_family = profile_scope!("painter.font_family", { desktop_font_family() });
+        let font_system = profile_scope!("painter.font_system", {
+            new_font_system(desktop_family.as_deref())
+        });
+        let system_font_family = desktop_family.or_else(|| candidate_font_family(&font_system));
         let mut painter = Self {
             physical_size: [width, height],
             scale_factor,
@@ -152,6 +157,16 @@ impl Painter {
         };
         painter.update_clip();
         painter
+    }
+
+    /// 物理像素尺寸。
+    pub fn physical_size(&self) -> [u32; 2] {
+        self.physical_size
+    }
+
+    /// 逻辑像素到物理像素的缩放因子。
+    pub fn scale_factor(&self) -> f64 {
+        self.scale_factor
     }
 
     pub fn set_viewport(&mut self, width: u32, height: u32, scale_factor: f64) {

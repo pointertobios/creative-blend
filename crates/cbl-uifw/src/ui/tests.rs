@@ -60,3 +60,11 @@ fn disabled_ui_keeps_drawing_with_reduced_alpha() {
     paint(&mut ui);
     assert_eq!(ui.vertices()[0].color[3], 1.0);
 }
+
+#[test]
+fn painter_constructed_ui_adopts_the_painter_viewport_and_scale() {
+    let ui = Ui::with_painter(Painter::new(640, 480, 1.5));
+
+    assert_eq!([ui.width, ui.height], [640, 480]);
+    assert_eq!(ui.scale_factor(), 1.5);
+}
