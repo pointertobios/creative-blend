@@ -1,4 +1,4 @@
-//! 持久化的 GUI 设置及其按语义分区的文件存储。
+//! 持久化的应用状态及其按语义分区的文件存储。
 
 use std::{
     env, fs,
@@ -18,7 +18,7 @@ use cbl_path_tracer::{
 const SECTION_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// GUI 持久化设置的层级根节点；运行期焦点、输入状态和摄像机位姿不持久化。
+/// 持久化应用状态的层级根节点；运行期焦点、输入状态和摄像机位姿不持久化。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiState {
@@ -26,6 +26,8 @@ pub struct GuiState {
     pub camera: CameraGuiState,
     pub interface: InterfaceGuiState,
     pub path_tracing: PathTracingGuiState,
+    /// 上次启动标定出的多卡行分工，不属于用户设置。
+    pub gpu_balance: Option<GpuBalanceState>,
 }
 
 /// 窗口的位置与大小（物理像素）；位置是窗口左上角在桌面坐标系中的坐标。
@@ -102,6 +104,16 @@ pub struct InterfaceGuiState {
     pub camera_settings_menu: CameraSettingsMenuState,
 }
 
+/// 上次启动标定出的多卡行分工。
+///
+/// 设备名用来判断记忆值是否仍适用于当前设备组合；顺序与份额对应，呈现设备排在最前。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GpuBalanceState {
+    pub devices: Vec<String>,
+    /// 第一台设备承担的行份额。
+    pub share: f32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraSettingsMenuState {
@@ -115,6 +127,7 @@ pub enum GuiStateSection {
     CameraBuild,
     CameraSettingsMenu,
     PathTracing,
+    GpuBalance,
 }
 
 #[derive(Clone)]
@@ -159,6 +172,7 @@ impl GuiStateStore {
                 camera_settings_menu: self.load_section(GuiStateSection::CameraSettingsMenu)?,
             },
             path_tracing: self.load_section(GuiStateSection::PathTracing)?,
+            gpu_balance: self.load_section(GuiStateSection::GpuBalance)?,
         })
     }
 
@@ -183,6 +197,9 @@ impl GuiStateStore {
                 }
                 GuiStateSection::PathTracing => {
                     self.save_section(*section, &state.path_tracing)?;
+                }
+                GuiStateSection::GpuBalance => {
+                    self.save_section(*section, &state.gpu_balance)?;
                 }
             }
         }
@@ -233,6 +250,7 @@ impl GuiStateStore {
             GuiStateSection::CameraBuild => Path::new("camera/build.json"),
             GuiStateSection::CameraSettingsMenu => Path::new("interface/camera_settings_menu.json"),
             GuiStateSection::PathTracing => Path::new("path_tracing/settings.json"),
+            GuiStateSection::GpuBalance => Path::new("path_tracing/gpu_balance.json"),
         };
         self.root.join(relative)
     }
@@ -315,6 +333,10 @@ mod tests {
         state.path_tracing.history_cap = 512;
         state.path_tracing.converge_blend_start = 640;
         state.path_tracing.converge_blend_span = 128;
+        state.gpu_balance = Some(GpuBalanceState {
+            devices: vec!["Present".to_owned(), "Compute".to_owned()],
+            share: 0.62,
+        });
 
         store
             .save_sections(&state, &[GuiStateSection::CameraBuild])
@@ -333,6 +355,7 @@ mod tests {
         );
         assert!(!loaded.interface.camera_settings_menu.open);
         assert_eq!(loaded.path_tracing, PathTracingGuiState::default());
+        assert_eq!(loaded.gpu_balance, None, "行分工分区尚未保存");
         assert_eq!(loaded.window, None, "窗口几何分区尚未保存");
 
         store
@@ -343,6 +366,7 @@ mod tests {
                     GuiStateSection::CameraLens,
                     GuiStateSection::CameraSettingsMenu,
                     GuiStateSection::PathTracing,
+                    GuiStateSection::GpuBalance,
                 ],
             )
             .unwrap();
@@ -358,6 +382,12 @@ mod tests {
                 .load_section::<PathTracingGuiState>(GuiStateSection::PathTracing)
                 .unwrap(),
             state.path_tracing
+        );
+        assert_eq!(
+            store
+                .load_section::<Option<GpuBalanceState>>(GuiStateSection::GpuBalance)
+                .unwrap(),
+            state.gpu_balance
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();

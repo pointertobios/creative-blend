@@ -6,7 +6,8 @@
 //! - Play 模式滚轮：调整垂直视场角。
 //! - 菜单栏摄像机菜单：调整 Build 滚轮位移与 FOVb。
 //! - 菜单栏路径追踪菜单：滚轮依次调整反射次数、每像素采样次数、历史样本上限、交叉淡入起点与跨度。
-//! - 视口像素行在各显卡间的分工由路径追踪器按实测吞吐自动平衡，界面不提供手动调整。
+//! - 视口像素行在各显卡间的分工由路径追踪器按实测吞吐自动平衡，并记住上次标定的比例；
+//!   界面不提供手动调整。
 //! - Play 模式禁用整个 GUI：界面继续绘制但统一降低不透明度，且不接收指针与键盘输入；Esc 退出。
 //! - 世界画在视口中：顶部是菜单栏与工具栏，底部是状态栏，左右是可通过手柄拖拽调整宽度的侧栏。
 //! - 工具栏中间的编辑模式复选组切换叠加层：普通显示轮廓，顶点显示完整网格线，
@@ -28,7 +29,7 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -65,7 +66,7 @@ use crate::{
         EntityTreeRow, GuiInputEvent, GuiLayer, GuiMenu, MenuEvent, SidebarSide,
         WINDOW_RESIZE_BORDER, WindowControl, WindowControlState,
     },
-    gui_state::{GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
+    gui_state::{GpuBalanceState, GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
     profile::{self, profile_scope, profile_span},
     renderer::{GpuPrewarm, Presenter, UserEvent, Viewport},
     selection::{Selection, pick_entity},
@@ -224,6 +225,8 @@ pub struct App {
     converge_blend_start_wheel: f32,
     converge_blend_span: u32,
     converge_blend_span_wheel: f32,
+    /// 世界任务标定完成后写回的行分工，由事件循环负责记住。
+    gpu_balance_result: Arc<Mutex<Option<GpuBalanceState>>>,
     gui_state: GuiState,
     gui_state_store: Option<GuiStateStore>,
     /// 后台写入器；`fsync` 不能占用事件循环线程。
@@ -361,6 +364,7 @@ impl App {
             converge_blend_start_wheel: 0.0,
             converge_blend_span,
             converge_blend_span_wheel: 0.0,
+            gpu_balance_result: Arc::new(Mutex::new(None)),
             gui_state,
             gui_state_store,
             gui_state_writer: None,
@@ -526,6 +530,8 @@ impl ApplicationHandler<UserEvent> for App {
                     present_interval: self.present_interval.clone(),
                     latest_frame: self.latest_frame.clone(),
                     initial_commands,
+                    remembered_balance: self.gui_state.gpu_balance.clone(),
+                    balance_result: self.gpu_balance_result.clone(),
                 },
                 world_command_receiver,
             )
@@ -1161,6 +1167,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         profile_scope!("about_to_wait");
+        self.adopt_gpu_balance_result();
         let now = Instant::now();
         let mut wake_at: Option<Instant> = None;
         if let Some(retry_at) = self.surface_retry_at {
@@ -1491,6 +1498,18 @@ impl App {
         }
     }
 
+    /// 收下世界任务标定出的行分工；只有结果变化时才标记分区待保存。
+    fn adopt_gpu_balance_result(&mut self) {
+        let Some(result) = self.gpu_balance_result.lock().unwrap().take() else {
+            return;
+        };
+        if self.gui_state.gpu_balance.as_ref() == Some(&result) {
+            return;
+        }
+        self.gui_state.gpu_balance = Some(result);
+        self.mark_gui_state_dirty(GuiStateSection::GpuBalance);
+    }
+
     fn mark_gui_state_dirty(&mut self, section: GuiStateSection) {
         if self.gui_state_store.is_none() {
             return;
@@ -1707,6 +1726,7 @@ impl App {
     /// 事件循环只做快照与投递，落盘（含 `fsync`）在写入器的阻塞任务里按顺序完成。
     fn save_gui_state(&mut self, force: bool) -> bool {
         profile_scope!("app.save_gui_state");
+        self.adopt_gpu_balance_result();
         let sections: Vec<GuiStateSection> = if force {
             vec![
                 GuiStateSection::Window,
@@ -1714,6 +1734,7 @@ impl App {
                 GuiStateSection::CameraBuild,
                 GuiStateSection::CameraSettingsMenu,
                 GuiStateSection::PathTracing,
+                GuiStateSection::GpuBalance,
             ]
         } else {
             self.dirty_gui_state_sections.iter().copied().collect()
@@ -2444,6 +2465,24 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// 标定结果只收一次，并立即进入待持久化状态。
+    #[test]
+    fn calibration_result_is_remembered_once() {
+        let mut app = test_app(None);
+        let result = GpuBalanceState {
+            devices: vec!["present".to_owned(), "compute".to_owned()],
+            share: 0.62,
+        };
+        *app.gpu_balance_result.lock().unwrap() = Some(result.clone());
+
+        app.adopt_gpu_balance_result();
+        assert_eq!(app.gui_state.gpu_balance, Some(result));
+        assert!(app.gpu_balance_result.lock().unwrap().is_none());
+
+        app.adopt_gpu_balance_result();
+        assert_eq!(app.gui_state.gpu_balance.as_ref().unwrap().share, 0.62);
+    }
+
     #[test]
     fn play_mode_sends_no_guide_segments() {
         let (world_commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -2607,6 +2646,7 @@ mod tests {
             converge_blend_start_wheel: 0.0,
             converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
             converge_blend_span_wheel: 0.0,
+            gpu_balance_result: Arc::new(Mutex::new(None)),
             gui_state: GuiState::default(),
             gui_state_store: None,
             gui_state_writer: None,

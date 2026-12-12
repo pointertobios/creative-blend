@@ -8,25 +8,35 @@
 //! 帧时间关于份额是单峰的（两支分别随各自承担的行数线性增长，取最大值），所以二分能收敛。
 //! 每次换份额都会让历史累积失效，因此试探都集中在启动阶段与一次复核里，之后固定不动。
 //!
+//! 标定得出的份额会被记住，下次启动直接沿着它做小范围试探。两块设备的算力比例很少在两次
+//! 启动之间大变，全范围从头扫一遍不但要换好几次分工，极差的试探点还会把帧时间拉到原来的
+//! 好几倍，连带拖慢整个系统；记忆值缺失或设备组合变化时才退回全范围试探。
+//!
 //! 只有两块计算设备时才有这一个自由度；更多设备目前按均分处理。
 
 use std::{ops::Range, time::Duration};
 
-/// 起手试探的份额（第一台设备的占比）与启动时的均分一致。
+/// 没有记忆值时起手试探的份额（第一台设备的占比），与启动时的均分一致。
 ///
 /// 起手点不取 0.3/0.7 这类极端值：两块设备差距大时，极差点会把帧时间拉到原来的十几倍，
 /// 白白卡住好几秒。真正的极值靠二分时的外推在有必要时才去探。
 const PROBES: [f32; 3] = [0.5, 0.35, 0.65];
-/// 起手试探之后还能二分几次。
+/// 有记忆值时在它两侧试探的偏移量。
+const SEEDED_OFFSET: f32 = 0.1;
+/// 没有记忆值时，起手试探之后还能二分几次。
 const REFINEMENTS: u32 = 3;
+/// 有记忆值时试探范围已经很小，只需一次细分。
+const SEEDED_REFINEMENTS: u32 = 1;
 /// 新的试探点离已测点这么近时收手：再细分也分辨不出差别。
 const TOLERANCE: f32 = 0.03;
 /// 启动后先跑多少帧再开始采样：时钟爬升、缓冲创建与缓存预热都在这段时间里发生。
 const WARMUP_FRAMES: u32 = 12;
 /// 落定后隔多少帧做复核：启动时的视角未必是用户实际在看的那个。
 const VERIFY_DELAY: u32 = 200;
-/// 复核时在当前最优点两侧试探的偏移量。
+/// 没有记忆值时，复核在当前最优点两侧试探的偏移量。
 const VERIFY_OFFSET: f32 = 0.15;
+/// 有记忆值时，复核偏移量与启动试探的局部步长一致。
+const SEEDED_VERIFY_OFFSET: f32 = 0.05;
 /// 改过份额后先丢掉多少帧：历史累积重置后的头几帧不代表新分工的稳态。
 const SETTLE_FRAMES: u32 = 4;
 /// 每个试探点采样多少帧的帧间隔。
@@ -71,8 +81,16 @@ enum Stage {
 
 /// 行分工标定的状态机：喂入每帧的间隔与"相机是否移动"，输出下一步动作。
 pub(crate) struct Calibration {
+    /// 参与标定的计算设备数量。
+    devices: usize,
     /// 当前生效的份额。
     share: f32,
+    /// 启动阶段的试探点，按顺序试。
+    probes: [f32; 3],
+    /// 起手试探之后允许的二分次数。
+    refinement_limit: u32,
+    /// 复核时在当前最优点两侧试探的偏移量。
+    verify_offset: f32,
     stage: Stage,
     warmup: u32,
     /// 当前试探点已经观察过的帧数。
@@ -100,10 +118,30 @@ pub(crate) struct Calibration {
 impl Calibration {
     /// 只有两块计算设备才需要标定；其余情况直接给出均分。
     ///
-    /// `devices` 为计算设备数量，份额只描述"第一台设备占多少行"。
-    pub(crate) fn new(devices: usize) -> Self {
+    /// `devices` 为计算设备数量，份额只描述"第一台设备占多少行"。`remembered` 是上次标定
+    /// 得到的份额；给出时直接沿用它，并只在它两侧的小范围里试探。其它设备数量下该值被忽略。
+    pub(crate) fn new(devices: usize, remembered: Option<f32>) -> Self {
+        let seed = remembered
+            .filter(|_| devices == 2)
+            .map(|share| share.clamp(MIN_SHARE, 1.0 - MIN_SHARE));
+        let seeded = seed.is_some();
         Self {
-            share: 0.5,
+            devices,
+            share: seed.unwrap_or(0.5),
+            probes: match seed {
+                Some(seed) => [seed, seed - SEEDED_OFFSET, seed + SEEDED_OFFSET],
+                None => PROBES,
+            },
+            refinement_limit: if seeded {
+                SEEDED_REFINEMENTS
+            } else {
+                REFINEMENTS
+            },
+            verify_offset: if seeded {
+                SEEDED_VERIFY_OFFSET
+            } else {
+                VERIFY_OFFSET
+            },
             stage: if devices == 2 {
                 Stage::Ladder
             } else {
@@ -120,6 +158,21 @@ impl Calibration {
             samples: Vec::new(),
             fallback: None,
             history: Vec::new(),
+        }
+    }
+
+    /// 当前可用的最好份额；复核进行中不给出中间值。
+    ///
+    /// 起手试探一结束就有第一个可用结果，复核完成后换成复核的结果。其他设备数量没有需要
+    /// 记住的分工。
+    pub(crate) fn settled_share(&self) -> Option<f32> {
+        if self.devices != 2 {
+            return None;
+        }
+        match self.stage {
+            Stage::Waiting(_) => self.fallback,
+            Stage::Done => Some(self.final_share()),
+            Stage::Ladder | Stage::Verifying => None,
         }
     }
 
@@ -166,7 +219,7 @@ impl Calibration {
             self.stage = Stage::Verifying;
             // 复核重新测一遍当前最优点与两侧：起手那些样本是在启动视角下测的，不能直接拿来比。
             self.samples.clear();
-            self.pending = verify_probes(self.fallback.unwrap_or(0.5));
+            self.pending = verify_probes(self.fallback.unwrap_or(0.5), self.verify_offset);
             if let Some(share) = self.next_pending() {
                 return Step::Probe(share);
             }
@@ -231,10 +284,10 @@ impl Calibration {
 
     /// 起手试探与二分：决定下一个要试的份额。
     fn next_ladder_share(&mut self) -> Option<f32> {
-        if self.samples.len() < PROBES.len() {
-            return self.start_probe(PROBES[self.samples.len()]);
+        if self.samples.len() < self.probes.len() {
+            return self.start_probe(self.probes[self.samples.len()]);
         }
-        if self.refinements == REFINEMENTS {
+        if self.refinements == self.refinement_limit {
             return None;
         }
         let share = refine_share(&self.samples)?;
@@ -255,6 +308,7 @@ impl Calibration {
 
     /// 换到新的试探点并重开采样窗口；离已测点太近时放弃。
     fn start_probe(&mut self, share: f32) -> Option<f32> {
+        let share = share.clamp(MIN_SHARE, 1.0 - MIN_SHARE);
         if self
             .samples
             .iter()
@@ -333,8 +387,8 @@ pub(crate) fn row_ranges(weights: &[f32], height: u32) -> Vec<Range<u32>> {
 /// 复核要试的份额：当前最优点本身加上两侧各偏一点。
 ///
 /// 复核会清空起手样本，所以这里必须把"最优点"重测一遍，否则新的两次测量没有可比的基准。
-fn verify_probes(best: f32) -> Vec<f32> {
-    [best - VERIFY_OFFSET, best, best + VERIFY_OFFSET]
+fn verify_probes(best: f32, offset: f32) -> Vec<f32> {
+    [best - offset, best, best + offset]
         .into_iter()
         .map(|share| share.clamp(MIN_SHARE, 1.0 - MIN_SHARE))
         .collect()
@@ -433,7 +487,7 @@ mod tests {
 
     #[test]
     fn converges_to_the_balanced_share_of_similar_devices() {
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let (share, _) = run(&mut calibration, &mut || (1.0, 1.0));
         assert!((share - 0.5).abs() < 0.1, "份额 {share}");
     }
@@ -441,7 +495,7 @@ mod tests {
     #[test]
     fn converges_toward_the_faster_device() {
         // 第二块设备每行便宜一半，应当拿到约 2/3 的行。
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let (share, _) = run(&mut calibration, &mut || (1.0, 0.5));
         assert!((share - 1.0 / 3.0).abs() < 0.1, "份额 {share}");
     }
@@ -449,7 +503,7 @@ mod tests {
     #[test]
     fn converges_when_the_ratio_is_extreme() {
         // 第二块设备便宜五倍：最优份额 0.2/1.2，起手档位全在同一支上，靠外推走到。
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let (share, _) = run(&mut calibration, &mut || (1.0, 0.2));
         assert!((share - 0.2 / 1.2).abs() < 0.12, "份额 {share}");
     }
@@ -457,7 +511,7 @@ mod tests {
     #[test]
     fn verification_catches_a_ratio_that_changed_after_startup() {
         // 起手标定时两块一样快，落定之后第二块变成两倍快：复核要能把份额挪过去。
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let mut frames = 0;
         let (share, _) = run(&mut calibration, &mut || {
             frames += 1;
@@ -468,14 +522,34 @@ mod tests {
 
     #[test]
     fn single_device_needs_no_calibration() {
-        let mut calibration = Calibration::new(1);
+        let mut calibration = Calibration::new(1, None);
         assert!(calibration.finished());
         assert_eq!(calibration.observe(None, false), Step::Observe);
+        assert_eq!(calibration.settled_share(), None);
+    }
+
+    #[test]
+    fn remembered_share_starts_from_the_previous_result_and_probes_nearby() {
+        let mut calibration = Calibration::new(2, Some(0.35));
+        assert_eq!(calibration.share, 0.35);
+        let (share, _) = run(&mut calibration, &mut || (1.0, 0.5));
+        assert!((share - 1.0 / 3.0).abs() < 0.06, "份额 {share}");
+        let report = calibration.report();
+        assert!(report.contains("0.35="), "{report}");
+        assert!(!report.contains("0.65="), "不应再扫全范围：{report}");
+        assert_eq!(calibration.settled_share(), Some(share));
+    }
+
+    #[test]
+    fn three_devices_never_report_a_settled_share() {
+        let calibration = Calibration::new(3, Some(0.7));
+        assert!(calibration.finished());
+        assert_eq!(calibration.settled_share(), None);
     }
 
     #[test]
     fn scene_change_discards_the_window_but_still_terminates() {
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let mut frames = 0;
         loop {
             frames += 1;
@@ -496,7 +570,7 @@ mod tests {
     #[test]
     fn slow_probes_end_early_so_a_bad_point_costs_little() {
         // 极慢的试探点（250ms/帧）不该占满整个采样窗，否则一次试探就要卡好几秒。
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let mut frames = 0;
         loop {
             frames += 1;
@@ -513,7 +587,7 @@ mod tests {
 
     #[test]
     fn report_lists_every_probed_share() {
-        let mut calibration = Calibration::new(2);
+        let mut calibration = Calibration::new(2, None);
         let (_, _) = run(&mut calibration, &mut || (1.0, 1.0));
         let report = calibration.report();
         assert!(report.contains("0.50="), "{report}");

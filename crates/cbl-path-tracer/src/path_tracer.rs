@@ -332,10 +332,12 @@ pub struct PathTracer {
     /// 已提交帧的引导线快照，按帧序号奇偶保存。
     guide_frames: GuideFrames,
     last_key: Option<TraceKey>,
-    /// 各设备承担的行份额；启动时均分，之后由标定按整帧时间定下来。
+    /// 各设备承担的行份额；启动时沿用上次标定的份额，没有记忆值时均分。
     weights: Vec<f32>,
     /// 行分工标定的状态机；标定完成后不再改变份额。
     calibration: balance::Calibration,
+    /// 标定结果是否已经交给调用方保存。
+    reported_share: Option<f32>,
     /// 标定结果里待生效的份额，在发布之后统一应用，避免打断正在进行的发布时间。
     pending_share: Option<f32>,
     /// 当前帧的画面特征（视投影与视口尺寸），用来判断两次发布之间画面有没有变。
@@ -367,7 +369,15 @@ struct FrameParams {
 }
 
 impl PathTracer {
-    pub fn new(backend: Backend, gpus: Vec<(String, Arc<Device>, Arc<Queue>, bool)>) -> Self {
+    /// 创建路径追踪器。
+    ///
+    /// `remembered_share` 是上次启动标定出的第一台设备行份额；给出时直接从该分工起步，标定
+    /// 只在它附近微调。设备数量不是两块时该值没有意义，会被忽略。
+    pub fn new(
+        backend: Backend,
+        gpus: Vec<(String, Arc<Device>, Arc<Queue>, bool)>,
+        remembered_share: Option<f32>,
+    ) -> Self {
         let presenting = gpus
             .iter()
             .position(|(_, _, _, presenting)| *presenting)
@@ -378,8 +388,8 @@ impl PathTracer {
                 GpuWorker::new(name, device, queue, presenting, backend)
             })
             .collect();
-        let weights = balance::even_weights(workers.len());
-        let calibration = balance::Calibration::new(workers.len());
+        let weights = balance::weights_for(remembered_share.unwrap_or(0.5), workers.len());
+        let calibration = balance::Calibration::new(workers.len(), remembered_share);
         Self {
             workers,
             presenting,
@@ -397,6 +407,7 @@ impl PathTracer {
             last_key: None,
             weights,
             calibration,
+            reported_share: None,
             pending_share: None,
             current_scene: SceneSignature {
                 view_projection: Mat4::IDENTITY.to_cols_array_2d(),
@@ -407,6 +418,22 @@ impl PathTracer {
             open: None,
             pacing_reported: None,
         }
+    }
+
+    /// 标定得出的份额有变化时交给调用方记住。
+    ///
+    /// 起手试探结束与复核结束各给出一次；只有两块计算设备才有需要记住的分工，其余情况始终
+    /// 返回 `None`。
+    pub fn take_balance_result(&mut self) -> Option<f32> {
+        let share = self.calibration.settled_share()?;
+        if self
+            .reported_share
+            .is_some_and(|reported| (reported - share).abs() < f32::EPSILON)
+        {
+            return None;
+        }
+        self.reported_share = Some(share);
+        Some(share)
     }
 }
 

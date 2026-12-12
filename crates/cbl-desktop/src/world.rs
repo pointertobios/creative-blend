@@ -20,6 +20,7 @@ use tokio::{runtime::Handle, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
 use crate::{
     camera::Camera,
+    gui_state::GpuBalanceState,
     profile::{profile_scope, profile_span, register_task_row},
     renderer::{ComputeGpu, PresentedGpu},
 };
@@ -548,6 +549,10 @@ pub(crate) struct WorldTaskSetup {
     pub present_interval: Arc<RwLock<Duration>>,
     pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     pub initial_commands: Vec<WorldCommand>,
+    /// 上次启动标定出的多卡行分工；设备组合一致时作为本次标定的起点。
+    pub remembered_balance: Option<GpuBalanceState>,
+    /// 本次标定完成后写回分工，由业务层持久化。
+    pub balance_result: Arc<Mutex<Option<GpuBalanceState>>>,
 }
 
 /// 在 tokio runtime 上启动世界主循环，返回其任务句柄。
@@ -557,6 +562,13 @@ pub(crate) fn spawn_world_task(
     commands: UnboundedReceiver<WorldCommand>,
 ) -> JoinHandle<()> {
     handle.spawn(world_loop(setup, commands))
+}
+
+/// 只有设备组合完全一致时，上次标定的份额才有参考价值。
+fn remembered_share_for(balance: Option<&GpuBalanceState>, devices: &[String]) -> Option<f32> {
+    balance
+        .filter(|balance| balance.devices.as_slice() == devices)
+        .map(|balance| balance.share)
 }
 
 /// 世界主循环：每个 tick 把路径追踪交给 `spawn_blocking`，等待期间处理命令并推进相机。
@@ -572,6 +584,8 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         present_interval,
         latest_frame,
         initial_commands,
+        remembered_balance,
+        balance_result,
     } = setup;
     let mut world = World::default();
     let mut play = PlayMovement::default();
@@ -581,7 +595,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             return;
         }
     }
-    let tracer = tokio::task::spawn_blocking(move || {
+    let (tracer, device_names) = tokio::task::spawn_blocking(move || {
         profile_scope!("world.gpu_workers_init");
         let PresentedGpu {
             backend,
@@ -602,7 +616,13 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         for (name, _, _, presenting) in &gpu_workers {
             crate::profile::message(format!("adapter {name} (presenting: {presenting})"));
         }
-        PathTracer::new(backend, gpu_workers)
+        let device_names: Vec<String> = gpu_workers.iter().map(|(name, ..)| name.clone()).collect();
+        let remembered_share = remembered_share_for(remembered_balance.as_ref(), &device_names);
+        if let Some(share) = remembered_share {
+            crate::profile::message(format!("gpu balance: reuse {share:.2}"));
+        }
+        let tracer = PathTracer::new(backend, gpu_workers, remembered_share);
+        (tracer, device_names)
     })
     .await
     .expect("路径追踪器初始化任务失败");
@@ -645,14 +665,23 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         advance_camera(&view, dt, play_mode, &play);
 
         let keep_going = match join {
-            Some(join) => match join.await.unwrap_or(TraceStep::Failed) {
-                TraceStep::Submitted => true,
-                TraceStep::Busy => {
-                    tokio::time::sleep(BUSY_SLEEP).await;
-                    true
+            Some(join) => {
+                let step = join.await.unwrap_or(TraceStep::Failed);
+                if let Some(share) = tracer.lock().unwrap().take_balance_result() {
+                    *balance_result.lock().unwrap() = Some(GpuBalanceState {
+                        devices: device_names.clone(),
+                        share,
+                    });
                 }
-                TraceStep::Failed => false,
-            },
+                match step {
+                    TraceStep::Submitted => true,
+                    TraceStep::Busy => {
+                        tokio::time::sleep(BUSY_SLEEP).await;
+                        true
+                    }
+                    TraceStep::Failed => false,
+                }
+            }
             None => {
                 tokio::time::sleep(IDLE_SLEEP).await;
                 true
@@ -888,6 +917,19 @@ mod tests {
             },
             SharedScene::default(),
         )
+    }
+
+    #[test]
+    fn remembered_balance_only_applies_to_the_same_devices() {
+        let balance = GpuBalanceState {
+            devices: vec!["present".to_owned(), "compute".to_owned()],
+            share: 0.62,
+        };
+        let same = ["present".to_owned(), "compute".to_owned()];
+        assert_eq!(remembered_share_for(Some(&balance), &same), Some(0.62));
+        let reordered = ["compute".to_owned(), "present".to_owned()];
+        assert_eq!(remembered_share_for(Some(&balance), &reordered), None);
+        assert_eq!(remembered_share_for(None, &same), None);
     }
 
     #[test]
