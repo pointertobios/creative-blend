@@ -1,11 +1,9 @@
 //! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
 
-pub(crate) mod allocation;
-mod gpu_timer;
 mod gui;
 pub(crate) mod overlay;
-pub(crate) mod path_tracer;
 
+use cbl_path_tracer::{GpuProfiler, LatestFrame};
 use std::sync::{Arc, RwLock};
 
 use wgpu::{
@@ -22,11 +20,7 @@ use winit::window::Window;
 use crate::{
     gui::GuiLayer,
     profile::profile_scope,
-    renderer::{
-        gpu_timer::GpuProfiler,
-        overlay::{OverlayFrame, OverlayRenderer},
-        path_tracer::LatestFrame,
-    },
+    renderer::overlay::{OverlayFrame, OverlayRenderer},
 };
 
 /// 后台世界任务发往事件循环的用户事件。
@@ -621,8 +615,13 @@ fn create_worker_device(adapter: &wgpu::Adapter) -> Option<(Device, Queue)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Viewport, backend_rank, screen_uniform};
+    use super::{Viewport, backend_rank, screen_uniform, validate_wgsl};
     use wgpu::Backend;
+
+    #[test]
+    fn path_tracing_presentation_shader_is_valid() {
+        validate_wgsl(include_str!("renderer/present.wgsl"));
+    }
 
     #[test]
     fn screen_uniform_packs_viewport_size_then_offset() {

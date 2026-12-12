@@ -6,12 +6,10 @@ use std::{
     sync::Arc,
 };
 
+use cbl_path_tracer::GuideSegment;
 use glam::Vec3;
 
-use crate::{
-    renderer::overlay::GuideSegment,
-    world::{EntityId, SceneSnapshot},
-};
+use crate::world::{EntityId, SceneSnapshot};
 
 /// 引导线的线性空间颜色。
 const GUIDE_COLOR: [f32; 3] = [1.0, 0.8, 0.25];

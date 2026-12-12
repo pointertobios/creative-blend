@@ -1,6 +1,6 @@
 use super::style::TEXT_FONT_SIZE;
 use super::{GuiLayer, GuiMenu, GuiRect, GuiRegionId};
-use crate::renderer::allocation::DeviceAllocation;
+use cbl_path_tracer::DeviceAllocation;
 
 const PLAY_BUTTON_SIZE: f32 = 30.0;
 const PLAY_BUTTON_MARGIN: f32 = 8.0;

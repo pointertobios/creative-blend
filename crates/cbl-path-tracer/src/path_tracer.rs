@@ -4,7 +4,7 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec3};
 use wgpu::{
     Backend, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, Buffer,
     BufferBindingType, BufferUsages, ComputePipeline, ComputePipelineDescriptor, Device,
@@ -13,47 +13,47 @@ use wgpu::{
 };
 
 use crate::{
+    allocation::DeviceAllocation,
+    bvh::{NodeKind, Sbvh},
+    gpu_timer::GpuProfiler,
+    guides::{GuideFrame, GuideSegment},
     profile::profile_scope,
-    world::{DirectionalLight, NodeKind, Sbvh, Texture},
+    scene::{DirectionalLight, SceneTextures, TraceMaterial, TraceTextureInfo, TraceTriangle},
 };
-
-use super::allocation::DeviceAllocation;
-use super::gpu_timer::GpuProfiler;
-use super::overlay::{GuideFrame, GuideSegment};
 
 const WORKGROUP_SIZE: u32 = 8;
 
 /// 每条采样路径允许的最小反射次数；1 次即主射线命中后直接采样光源。
-pub(crate) const MIN_REFLECTIONS: u32 = 1;
+pub const MIN_REFLECTIONS: u32 = 1;
 /// 每条采样路径允许的最大反射次数。
-pub(crate) const MAX_REFLECTIONS: u32 = 32;
+pub const MAX_REFLECTIONS: u32 = 32;
 
 /// 每像素每帧的最小采样次数。
-pub(crate) const MIN_SAMPLES: u32 = 1;
+pub const MIN_SAMPLES: u32 = 1;
 /// 每像素每帧的最大采样次数。
-pub(crate) const MAX_SAMPLES: u32 = 256;
+pub const MAX_SAMPLES: u32 = 256;
 /// 每像素每帧的默认采样次数。
-pub(crate) const DEFAULT_SAMPLES: u32 = 32;
+pub const DEFAULT_SAMPLES: u32 = 32;
 
 /// 每像素历史样本数上限的下限：0 表示完全丢弃历史，只用当前帧采样。
-pub(crate) const MIN_HISTORY_CAP: u32 = 0;
+pub const MIN_HISTORY_CAP: u32 = 0;
 /// 每像素历史样本数上限的最大值。
-pub(crate) const MAX_HISTORY_CAP: u32 = 8192;
+pub const MAX_HISTORY_CAP: u32 = 8192;
 /// 每像素历史样本数上限的默认值。
-pub(crate) const DEFAULT_HISTORY_CAP: u32 = 256;
+pub const DEFAULT_HISTORY_CAP: u32 = 256;
 
 fn clamp_history_cap(value: u32) -> u32 {
     value.clamp(MIN_HISTORY_CAP, MAX_HISTORY_CAP)
 }
 
 /// EMA 与精确累积交叉淡入的起止样本数取值范围下限/上限。
-pub(crate) const MIN_CONVERGE_BLEND: u32 = 0;
-pub(crate) const MIN_CONVERGE_BLEND_SPAN: u32 = 1;
-pub(crate) const MAX_CONVERGE_BLEND: u32 = 8192;
+pub const MIN_CONVERGE_BLEND: u32 = 0;
+pub const MIN_CONVERGE_BLEND_SPAN: u32 = 1;
+pub const MAX_CONVERGE_BLEND: u32 = 8192;
 /// 交叉淡入起点（精确累积样本数）的默认值：与默认 `history cap + 2×samples` 一致。
-pub(crate) const DEFAULT_CONVERGE_BLEND_START: u32 = 320;
+pub const DEFAULT_CONVERGE_BLEND_START: u32 = 320;
 /// 交叉淡入跨度（样本数）的默认值。
-pub(crate) const DEFAULT_CONVERGE_BLEND_SPAN: u32 = 320;
+pub const DEFAULT_CONVERGE_BLEND_SPAN: u32 = 320;
 
 fn clamp_converge_blend_start(value: u32) -> u32 {
     value.clamp(MIN_CONVERGE_BLEND, MAX_CONVERGE_BLEND)
@@ -61,212 +61,6 @@ fn clamp_converge_blend_start(value: u32) -> u32 {
 
 fn clamp_converge_blend_span(value: u32) -> u32 {
     value.clamp(MIN_CONVERGE_BLEND_SPAN, MAX_CONVERGE_BLEND)
-}
-
-/// 法线来源的 GPU 编码，与 WGSL 中的常量一致。
-pub(crate) const NORMAL_MODE_FLAT: u32 = 0;
-pub(crate) const NORMAL_MODE_VERTEX_SMOOTH: u32 = 1;
-pub(crate) const NORMAL_MODE_VERTEX_FLAT: u32 = 2;
-pub(crate) const NORMAL_MODE_MAP: u32 = 3;
-
-/// 反射类型的 GPU 编码，与 WGSL 中的常量一致。
-pub(crate) const REFLECTION_MODE_DIFFUSE: u32 = 0;
-pub(crate) const REFLECTION_MODE_GAUSSIAN: u32 = 1;
-pub(crate) const REFLECTION_MODE_SPECULAR: u32 = 2;
-pub(crate) const REFLECTION_MODE_MAP: u32 = 3;
-
-/// 未引用贴图时的索引。
-pub(crate) const NO_TEXTURE: u32 = u32::MAX;
-
-/// GPU 侧的三角形：`a` 与两条边给出几何；三个顶点法线与 uv 支持平滑插值与贴图；
-/// `material` 指向材质缓冲。
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-pub(crate) struct TraceTriangle {
-    pub a: [f32; 4],
-    pub edge1: [f32; 4],
-    pub edge2: [f32; 4],
-    pub normal_a: [f32; 4],
-    pub normal_b: [f32; 4],
-    pub normal_c: [f32; 4],
-    pub uv_a: [f32; 4],
-    pub uv_b: [f32; 4],
-    pub uv_c: [f32; 4],
-    /// `x` 为材质索引，其余未使用。
-    pub material: [u32; 4],
-}
-
-impl TraceTriangle {
-    pub fn new(positions: [Vec3; 3], normals: [Vec3; 3], uvs: [Vec2; 3], material: u32) -> Self {
-        let [a, b, c] = positions;
-        let edge1 = b - a;
-        let edge2 = c - a;
-        Self {
-            a: a.extend(0.0).to_array(),
-            edge1: edge1.extend(0.0).to_array(),
-            edge2: edge2.extend(0.0).to_array(),
-            normal_a: normals[0].extend(0.0).to_array(),
-            normal_b: normals[1].extend(0.0).to_array(),
-            normal_c: normals[2].extend(0.0).to_array(),
-            uv_a: [uvs[0].x, uvs[0].y, 0.0, 0.0],
-            uv_b: [uvs[1].x, uvs[1].y, 0.0, 0.0],
-            uv_c: [uvs[2].x, uvs[2].y, 0.0, 0.0],
-            material: [material, 0, 0, 0],
-        }
-    }
-
-    /// 还原三个顶点：`edge1`、`edge2` 存的是相对 `a` 的边。
-    pub fn vertices(&self) -> [Vec3; 3] {
-        let a = Vec3::new(self.a[0], self.a[1], self.a[2]);
-        let edge1 = Vec3::new(self.edge1[0], self.edge1[1], self.edge1[2]);
-        let edge2 = Vec3::new(self.edge2[0], self.edge2[1], self.edge2[2]);
-        [a, a + edge1, a + edge2]
-    }
-}
-
-/// GPU 侧的材质，与 WGSL 中的 `Material` 对齐。
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-pub(crate) struct TraceMaterial {
-    /// `x` 为法线来源，`y` 为法线贴图索引。
-    pub normals: [u32; 4],
-    /// `x` 为反射类型，`y` 为参数贴图索引。
-    pub reflection: [u32; 4],
-    /// 显式反射的 RGB 强度；参数贴图的标量强度放在 `x`。
-    pub reflectance: [f32; 4],
-    /// 高斯中心 θ、φ 与宽度 σθ、σφ（弧度）。
-    pub gaussian: [f32; 4],
-    /// 高斯采样的权重系数，参数贴图由贴图逐 texel 提供。
-    pub weight_scale: [f32; 4],
-}
-
-/// GPU 侧的贴图元数据：`x` 为起始 texel 偏移，`y`、`z` 为宽高。
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-pub(crate) struct TraceTextureInfo {
-    pub extent: [u32; 4],
-}
-
-/// 所有内嵌贴图打包成的全局缓冲：像素是 RGBA8，权重是参数图逐 texel 的
-/// `(factor, norm)` 对（交错排列，每个 texel 两个 `f32`）。
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SceneTextures {
-    pub infos: Vec<TraceTextureInfo>,
-    pub pixels: Vec<u32>,
-    pub weights: Vec<f32>,
-}
-
-impl SceneTextures {
-    /// 追加一张法线贴图，返回其索引。
-    pub fn push_normal_map(&mut self, texture: &Texture) -> u32 {
-        let weights = vec![0.0; texture.texel_count() * 2];
-        self.push(texture, &weights)
-    }
-
-    /// 追加一张高斯参数贴图，返回其索引。逐 texel 预计算 `(factor, norm)`。
-    pub fn push_reflection_map(&mut self, texture: &Texture) -> u32 {
-        let mut weights = Vec::with_capacity(texture.texel_count() * 2);
-        for index in 0..texture.texel_count() {
-            let sigma = texture.gaussian_sigmas(index);
-            let (factor, norm) = gaussian_normalization(sigma[0], sigma[1]);
-            weights.push(factor);
-            weights.push(norm);
-        }
-        self.push(texture, &weights)
-    }
-
-    fn push(&mut self, texture: &Texture, weights: &[f32]) -> u32 {
-        let index = u32::try_from(self.infos.len()).expect("贴图数量超过 u32::MAX");
-        let offset = u32::try_from(self.pixels.len()).expect("贴图像素数量超过 u32::MAX");
-        self.infos.push(TraceTextureInfo {
-            extent: [offset, texture.width.max(1), texture.height.max(1), 0],
-        });
-        let texels = texture.texel_count();
-        let mut packed = Vec::with_capacity(texels);
-        packed.extend(
-            texture
-                .pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .take(texels)
-                .map(|pixel| u32::from_le_bytes(*pixel)),
-        );
-        packed.resize(texels, 0);
-        self.pixels.extend(packed);
-        let mut weight_data = weights.to_vec();
-        weight_data.resize(texels * 2, 0.0);
-        self.weights.extend(weight_data);
-        index
-    }
-}
-
-impl Texture {
-    fn texel_count(&self) -> usize {
-        (self.width as usize)
-            .saturating_mul(self.height as usize)
-            .max(1)
-    }
-
-    /// 解码某个 texel 为高斯宽度 `[σθ, σφ]`：红通道按 `π/2`、绿通道按 `π` 归一化。
-    fn gaussian_sigmas(&self, index: usize) -> [f32; 2] {
-        let pixel = self
-            .pixels
-            .get(index * 4..index * 4 + 4)
-            .unwrap_or(&[0, 0, 0, 0]);
-        [
-            pixel[0] as f32 / 255.0 * std::f32::consts::FRAC_PI_2,
-            pixel[1] as f32 / 255.0 * std::f32::consts::PI,
-        ]
-    }
-}
-
-/// 高斯反射的归一化常数，θ 以波瓣轴（高斯反射为理想镜面出射方向）为 0。
-///
-/// 返回 `(factor, norm)`：
-/// - `norm = Nθ · Nφ`，其中 `Nθ = ∫_0^{π/2} gθ dθ`、`Nφ = ∫_0^{2π} gφ dφ`；
-/// - `factor = norm / Z`，`Z = ∫ gθ gφ cosθ sinθ dθ dφ = Kθ · Nφ`，
-///   即 `factor = Nθ / Kθ`。
-///
-/// 反射函数为 `f = reflectance · g / Z`，方向密度正比于 `g`。
-pub(crate) fn gaussian_normalization(sigma_theta: f32, sigma_phi: f32) -> (f32, f32) {
-    let sigma = sigma_theta.max(1.0e-4);
-    let (n_theta, k_theta) = if sigma < 0.05 {
-        // 窄峰解析近似：Nθ ≈ σ√(π/2)，Kθ ≈ σ²。
-        (sigma * std::f32::consts::FRAC_PI_2.sqrt(), sigma * sigma)
-    } else {
-        let gaussian = |value: f32| (-value * value / (2.0 * sigma * sigma)).exp();
-        const STEPS: usize = 512;
-        let step = std::f32::consts::FRAC_PI_2 / STEPS as f32;
-        let (mut n_theta, mut k_theta) = (0.0_f32, 0.0_f32);
-        for index in 0..STEPS {
-            let theta = (index as f32 + 0.5) * step;
-            let value = gaussian(theta);
-            n_theta += value * step;
-            k_theta += value * theta.cos() * theta.sin() * step;
-        }
-        (n_theta, k_theta)
-    };
-    let sigma_phi = sigma_phi.max(1.0e-4);
-    let n_phi = if sigma_phi < 0.05 {
-        sigma_phi * std::f32::consts::TAU.sqrt()
-    } else {
-        let gaussian = |phi: f32| {
-            let wrapped = phi.min(std::f32::consts::TAU - phi);
-            (-wrapped * wrapped / (2.0 * sigma_phi * sigma_phi)).exp()
-        };
-        const STEPS: usize = 512;
-        let step = std::f32::consts::TAU / STEPS as f32;
-        (0..STEPS)
-            .map(|index| gaussian((index as f32 + 0.5) * step) * step)
-            .sum::<f32>()
-    };
-    let norm = n_theta * n_phi;
-    if k_theta <= 1.0e-9 || norm <= 1.0e-12 {
-        (0.0, norm)
-    } else {
-        (n_theta / k_theta, norm)
-    }
 }
 
 #[derive(Clone)]
@@ -313,7 +107,7 @@ struct SceneKey {
 }
 
 /// 一个 tick 交给路径追踪的不可变场景快照：分辨率、相机、几何、S-BVH、光源与参数。
-pub(crate) struct TraceFrame {
+pub struct TraceFrame {
     pub width: u32,
     pub height: u32,
     pub world_revision: u64,
@@ -337,7 +131,7 @@ pub(crate) struct TraceFrame {
 /// 路径追踪菜单可调参数：反射次数、每像素采样次数、每像素历史样本上限，
 /// 以及 EMA 与精确累积交叉淡入的起止样本数。
 #[derive(Clone, Copy)]
-pub(crate) struct PathTracingSettings {
+pub struct PathTracingSettings {
     pub reflections: u32,
     pub samples: u32,
     pub history_cap: u32,
@@ -359,7 +153,8 @@ struct TraceKey {
     converge_blend_span: u32,
 }
 
-pub(crate) struct LatestFrame {
+/// 已发布的一帧：呈现缓冲、空间频率缓冲与同帧的引导线快照。
+pub struct LatestFrame {
     pub pixels: Arc<Buffer>,
     pub spatial_frequency: Arc<Buffer>,
     /// 与该帧画面同一相机的引导线快照；`None` 表示本帧不画覆盖层。
@@ -486,7 +281,7 @@ impl GpuPipelines {
 
 /// 多 GPU 采样调度：每块显卡各自维护历史缓冲与「两帧在飞」提交，按分配的行分工；
 /// 其中一块设备负责呈现，其余设备的结果经宿主回传到它的呈现缓冲。
-pub(crate) struct PathTracer {
+pub struct PathTracer {
     workers: Vec<GpuWorker>,
     presenting: usize,
     input: Option<TraceInput>,
@@ -1547,11 +1342,21 @@ mod tests {
 
     use glam::{Mat4, Vec3};
 
-    use super::{GuideFrames, InflightSubmissions, completed_frame, gaussian_normalization};
-    use crate::renderer::{
-        overlay::{GuideFrame, GuideSegment},
-        validate_wgsl,
+    use super::{GuideFrames, InflightSubmissions, completed_frame};
+    use crate::{
+        guides::{GuideFrame, GuideSegment},
+        scene::gaussian_normalization,
     };
+
+    fn validate_wgsl(source: &str) {
+        let module = naga::front::wgsl::parse_str(source).expect("WGSL source should parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("WGSL module should validate");
+    }
 
     /// 只要还有设备没算完同一帧就不能发布，进度不齐时取最慢的那个。
     #[test]
@@ -1632,11 +1437,6 @@ mod tests {
     #[test]
     fn path_tracing_compute_shader_is_valid() {
         validate_wgsl(include_str!("path_trace.wgsl"));
-    }
-
-    #[test]
-    fn path_tracing_presentation_shader_is_valid() {
-        validate_wgsl(include_str!("present.wgsl"));
     }
 
     /// 用细网格独立积分 `∫ weight · q dω`，验证中心在法线方向的高斯反射能量收敛到 1。

@@ -1,0 +1,19 @@
+[package]
+name = "cbl-path-tracer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.3"
+log = "0.4.35"
+serde = { version = "1.0.230", features = ["derive"] }
+tracing = { version = "0.1.44", optional = true }
+tracing-tracy = { version = "0.12.0", optional = true }
+wgpu = "31.0.1"
+
+[features]
+profile = ["dep:tracing", "dep:tracing-tracy"]
+
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in"] }

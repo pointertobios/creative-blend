@@ -24,6 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cbl_path_tracer::{
+    DeviceAllocation, LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS,
+    MAX_SAMPLES, MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS,
+    MIN_SAMPLES, PathTracingSettings, SamplingDevice, SamplingDeviceKind,
+};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::mpsc::UnboundedSender,
@@ -49,15 +54,7 @@ use crate::{
     },
     gui_state::{AllocationShare, GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
     profile::{self, profile_scope},
-    renderer::{
-        Presenter, UserEvent, Viewport,
-        allocation::{DeviceAllocation, SamplingDevice, SamplingDeviceKind},
-        path_tracer::{
-            LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS, MAX_SAMPLES,
-            MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS,
-            MIN_SAMPLES, PathTracingSettings,
-        },
-    },
+    renderer::{Presenter, UserEvent, Viewport},
     selection::{Selection, pick_entity},
     world::{
         MeshModel, Model, MovementDirection, NormalSource, Reflection, ReflectionSource,
@@ -2056,7 +2053,7 @@ fn handle_button_activation(pressed: &mut bool, event: GuiInputEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::path_tracer::{
+    use cbl_path_tracer::{
         DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
         DEFAULT_SAMPLES,
     };

@@ -15,7 +15,7 @@ const BIN_COUNT: usize = 16;
 const MAX_LEAF_SIZE: usize = 4;
 /// 树的最大深度；超过后强制生成叶节点，保证 GPU 遍历栈不会溢出。
 ///
-/// 与 `renderer/path_trace.wgsl` 的 `MAX_TRAVERSAL_STACK` 绑定：内节点最深出现在第
+/// 与 `path_trace.wgsl` 的 `MAX_TRAVERSAL_STACK` 绑定：内节点最深出现在第
 /// `MAX_DEPTH - 1` 层，遍历栈峰值约为 `MAX_DEPTH + 1`。提高这个值必须同步提高栈容量，
 /// 否则遍历会越界写栈。
 const MAX_DEPTH: usize = 48;
@@ -24,7 +24,7 @@ const DUPLICATION_FACTOR: usize = 4;
 
 /// 世界空间轴对齐包围盒。空包围盒的 `min` 为 `+∞`、`max` 为 `-∞`，可安全参与合并。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Aabb {
+pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
 }
@@ -36,7 +36,7 @@ impl Aabb {
     };
 
     /// 三个点（通常是三角形顶点）的最小包围盒。
-    pub(crate) fn from_points(points: [Vec3; 3]) -> Self {
+    pub fn from_points(points: [Vec3; 3]) -> Self {
         Self {
             min: points[0].min(points[1]).min(points[2]),
             max: points[0].max(points[1]).max(points[2]),
@@ -119,7 +119,7 @@ pub(crate) struct Node {
 
 /// 只保存包围盒层次的 S-BVH；图元本身由调用者持有，并通过索引引用。
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Sbvh {
+pub struct Sbvh {
     nodes: Vec<Node>,
     references: Vec<u32>,
 }
@@ -128,7 +128,7 @@ impl Sbvh {
     /// 为每个包围盒建立一个图元索引（迭代顺序即索引）。
     ///
     /// 非有限或空包围盒会被跳过，但不会改变其余图元的索引。
-    pub(crate) fn build(bounds: impl IntoIterator<Item = Aabb>) -> Self {
+    pub fn build(bounds: impl IntoIterator<Item = Aabb>) -> Self {
         let primitives: Vec<BuildPrimitive> = bounds
             .into_iter()
             .enumerate()
@@ -222,7 +222,7 @@ impl Sbvh {
 
     /// 枚举射线可能命中的图元索引，顺序不保证且可能包含重复索引。
     #[allow(dead_code)]
-    pub(crate) fn ray_candidates(&self, origin: Vec3, direction: Vec3) -> Vec<u32> {
+    pub fn ray_candidates(&self, origin: Vec3, direction: Vec3) -> Vec<u32> {
         let mut candidates = Vec::new();
         let Some(root) = self.nodes.first() else {
             return candidates;

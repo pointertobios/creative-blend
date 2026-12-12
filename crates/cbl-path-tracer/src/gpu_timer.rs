@@ -29,7 +29,7 @@ use wgpu::{
 #[cfg(feature = "profile")]
 const READBACK_LAG: usize = 3;
 
-pub(crate) struct GpuProfiler {
+pub struct GpuProfiler {
     #[cfg(feature = "profile")]
     inner: Option<Inner>,
 }

@@ -5,7 +5,7 @@
 
 /// 采样设备的计算能力类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SamplingDeviceKind {
+pub enum SamplingDeviceKind {
     /// 一块承担部分像素行的显卡，所有显卡地位平等。
     Gpu,
     /// 已枚举但无法创建计算设备的适配器。
@@ -14,7 +14,7 @@ pub(crate) enum SamplingDeviceKind {
 
 /// 参与视口分工的一台采样设备及其占比（0..=1）。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SamplingDevice {
+pub struct SamplingDevice {
     /// 跨运行稳定的标识，用于持久化占比。
     pub id: String,
     /// 展示给用户的设备名。
@@ -26,32 +26,32 @@ pub(crate) struct SamplingDevice {
 
 impl SamplingDevice {
     /// 该设备当前是否实际分担采样。
-    pub(crate) fn computes(&self) -> bool {
+    pub fn computes(&self) -> bool {
         self.kind == SamplingDeviceKind::Gpu && self.share > 0.0
     }
 
     /// 该设备的占比是否可被用户调整。
-    pub(crate) fn adjustable(&self) -> bool {
+    pub fn adjustable(&self) -> bool {
         self.kind == SamplingDeviceKind::Gpu
     }
 }
 
 /// 所有采样设备及其占比；可计算设备的占比之和为 1。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeviceAllocation {
+pub struct DeviceAllocation {
     pub devices: Vec<SamplingDevice>,
 }
 
 impl DeviceAllocation {
     /// 用给定设备构造分配并归一化到总和 1。
-    pub(crate) fn new(devices: Vec<SamplingDevice>) -> Self {
+    pub fn new(devices: Vec<SamplingDevice>) -> Self {
         let mut allocation = Self { devices };
         allocation.normalize();
         allocation
     }
 
     /// 把可计算设备的占比归一化到总和 1；全部为 0 时平均分给可计算设备。
-    pub(crate) fn normalize(&mut self) {
+    pub fn normalize(&mut self) {
         let adjustable: Vec<usize> = self
             .devices
             .iter()
@@ -89,7 +89,7 @@ impl DeviceAllocation {
     /// 设置某设备的占比，其余可计算设备按当前占比等比缩放。
     ///
     /// 不可计算设备的占比固定为 0；索引越界或设备不可调时不做任何修改。
-    pub(crate) fn set_share(&mut self, index: usize, value: f32) {
+    pub fn set_share(&mut self, index: usize, value: f32) {
         let Some(device) = self.devices.get(index) else {
             return;
         };
@@ -135,7 +135,7 @@ impl DeviceAllocation {
     /// 逐设备分配像素行；只有实际计算且占比为正的设备获得非空区间。
     ///
     /// 返回的区间按设备在列表中的顺序连续排列，且覆盖 `0..height`（存在可计算设备时）。
-    pub(crate) fn row_ranges(&self, height: u32) -> Vec<(usize, std::ops::Range<u32>)> {
+    pub fn row_ranges(&self, height: u32) -> Vec<(usize, std::ops::Range<u32>)> {
         let active: Vec<usize> = self
             .devices
             .iter()

@@ -10,7 +10,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::renderer::path_tracer::{
+use cbl_path_tracer::{
     DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
     DEFAULT_SAMPLES, MIN_REFLECTIONS,
 };

@@ -1,6 +1,5 @@
 //! Semantic world commands, camera state, and rendering.
 
-mod bvh;
 mod model;
 
 use std::{
@@ -8,62 +7,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cbl_path_tracer::{
+    Aabb, DeviceAllocation, DirectionalLight, GuideSegment, LatestFrame, NO_TEXTURE,
+    NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT, NORMAL_MODE_VERTEX_SMOOTH,
+    PathTracer, PathTracingSettings, REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN,
+    REFLECTION_MODE_MAP, REFLECTION_MODE_SPECULAR, Sbvh, SceneTextures, TraceFrame, TraceMaterial,
+    TraceTriangle, gaussian_normalization,
+};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 use wgpu::{Backend, Device, Queue};
 use winit::event_loop::EventLoopProxy;
 
-use crate::{
-    camera::Camera,
-    profile::profile_scope,
-    renderer::{
-        UserEvent,
-        allocation::DeviceAllocation,
-        overlay::GuideSegment,
-        path_tracer::{
-            LatestFrame, NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
-            NORMAL_MODE_VERTEX_SMOOTH, PathTracer, PathTracingSettings, REFLECTION_MODE_DIFFUSE,
-            REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP, REFLECTION_MODE_SPECULAR, SceneTextures,
-            TraceFrame, TraceMaterial, TraceTriangle, gaussian_normalization,
-        },
-    },
-};
+use crate::{camera::Camera, profile::profile_scope, renderer::UserEvent};
 #[cfg(test)]
 use model::EnvelopeModel;
 pub(crate) use model::{
     MeshModel, Model, NormalInterpolation, NormalSource, Reflection, ReflectionSource, Surface,
-    Texture, Transform,
+    Transform,
 };
-
-pub(crate) use bvh::{Aabb, NodeKind, Sbvh};
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-pub(crate) struct DirectionalLight {
-    pub direction: [f32; 3],
-    pub radiance: [f32; 3],
-}
-
-impl Default for DirectionalLight {
-    fn default() -> Self {
-        Self {
-            direction: [0.6, 1.0, 0.4],
-            radiance: [2.0; 3],
-        }
-    }
-}
-
-impl DirectionalLight {
-    #[cfg(test)]
-    fn radiance_from(self, sample_direction: glam::Vec3) -> glam::Vec3 {
-        let direction = glam::Vec3::from_array(self.direction).normalize();
-        let cutoff_cos = std::f32::consts::FRAC_1_SQRT_2;
-        let falloff =
-            ((sample_direction.dot(direction) - cutoff_cos) / (1.0 - cutoff_cos)).clamp(0.0, 1.0);
-        let falloff = falloff * falloff * (3.0 - 2.0 * falloff);
-        glam::Vec3::from_array(self.radiance) * falloff
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct EntityId(u32);
@@ -314,16 +277,20 @@ impl World {
                     },
                     NO_TEXTURE,
                 ),
-                NormalSource::Map(texture) => {
-                    (NORMAL_MODE_MAP, data.textures.push_normal_map(texture))
-                }
+                NormalSource::Map(texture) => (
+                    NORMAL_MODE_MAP,
+                    data.textures
+                        .push_normal_map(texture.width, texture.height, &texture.pixels),
+                ),
             };
             let reflection_map = match &mesh.surface.reflections {
-                ReflectionSource::Map { channels } => Some(
-                    channels
-                        .each_ref()
-                        .map(|channel| data.textures.push_reflection_map(&channel.texture)),
-                ),
+                ReflectionSource::Map { channels } => Some(channels.each_ref().map(|channel| {
+                    data.textures.push_reflection_map(
+                        channel.texture.width,
+                        channel.texture.height,
+                        &channel.texture.pixels,
+                    )
+                })),
                 _ => None,
             };
             let world_positions: Arc<[Vec3]> = mesh
@@ -821,7 +788,10 @@ impl PlayMovement {
 
 #[cfg(test)]
 mod tests {
-    use super::{model::GaussianChannel, *};
+    use super::{
+        model::{GaussianChannel, Texture},
+        *,
+    };
 
     fn shared_view() -> SharedView {
         Arc::new(RwLock::new(ViewState::default()))
@@ -1189,24 +1159,6 @@ mod tests {
             Err(invalid_parent)
         );
         assert!(world.entities.is_empty());
-    }
-
-    #[test]
-    fn directional_light_fades_to_zero_at_45_degrees() {
-        let light = DirectionalLight::default();
-        let direction = glam::Vec3::from_array(light.direction).normalize();
-        let tangent = direction.cross(glam::Vec3::Y).normalize();
-        let direction_at_cutoff = (direction + tangent).normalize();
-        let direction_inside_cone = direction * (std::f32::consts::FRAC_PI_8).cos()
-            + tangent * (std::f32::consts::FRAC_PI_8).sin();
-
-        assert_eq!(
-            light.radiance_from(direction),
-            glam::Vec3::from_array(light.radiance)
-        );
-        assert!(light.radiance_from(direction_inside_cone).max_element() > 0.0);
-        assert!(light.radiance_from(direction_at_cutoff).max_element() < 1e-6);
-        assert_eq!(light.radiance_from(-direction), glam::Vec3::ZERO);
     }
 
     #[test]
