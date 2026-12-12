@@ -11,7 +11,7 @@ struct Guide {
     start: vec4<f32>,
     /// `xyz` 是终点，`w` 未使用。
     end: vec4<f32>,
-    /// `rgb` 是线性空间颜色，`a` 未使用。
+    /// `rgb` 是线性空间颜色；`a` 大于 0.5 表示跳过隐藏线消除。
     color: vec4<f32>,
 };
 
@@ -29,6 +29,8 @@ struct VertexOutput {
     /// 中心线两端的视深度（`clip.w`）。
     @location(4) @interpolate(flat) start_depth: f32,
     @location(5) @interpolate(flat) end_depth: f32,
+    /// 是否跳过隐藏线消除。
+    @location(6) @interpolate(flat) always_on_top: f32,
 };
 
 fn to_pixels(clip: vec4<f32>) -> vec2<f32> {
@@ -80,6 +82,7 @@ fn vs_main(
         output.half_width = 0.0;
         output.start_depth = 1.0;
         output.end_depth = 1.0;
+        output.always_on_top = 0.0;
         return output;
     }
 
@@ -110,6 +113,7 @@ fn vs_main(
     output.half_width = half_width;
     output.start_depth = near.w;
     output.end_depth = far.w;
+    output.always_on_top = guide.color.a;
     return output;
 }
 
@@ -151,7 +155,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let index = pixel.y * u32(parameters.viewport.x) + pixel.x;
     let scene_depth = pixels[index].a;
     let bias = parameters.depth.y * view_depth / parameters.depth.x;
-    if scene_depth >= 0.0 && view_depth > scene_depth + bias {
+    if input.always_on_top < 0.5 && scene_depth >= 0.0 && view_depth > scene_depth + bias {
         discard;
     }
     return vec4<f32>(input.color * coverage, coverage);

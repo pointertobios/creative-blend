@@ -25,9 +25,10 @@ use wgpu::{
     QuerySetDescriptor, QueryType,
 };
 
-/// 回读槽位数量；同时在路上的 GPU 帧最多这么多。
+/// 回读槽位数量；同时在路上的 GPU 帧最多这么多。呈现设备按块提交时一帧会有十几个子帧，
+/// 槽位要够多才不至于漏掉大部分块。
 #[cfg(feature = "profile")]
-const READBACK_LAG: usize = 3;
+const READBACK_LAG: usize = 8;
 
 pub struct GpuProfiler {
     #[cfg(feature = "profile")]
@@ -148,6 +149,9 @@ struct Inner {
     pending_map: Option<usize>,
     active: bool,
     mask: u32,
+    /// 当前 Tracy 连接代号；断开后重新连接时递增。
+    connection: u64,
+    connected: bool,
 }
 
 #[cfg(feature = "profile")]
@@ -157,6 +161,11 @@ struct Slot {
     mapped: Arc<AtomicBool>,
     /// 本帧已分配、等待上传时间戳的 `(区间, zone)`。
     spans: Vec<(usize, GpuSpan)>,
+    /// 创建这些 zone 时的 Tracy 连接代号；0 表示本槽没有上传过 GPU zone。
+    ///
+    /// 只有连接代号仍然匹配的槽位才能上传时间戳：on-demand 模式下断开期间的
+    /// `GpuZoneBegin` 会被丢弃，重连后若再上传这些时间戳会让 profiler 收到未知 query。
+    epoch: u64,
 }
 
 #[cfg(feature = "profile")]
@@ -177,6 +186,7 @@ impl Slot {
             }),
             mapped: Arc::new(AtomicBool::new(false)),
             spans: Vec::new(),
+            epoch: 0,
         }
     }
 }
@@ -223,7 +233,21 @@ impl Inner {
             pending_map: None,
             active: false,
             mask: 0,
+            connection: 0,
+            connected: false,
         })
+    }
+
+    /// 刷新 Tracy 连接状态；每次从断开变为已连接时递增连接代号。
+    ///
+    /// 返回当前连接代号（未连接时为 `None`）。调用频率按帧计，足够捕获手动断开/重连。
+    fn refresh_connection(&mut self) -> Option<u64> {
+        let connected = Client::is_connected();
+        if connected && !self.connected {
+            self.connection = self.connection.wrapping_add(1);
+        }
+        self.connected = connected;
+        connected.then_some(self.connection)
     }
 
     fn begin_frame(&mut self) {
@@ -245,6 +269,7 @@ impl Inner {
         if !self.active || self.len >= READBACK_LAG {
             return;
         }
+        let connection = self.refresh_connection();
         let Self {
             query_set,
             labels,
@@ -261,15 +286,21 @@ impl Inner {
         let index = (*head + *len) % READBACK_LAG;
         let slot = &mut slots[index];
         slot.spans.clear();
-        for (region, label) in labels.iter().enumerate() {
-            if *mask & (0b11 << (region * 2)) != 0b11 << (region * 2) {
-                continue;
+        slot.epoch = 0;
+        if let Some(epoch) = connection {
+            for (region, label) in labels.iter().enumerate() {
+                if *mask & (0b11 << (region * 2)) != 0b11 << (region * 2) {
+                    continue;
+                }
+                let Ok(mut span) = context.span_alloc(label, "gpu", file!(), line!()) else {
+                    continue;
+                };
+                span.end_zone();
+                slot.spans.push((region, span));
             }
-            let Ok(mut span) = context.span_alloc(label, "gpu", file!(), line!()) else {
-                continue;
-            };
-            span.end_zone();
-            slot.spans.push((region, span));
+            if !slot.spans.is_empty() {
+                slot.epoch = epoch;
+            }
         }
         encoder.resolve_query_set(query_set, 0..*query_count, &slot.resolve, 0);
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.map, 0, *byte_size);
@@ -293,6 +324,7 @@ impl Inner {
     }
 
     fn report(&mut self) {
+        let connection = self.refresh_connection();
         let Self {
             slots, head, len, ..
         } = self;
@@ -312,13 +344,16 @@ impl Inner {
                 .collect::<Vec<_>>();
             drop(mapped);
             slot.map.unmap();
-            for (region, span) in &slot.spans {
-                let begin = values[region * 2];
-                let end = values[region * 2 + 1];
-                span.upload_timestamp_start(begin as i64);
-                span.upload_timestamp_end(end as i64);
+            if slot.epoch != 0 && Some(slot.epoch) == connection {
+                for (region, span) in &slot.spans {
+                    let begin = values[region * 2];
+                    let end = values[region * 2 + 1];
+                    span.upload_timestamp_start(begin as i64);
+                    span.upload_timestamp_end(end as i64);
+                }
             }
             slot.spans.clear();
+            slot.epoch = 0;
             *head = (*head + 1) % READBACK_LAG;
             *len -= 1;
         }

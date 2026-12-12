@@ -1,6 +1,11 @@
 use std::{
-    sync::{Arc, RwLock},
-    time::Instant,
+    collections::VecDeque,
+    ops::Range,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -13,15 +18,42 @@ use wgpu::{
 };
 
 use crate::{
-    allocation::DeviceAllocation,
+    balance::{self, Step},
     bvh::{NodeKind, Sbvh},
     gpu_timer::GpuProfiler,
     guides::{GuideFrame, GuideSegment},
-    profile::profile_scope,
+    profile::{message, profile_scope, profile_span},
     scene::{DirectionalLight, SceneTextures, TraceMaterial, TraceTextureInfo, TraceTriangle},
 };
 
 const WORKGROUP_SIZE: u32 = 8;
+
+/// 单帧最多分块数，避免极慢的帧产生过多提交。
+const MAX_CHUNKS: u32 = 64;
+/// 目标块时长按排队上限的几分之一取：排队里要能放下这么多个块。
+///
+/// 实测（同一静止视角、同一窗口）每块都带约 1.5 ms 与像素数无关的 GPU 开销：同一画面切成
+/// 4 块要 41 ms，切成 60 块要 122 ms。所以块数越少越好，目标块时长直接取整个排队上限——
+/// 排队时间仍等于"块数 × 单块耗时"，切得少不代表界面等得更久。
+const CHUNKS_PER_HORIZON: u32 = 1;
+/// 目标块时长的允许范围：太小的块提交开销占比高，太大的块让排队粒度变粗。
+const MIN_CHUNK: Duration = Duration::from_millis(2);
+const MAX_CHUNK: Duration = Duration::from_millis(16);
+/// 排队上限占显示刷新周期的比例：其余时间留给界面自己的一次渲染与提交。
+const QUEUE_HORIZON_SHARE: f32 = 0.8;
+/// 排队上限的下限：排队太浅喂不饱 GPU，提交完成只能在 tick 边界观察到。
+const MIN_QUEUE_HORIZON: Duration = Duration::from_millis(8);
+/// 排队上限的上限：极慢的显示器也不能让界面排在路径追踪后面太久。
+const MAX_QUEUE_HORIZON: Duration = Duration::from_millis(20);
+/// 每块设备同时在飞的块数上下限；下限要够盖住一次提交观察延迟。
+const MIN_CHUNKS_IN_FLIGHT: usize = 2;
+const MAX_CHUNKS_IN_FLIGHT: usize = 8;
+/// 拿不到显示器刷新率时按 60 Hz 排队。
+const DEFAULT_PRESENT_INTERVAL: Duration = Duration::from_micros(16_667);
+/// 每隔多少帧把当前提交节奏重报一次，方便事后在 Tracy 里核对。
+const PACING_REPORT_PERIOD: u32 = 64;
+/// 单块耗时估计保留多少帧的样本：取其中最小值，样本太多会让估计对场景变化反应迟钝。
+const FRAME_TIME_SAMPLES: usize = 8;
 
 /// 每条采样路径允许的最小反射次数；1 次即主射线命中后直接采样光源。
 pub const MIN_REFLECTIONS: u32 = 1;
@@ -124,8 +156,6 @@ pub struct TraceFrame {
     pub settings: PathTracingSettings,
     /// 本帧要叠加的空间引导线；空切片表示不画覆盖层。不参与光学模拟与历史累积。
     pub guides: Arc<[GuideSegment]>,
-    /// 本帧各采样设备的视口行分工。
-    pub allocation: DeviceAllocation,
 }
 
 /// 路径追踪菜单可调参数：反射次数、每像素采样次数、每像素历史样本上限，
@@ -186,33 +216,34 @@ impl GuideFrames {
     }
 }
 
-/// 在飞计算提交的 FIFO，最多保留两个。
+/// 每块设备的在飞提交，按提交顺序排队，最多两个。
 ///
-/// 帧首用 [`Self::take_wait_target`] 取出需要等待的提交，提交后用 [`Self::push`] 入队，
-/// 因此 GPU 上同时最多执行两帧：本帧的编码与提交能和上一帧的执行重叠，又不会无限排队。
-struct InflightSubmissions<T> {
-    slots: [Option<T>; 2],
+/// 完成状态由 [`Queue::on_submitted_work_done`] 的回调推进；这里只保留尚未退休的帧，
+/// 因此本帧的编码与提交能和上一帧的执行重叠，又不会无限排队。
+#[derive(Default)]
+struct InflightSubmissions {
+    frames: VecDeque<WorkerFrame>,
 }
 
-impl<T> Default for InflightSubmissions<T> {
-    fn default() -> Self {
-        Self {
-            slots: [None, None],
-        }
-    }
-}
-
-impl<T> InflightSubmissions<T> {
-    fn push(&mut self, submission: Option<T>) {
-        if submission.is_some() {
-            self.slots[0] = self.slots[1].take();
-            self.slots[1] = submission;
-        }
+impl InflightSubmissions {
+    fn len(&self) -> usize {
+        self.frames.len()
     }
 
-    /// 两帧都在飞时返回最旧的一个，其余情况返回 `None`（不必等待）。
-    fn take_wait_target(&mut self) -> Option<T> {
-        self.slots[0].take()
+    fn front(&self) -> Option<&WorkerFrame> {
+        self.frames.front()
+    }
+
+    fn push(&mut self, frame: WorkerFrame) {
+        self.frames.push_back(frame);
+    }
+
+    fn pop_front(&mut self) -> Option<WorkerFrame> {
+        self.frames.pop_front()
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
     }
 }
 
@@ -279,11 +310,14 @@ impl GpuPipelines {
     }
 }
 
-/// 多 GPU 采样调度：每块显卡各自维护历史缓冲与「两帧在飞」提交，按分配的行分工；
-/// 其中一块设备负责呈现，其余设备的结果经宿主回传到它的呈现缓冲。
+/// 多 GPU 采样调度：每块显卡各自维护历史缓冲与在飞提交，按自动平衡出的行份额分工；其中
+/// 一块设备负责呈现，其余设备的结果经宿主机回传到它的呈现缓冲。呈现设备的行按块提交，
+/// 这样界面自己的渲染 pass 不必排在整帧之后。
 pub struct PathTracer {
     workers: Vec<GpuWorker>,
     presenting: usize,
+    /// 显示刷新周期，用来决定分块排队上限。
+    present_interval: Duration,
     input: Option<TraceInput>,
     read_index: usize,
     frame_index: u32,
@@ -298,7 +332,28 @@ pub struct PathTracer {
     /// 已提交帧的引导线快照，按帧序号奇偶保存。
     guide_frames: GuideFrames,
     last_key: Option<TraceKey>,
-    last_allocation: Option<DeviceAllocation>,
+    /// 各设备承担的行份额；启动时均分，之后由标定按整帧时间定下来。
+    weights: Vec<f32>,
+    /// 行分工标定的状态机；标定完成后不再改变份额。
+    calibration: balance::Calibration,
+    /// 标定结果里待生效的份额，在发布之后统一应用，避免打断正在进行的发布时间。
+    pending_share: Option<f32>,
+    /// 当前帧的画面特征（视投影与视口尺寸），用来判断两次发布之间画面有没有变。
+    current_scene: SceneSignature,
+    /// 上一次发布时的画面特征。
+    published_scene: Option<SceneSignature>,
+    /// 正在按块提交的帧；为 `None` 表示上一帧已经提交完毕。
+    open: Option<OpenFrame>,
+    /// 已经报告给 Tracy 的（块数，在飞块数）；节奏变化时才再报一次。
+    pacing_reported: Option<(usize, usize)>,
+}
+
+/// 决定"画面开销是否可比"的最小特征：视投影与视口尺寸。标定用它判断两次发布之间有没有变化。
+#[derive(Clone, Copy, PartialEq)]
+struct SceneSignature {
+    view_projection: [[f32; 4]; 4],
+    width: u32,
+    height: u32,
 }
 
 /// 一帧内所有 GPU 共享的相机与随机序列参数。
@@ -317,15 +372,18 @@ impl PathTracer {
             .iter()
             .position(|(_, _, _, presenting)| *presenting)
             .expect("至少需要一个负责呈现的 GPU");
-        let workers = gpus
+        let workers: Vec<GpuWorker> = gpus
             .into_iter()
             .map(|(id, device, queue, presenting)| {
                 GpuWorker::new(id, device, queue, presenting, backend)
             })
             .collect();
+        let weights = balance::even_weights(workers.len());
+        let calibration = balance::Calibration::new(workers.len());
         Self {
             workers,
             presenting,
+            present_interval: DEFAULT_PRESENT_INTERVAL,
             input: None,
             read_index: 0,
             frame_index: 0,
@@ -337,7 +395,17 @@ impl PathTracer {
             published_frame: None,
             guide_frames: GuideFrames::default(),
             last_key: None,
-            last_allocation: None,
+            weights,
+            calibration,
+            pending_share: None,
+            current_scene: SceneSignature {
+                view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                width: 0,
+                height: 0,
+            },
+            published_scene: None,
+            open: None,
+            pacing_reported: None,
         }
     }
 }
@@ -379,6 +447,7 @@ struct CameraUniform {
     viewport_frame: [u32; 4],
     path_settings: [u32; 4],
     path_parameters: [f32; 4],
+    /// `x`/`y` 本次调度的起始行与行数，`z`/`w` 本设备负责的起始行与行数。
     row_bounds: [u32; 4],
 }
 
@@ -469,16 +538,42 @@ fn random_frame_seed() -> u32 {
         .finish() as u32
 }
 
+/// [`PathTracer::render_frame`] 的一次结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceStep {
+    /// 本帧的所有块都已提交，可以继续下一 tick。
+    Submitted,
+    /// 还有块在等完成回调，或有帧尚未退休；稍后重试即可。
+    Busy,
+    /// 呈现设备无法提交，调用方应停止。
+    Failed,
+}
+
 impl PathTracer {
-    /// 渲染一个 tick 的帧。所有 GPU 各自提交本帧分到的行（两帧在飞），负责呈现的设备直接写
-    /// 呈现缓冲，其余设备在等到更早的提交后回传结果。
-    /// 返回 `false` 表示呈现设备提交失败，调用方应停止后续 tick。
+    /// 告知显示的刷新周期，用来决定每个 tick 允许排队的路径追踪工作量。
+    ///
+    /// 排队上限是刷新周期的一部分，并夹在 [`MIN_QUEUE_HORIZON`] 与 [`MAX_QUEUE_HORIZON`]
+    /// 之间；目标块时长与在飞块数由它推出，因此界面自己的渲染 pass 只排在这么多工作之后，
+    /// 世界帧再重也不会让界面错过垂直同步。
+    pub fn set_present_interval(&mut self, present_interval: Duration) {
+        self.present_interval = present_interval;
+    }
+
+    /// 提交一个 tick 的帧。
+    ///
+    /// 呈现设备负责的行按块提交，块大小与在飞块数都按显示刷新周期算出（见
+    /// [`Self::set_present_interval`]），界面自己的渲染 pass 因此不必排在整帧之后。
+    /// 其余设备不分块：它们的队列与界面无关。
+    ///
+    /// 所有块都提交完毕时返回 [`TraceStep::Submitted`]，还有块在等完成回调时返回
+    /// [`TraceStep::Busy`]，调用方稍后重试即可；这里不会阻塞等待 GPU。已完成的帧会先被
+    /// 退休并发布。
     pub fn render_frame(
         &mut self,
         frame: TraceFrame,
         latest_frame: &RwLock<Option<LatestFrame>>,
-    ) -> bool {
-        let allocation = frame.allocation.clone();
+    ) -> TraceStep {
+        profile_scope!("trace.render_frame");
         let reflections = frame
             .settings
             .reflections
@@ -499,6 +594,11 @@ impl PathTracer {
             converge_blend_start,
             converge_blend_span,
         };
+        self.current_scene = SceneSignature {
+            view_projection: key.view_projection.to_cols_array_2d(),
+            width: key.width,
+            height: key.height,
+        };
         if self.last_key != Some(key) {
             self.last_key = Some(key);
             log::info!(
@@ -507,7 +607,7 @@ impl PathTracer {
                 frame.height,
                 frame.triangles.len(),
             );
-            self.input = Some(TraceInput {
+            let input = TraceInput {
                 width: frame.width,
                 height: frame.height,
                 world_revision: frame.world_revision,
@@ -525,28 +625,54 @@ impl PathTracer {
                 history_cap,
                 converge_blend_start,
                 converge_blend_span,
-            });
+            };
+            // 场景结构变化会让正在分块的帧失效：它的绑定组指向即将被替换的缓冲。
+            let scene_changed = self
+                .input
+                .as_ref()
+                .is_some_and(|previous| previous.scene_key() != input.scene_key());
+            self.input = Some(input);
+            if scene_changed {
+                self.restart_accumulation();
+            }
         }
 
-        if self.last_allocation.as_ref() != Some(&allocation) {
-            self.last_allocation = Some(allocation.clone());
-            self.restart_accumulation();
-        }
-
-        // 呈现设备的缓冲是所有设备结果的合成目标，必须始终可用；场景变化时它会被重建。
-        let buffers_rebuilt = {
-            let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
-            self.workers[self.presenting].ensure_buffers(input)
-        };
-        if buffers_rebuilt {
-            log::info!("Path tracing scene buffers rebuilt");
-            self.restart_accumulation();
-        }
         let (width, height) = {
             let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
             (input.width, input.height)
         };
         self.ensure_publish_buffers(width, height);
+
+        let assignments: Vec<Option<Range<u32>>> = balance::row_ranges(&self.weights, height)
+            .into_iter()
+            .map(Some)
+            .collect();
+
+        // 分到行或负责呈现的设备才算参与本帧；其余设备既不提交也不阻塞发布。
+        let active: Vec<bool> = (0..self.workers.len())
+            .map(|index| {
+                self.workers[index].presenting
+                    || assignments[index]
+                        .as_ref()
+                        .is_some_and(|rows| !rows.is_empty())
+            })
+            .collect();
+
+        // 每块参与本帧的设备都要有匹配当前场景的缓冲；重建意味着历史失效。
+        let rebuilt = {
+            let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
+            let mut rebuilt = false;
+            for (index, worker) in self.workers.iter_mut().enumerate() {
+                if active[index] {
+                    rebuilt |= worker.ensure_buffers(input);
+                }
+            }
+            rebuilt
+        };
+        if rebuilt {
+            log::info!("Path tracing scene buffers rebuilt");
+            self.restart_accumulation();
+        }
 
         let present_target = {
             let worker = &self.workers[self.presenting];
@@ -558,80 +684,273 @@ impl PathTracer {
             }
         };
 
-        let rows = allocation.row_ranges(height);
-        let mut assignments: Vec<Option<std::ops::Range<u32>>> = vec![None; self.workers.len()];
-        for (device_index, range) in &rows {
-            let id = &allocation.devices[*device_index].id;
-            if let Some(position) = self.workers.iter().position(|worker| &worker.id == id) {
-                assignments[position] = Some(range.clone());
-            }
+        // 先补满在飞额度再退休上一帧：退休其它显卡的结果要阻塞世界线程回读，
+        // 提前提交的块能让呈现设备在这段时间里继续算。
+        for worker in &mut self.workers {
+            worker.poll_progress();
         }
-
-        // 先让每块设备退休自己最旧的一次提交，等所有设备都把同一帧算完再发布，
-        // 否则各设备进度不同，屏幕上会同时出现不同帧的行（撕裂）。
-        let active: Vec<bool> = (0..self.workers.len())
-            .map(|index| {
-                self.workers[index].presenting
-                    || assignments[index]
-                        .as_ref()
-                        .is_some_and(|rows| !rows.is_empty())
-            })
-            .collect();
+        let submitted = match self.advance_open() {
+            Ok(submitted) => submitted,
+            Err(()) => return TraceStep::Failed,
+        };
+        if submitted {
+            self.close_open();
+        }
+        // 等所有设备都把同一帧算完再发布，否则各设备进度不同，屏幕上会同时出现不同帧的行。
         if let Some(completed) = self.retire_completed_frame(&present_target, &active) {
             self.publish(completed, &present_target, latest_frame);
         }
+        if let Some(share) = self.pending_share.take() {
+            self.apply_share(share);
+        }
+        if !submitted {
+            return TraceStep::Busy;
+        }
 
-        let input = self.input.as_ref().expect("场景快照在 key 变化时写入");
-        let frame_index = self.frame_index;
-        let frame_seed = self.frame_seed;
-        let read_index = self.read_index;
-        let camera_moved = input.view_projection != self.previous_view_projection;
-        let params = FrameParams {
-            frame_index,
-            frame_seed,
-            camera_moved,
-            previous_view_projection: self.previous_view_projection,
-            read_index,
-        };
-        self.guide_frames.submit(
-            frame_index,
-            Arc::new(GuideFrame {
+        let saturated = self.workers.iter().enumerate().any(|(index, worker)| {
+            active.get(index).copied().unwrap_or(false) && worker.inflight.len() >= 2
+        });
+        if saturated {
+            return TraceStep::Busy;
+        }
+
+        self.open_frame(
+            GuideFrame {
                 segments: frame.guides.clone(),
                 view_projection: frame.view_projection,
                 pixels_per_world: frame.pixels_per_world,
-            }),
+            },
+            &assignments,
+            &active,
         );
-
-        for index in 0..self.workers.len() {
-            let rows = assignments[index].clone().unwrap_or(0..0);
-            if !self.workers[index].presenting && rows.is_empty() {
-                continue;
+        match self.advance_open() {
+            Ok(true) => {
+                self.close_open();
+                TraceStep::Submitted
             }
-            let submitted = self.workers[index].submit(input, &params, &rows);
-            if index == self.presenting && !submitted {
-                return false;
-            }
+            Ok(false) => TraceStep::Busy,
+            Err(()) => TraceStep::Failed,
         }
-
-        self.read_index = 1 - read_index;
-        self.previous_view_projection = input.view_projection;
-        self.frame_index = frame_index.saturating_add(1);
-        self.frame_seed = frame_seed.wrapping_add(0x9e37_79b9);
-        true
     }
 
-    /// 让每块设备退休自己最旧的一次提交，结果随之上传到呈现缓冲。
+    /// 用当前快照开始一帧：冻结输入、参数与引导线快照，并按上一帧实测耗时为呈现设备分块。
+    fn open_frame(
+        &mut self,
+        guides: GuideFrame,
+        assignments: &[Option<Range<u32>>],
+        active: &[bool],
+    ) {
+        let input = self
+            .input
+            .as_ref()
+            .expect("场景快照在 key 变化时写入")
+            .clone();
+        let frame_index = self.frame_index;
+        let camera_moved = input.view_projection != self.previous_view_projection;
+        let params = FrameParams {
+            frame_index,
+            frame_seed: self.frame_seed,
+            camera_moved,
+            previous_view_projection: self.previous_view_projection,
+            read_index: self.read_index,
+        };
+        let geometry_needed = frame_index == 0 || camera_moved;
+        let pacing = Pacing::for_present_interval(self.present_interval);
+        let workers: Vec<OpenWorker> = self
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(index, worker)| {
+                let rows = assignments[index].clone().unwrap_or(0..0);
+                let count = if worker.presenting {
+                    chunks_for(
+                        worker.chunks_last_frame,
+                        worker.chunk_duration(),
+                        pacing.chunk,
+                    )
+                } else {
+                    1
+                };
+                let ranges = split_rows(&rows, count);
+                let last = ranges.len() - 1;
+                let chunks: Vec<Chunk> = ranges
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, rows)| Chunk {
+                        rows,
+                        geometry: index == 0 && geometry_needed,
+                        spatial: index == last,
+                    })
+                    .collect();
+                // 不参与本帧的设备直接视为提交完毕，否则永远等不到它的块。
+                let next = if active[index] { 0 } else { chunks.len() };
+                let per_chunk = worker.chunk_duration().unwrap_or(pacing.chunk);
+                OpenWorker {
+                    active: active[index],
+                    depth: pacing.depth(per_chunk),
+                    rows,
+                    chunks,
+                    next,
+                    last_done: None,
+                    submitted_at: None,
+                }
+            })
+            .collect();
+        let presenting = &workers[self.presenting];
+        let summary = (presenting.chunks.len(), presenting.depth);
+        // 节奏变化时立刻报一次，另外定期重报：连上 Tracy 之前发的会丢，只报变化就再也看不到了。
+        if self.pacing_reported != Some(summary)
+            || self.frame_index.is_multiple_of(PACING_REPORT_PERIOD)
+        {
+            self.pacing_reported = Some(summary);
+            let per_chunk = self.workers[self.presenting]
+                .chunk_duration()
+                .unwrap_or(pacing.chunk);
+            message(format!(
+                "trace pacing: {} chunks x {:.1} ms, {} in flight (horizon {:.1} ms); {}; {}",
+                summary.0,
+                per_chunk.as_secs_f64() * 1000.0,
+                summary.1,
+                pacing.horizon.as_secs_f64() * 1000.0,
+                self.share_report(),
+                self.load_report()
+            ));
+        }
+        self.open = Some(OpenFrame {
+            input,
+            params,
+            guides: Arc::new(guides),
+            workers,
+        });
+    }
+
+    /// 收下一帧的发布间隔，交给标定决定是否换分工。
+    ///
+    /// 换份额会让历史累积失效，所以只在启动后的标定阶段发生，标定完成后不再改动。
+    /// `scene_changed` 表示画面特征（视角或视口尺寸）与上一帧发布时不同。
+    fn calibrate(&mut self, interval: Option<Duration>, scene_changed: bool) {
+        if self.calibration.finished() {
+            return;
+        }
+        match self.calibration.observe(interval, scene_changed) {
+            Step::Observe => {}
+            Step::Probe(share) => self.pending_share = Some(share),
+            Step::Done(share) => {
+                self.pending_share = Some(share);
+                message(format!(
+                    "trace balance: samples {}",
+                    self.calibration.report()
+                ));
+            }
+        }
+    }
+
+    /// 按第一台设备的份额改写全部分工，并重置历史累积。
+    fn apply_share(&mut self, share: f32) {
+        let weights = balance::weights_for(share, self.workers.len());
+        if weights == self.weights {
+            return;
+        }
+        self.weights = weights;
+        self.restart_accumulation();
+        message(format!(
+            "trace balance: {share:.2}; {}",
+            self.share_report()
+        ));
+    }
+
+    /// 各卡的行份额，按设备顺序。
+    fn share_report(&self) -> String {
+        self.workers
+            .iter()
+            .zip(&self.weights)
+            .map(|(worker, weight)| format!("{} {:.0}%", worker.id, weight * 100.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// 各卡上一帧的行数与墙钟耗时，用来在 Tracy 里看出多卡分工是否失衡。
+    fn load_report(&self) -> String {
+        self.workers
+            .iter()
+            .map(|worker| {
+                let role = if worker.presenting {
+                    "present"
+                } else {
+                    "compute"
+                };
+                match worker.last_load {
+                    Some((rows, elapsed)) => format!(
+                        "{} {role} {rows} rows {:.1} ms",
+                        worker.id,
+                        elapsed.as_secs_f64() * 1000.0
+                    ),
+                    None => format!("{} {role} -", worker.id),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// 给正在提交的帧补满每块设备的在飞额度；返回是否所有块都已提交。
+    fn advance_open(&mut self) -> Result<bool, ()> {
+        let advanced = match self.open.as_mut() {
+            Some(open) => open.advance(&mut self.workers),
+            None => return Ok(true),
+        };
+        if advanced.is_err() {
+            log::error!("呈现设备无法提交路径追踪分块，停止渲染");
+            self.open = None;
+        }
+        advanced
+    }
+
+    /// 收尾一帧：记录在飞帧与引导线快照，并推进帧计数。
+    fn close_open(&mut self) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        let OpenFrame {
+            input,
+            params,
+            guides,
+            workers,
+            ..
+        } = open;
+        let frame_index = params.frame_index;
+        self.guide_frames.submit(frame_index, guides);
+        for (index, state) in workers.into_iter().enumerate() {
+            if !state.active {
+                continue;
+            }
+            let Some(done) = state.last_done else {
+                continue;
+            };
+            self.workers[index].inflight.push(WorkerFrame {
+                frame_index,
+                rows: state.rows,
+                done,
+                submitted_at: state.submitted_at.unwrap_or_else(Instant::now),
+                chunks: u32::try_from(state.chunks.len()).unwrap_or(1),
+            });
+        }
+        self.read_index = 1 - params.read_index;
+        self.previous_view_projection = input.view_projection;
+        self.frame_index = frame_index.saturating_add(1);
+        self.frame_seed = params.frame_seed.wrapping_add(0x9e37_79b9);
+    }
+
+    /// 让每块设备退休自己已完成的提交，结果随之上传到呈现缓冲。
     ///
     /// 只有所有参与本帧的设备都完成了同一帧才返回该帧序号（进度不齐时取最慢的那个），
     /// 并且不会重复返回已经发布过的帧。
     fn retire_completed_frame(&mut self, present: &PresentTarget, active: &[bool]) -> Option<u32> {
+        profile_scope!("trace.retire_completed_frame");
         let completed: Vec<Option<u32>> = self
             .workers
             .iter_mut()
             .map(|worker| {
-                if let Some(frame) = worker.retire_oldest(present) {
-                    worker.completed_frame = Some(frame);
-                }
+                worker.retire_completed(present);
                 worker.completed_frame
             })
             .collect();
@@ -652,6 +971,7 @@ impl PathTracer {
         present: &PresentTarget,
         latest_frame: &RwLock<Option<LatestFrame>>,
     ) {
+        profile_scope!("trace.publish");
         let Some(publish) = self.publish_buffers.as_ref() else {
             return;
         };
@@ -683,8 +1003,9 @@ impl PathTracer {
         present.queue.submit([encoder.finish()]);
 
         let now = Instant::now();
-        if let Some(previous) = self.last_publish_at {
-            let elapsed = now.duration_since(previous).as_secs_f32();
+        let interval = self.last_publish_at.map(|previous| now - previous);
+        if let Some(interval) = interval {
+            let elapsed = interval.as_secs_f32();
             if elapsed > 0.0 {
                 let current = elapsed.recip();
                 self.smoothed_fps = if self.smoothed_fps == 0.0 {
@@ -695,6 +1016,9 @@ impl PathTracer {
             }
         }
         self.last_publish_at = Some(now);
+        let scene_changed = self.published_scene != Some(self.current_scene);
+        self.published_scene = Some(self.current_scene);
+        self.calibrate(interval, scene_changed);
 
         *latest_frame.write().unwrap() = Some(LatestFrame {
             pixels: published_display,
@@ -708,6 +1032,7 @@ impl PathTracer {
 
     /// 呈现缓冲按视口尺寸创建，分辨率变化时重建。
     fn ensure_publish_buffers(&mut self, width: u32, height: u32) {
+        profile_scope!("trace.ensure_publish_buffers");
         let matches = self
             .publish_buffers
             .as_ref()
@@ -719,11 +1044,12 @@ impl PathTracer {
         self.publish_buffers = Some(create_publish_buffers(&device, width, height));
     }
 
-    /// 丢弃所有设备的在飞提交与历史结果，从第 0 帧重新累积。
+    /// 丢弃正在分块的帧、所有设备的在飞提交与历史结果，从第 0 帧重新累积。
     ///
-    /// 只在历史缓冲失效时调用：场景缓冲重建或设备分配变化。仅相机或参数变化不重置，
-    /// 否则时序积累与「两帧在飞」的节流都会被打断。
+    /// 只在历史缓冲失效时调用：场景缓冲重建或自动平衡改了行分工。仅相机或参数变化不重置，
+    /// 否则时序积累与分块提交都会被打断。
     fn restart_accumulation(&mut self) {
+        self.open = None;
         self.frame_index = 0;
         self.read_index = 0;
         self.previous_view_projection = Mat4::IDENTITY.to_cols_array_2d();
@@ -749,11 +1075,171 @@ fn completed_frame(active: &[bool], completed: &[Option<u32>]) -> Option<u32> {
     slowest
 }
 
-/// 一次在飞提交：提交序号与它负责的像素行。
+/// 一次已提交的帧：帧序号、它负责的像素行、最后一块的完成标记与首块提交时刻。
 struct WorkerFrame {
-    submission: Option<wgpu::SubmissionIndex>,
     frame_index: u32,
-    rows: std::ops::Range<u32>,
+    rows: Range<u32>,
+    /// 本帧最后一块的完成标记；置位时整帧结果可读。
+    done: Arc<AtomicBool>,
+    /// 首块提交的时刻与块数，用于测量单块耗时来决定下一帧的分块数。
+    submitted_at: Instant,
+    chunks: u32,
+}
+
+/// 其它显卡把本帧结果回传到呈现缓冲的过程：一次拷贝加一次异步映射。
+struct Upload {
+    frame_index: u32,
+    rows: Range<u32>,
+    /// 像素行在前、空间频率在后，共用一次映射。
+    staging: Buffer,
+    size: u64,
+    /// 回读缓冲里像素段占的字节数。
+    display_bytes: usize,
+    mapped: Arc<AtomicBool>,
+}
+
+/// 正在按块提交的一帧：快照、参数与每块设备的提交进度。
+///
+/// 分块让长帧不再一次性占住队列：界面自己的渲染 pass 只排在按显示刷新周期算出的那一小段
+/// 路径追踪工作之后，而不是排在整帧之后。
+struct OpenFrame {
+    input: TraceInput,
+    params: FrameParams,
+    /// 与本帧画面同一相机的引导线快照，随帧一起发布。
+    guides: Arc<GuideFrame>,
+    workers: Vec<OpenWorker>,
+}
+
+/// 一块设备在正在提交的帧里的分块进度。
+struct OpenWorker {
+    active: bool,
+    /// 本帧允许同时在飞的块数，按显示刷新周期与实测单块耗时算出。
+    depth: usize,
+    /// 本设备负责的整段像素行；几何阶段、遮罩阶段与结果回读都按整段处理。
+    rows: Range<u32>,
+    chunks: Vec<Chunk>,
+    next: usize,
+    /// 最后一块的完成标记，帧提交完毕时交给 [`WorkerFrame`]。
+    last_done: Option<Arc<AtomicBool>>,
+    submitted_at: Option<Instant>,
+}
+
+/// 一帧中的一块：本次 `trace` 的行范围，以及是否附带整段几何阶段或遮罩阶段。
+struct Chunk {
+    rows: Range<u32>,
+    /// 帧首块在相机移动或第 0 帧时跑整段几何阶段，后续块可以直接复用其中心命中。
+    geometry: bool,
+    /// 帧尾块的 `trace` 都已提交，此时才生成整段边缘遮罩。
+    spatial: bool,
+}
+
+impl OpenFrame {
+    /// 尽量把每块设备的在飞块数补满；返回是否所有块都已提交。
+    ///
+    /// 呈现设备提交失败时返回 `Err`，调用方应停止。
+    fn advance(&mut self, workers: &mut [GpuWorker]) -> Result<bool, ()> {
+        for (index, open) in self.workers.iter_mut().enumerate() {
+            if !open.active {
+                continue;
+            }
+            let worker = &mut workers[index];
+            worker.reap_chunks();
+            while open.next < open.chunks.len() && worker.chunks_in_flight.len() < open.depth {
+                let first = open.next == 0;
+                let done = Arc::new(AtomicBool::new(false));
+                let submitted = worker.submit_chunk(
+                    &self.input,
+                    &self.params,
+                    &open.chunks[open.next],
+                    &open.rows,
+                    done.clone(),
+                );
+                if !submitted {
+                    if worker.presenting {
+                        return Err(());
+                    }
+                    log::error!("显卡 {} 无法提交路径追踪分块，跳过该块", worker.id);
+                    done.store(true, Ordering::Release);
+                }
+                if first {
+                    open.submitted_at = Some(Instant::now());
+                }
+                worker.chunks_in_flight.push_back(done.clone());
+                open.last_done = Some(done);
+                open.next += 1;
+            }
+        }
+        Ok(self
+            .workers
+            .iter()
+            .all(|open| open.next == open.chunks.len()))
+    }
+}
+
+/// 一帧要切成的块数：让单块耗时落在目标上。
+///
+/// 上一帧的"块数 × 单块耗时"就是这一帧的总开销估计（单块耗时里已经含了每块的固定开销），
+/// 除以目标即得块数。单块耗时是上界估计，因此偏保守（块偏少、偏长），不会越切越碎。
+///
+/// 每帧最多把块数改变一倍：一次异常样本（场景换了一下、窗口改大小）不该让节奏来回摆。
+/// 还没有样本时沿用上一帧的块数；连块数都没有（首帧）时整帧提交一遍，下一帧再按实测值细分。
+fn chunks_for(previous: Option<u32>, per_chunk: Option<Duration>, target: Duration) -> u32 {
+    let Some(chunks) = previous else {
+        return 1;
+    };
+    let chunks = chunks.max(1);
+    let Some(per_chunk) = per_chunk else {
+        return chunks;
+    };
+    if target.is_zero() {
+        return chunks;
+    }
+    let scaled = f64::from(chunks) * per_chunk.as_secs_f64() / target.as_secs_f64();
+    let limit = f64::from(chunks);
+    (scaled.clamp(limit / 2.0, limit * 2.0).round() as u32).clamp(1, MAX_CHUNKS)
+}
+
+/// 由显示刷新周期推出的提交节奏。
+struct Pacing {
+    /// 界面自己的渲染 pass 最多排在这么多路径追踪工作之后。
+    horizon: Duration,
+    /// 单块的目标 GPU 耗时。
+    chunk: Duration,
+}
+
+impl Pacing {
+    fn for_present_interval(present_interval: Duration) -> Self {
+        let horizon = present_interval
+            .mul_f32(QUEUE_HORIZON_SHARE)
+            .clamp(MIN_QUEUE_HORIZON, MAX_QUEUE_HORIZON);
+        Self {
+            horizon,
+            chunk: (horizon / CHUNKS_PER_HORIZON).clamp(MIN_CHUNK, MAX_CHUNK),
+        }
+    }
+
+    /// 同时在飞的块数。
+    ///
+    /// 排队按 GPU 时间而不是块数衡量：块很短时多排几块才不会让 GPU 空转，块很长时少排几块
+    /// 才不会把界面挡在整块之后。四舍五入而不是向上取整，避免排队时间明显超出上限。
+    fn depth(&self, per_chunk: Duration) -> usize {
+        let per_chunk = per_chunk.as_secs_f64().max(0.000_1);
+        let depth = (self.horizon.as_secs_f64() / per_chunk).round() as usize;
+        depth.clamp(MIN_CHUNKS_IN_FLIGHT, MAX_CHUNKS_IN_FLIGHT)
+    }
+}
+
+/// 把 `rows` 切成 `chunks` 段连续行；空范围只产生一段空范围。
+fn split_rows(rows: &Range<u32>, chunks: u32) -> Vec<Range<u32>> {
+    let count = u64::from(rows.len() as u32);
+    let chunks = u64::from(chunks.max(1).min(rows.len() as u32).max(1));
+    (0..chunks)
+        .map(|index| {
+            let start = u64::from(rows.start) + count * index / chunks;
+            let end = u64::from(rows.start) + count * (index + 1) / chunks;
+            start as u32..end as u32
+        })
+        .collect()
 }
 
 /// 呈现设备的合成目标；其它显卡按帧序号奇偶把结果写进对应的那组缓冲。
@@ -773,8 +1259,9 @@ impl PresentTarget {
     }
 }
 
-/// 一块参与采样的显卡。设备之间完全对等，各自持有管线、历史缓冲与「两帧在飞」提交；
-/// 区别仅在于负责呈现的设备直接把结果写进呈现缓冲，其余设备在旧提交完成后回读结果并上传。
+/// 一块参与采样的显卡。设备之间完全对等，各自持有管线、历史缓冲与在飞提交；
+/// 区别仅在于负责呈现的设备把结果直接写进呈现缓冲（它的提交还会分块），
+/// 其余设备在提交完成后回读结果并上传。
 struct GpuWorker {
     id: String,
     device: Arc<Device>,
@@ -783,9 +1270,27 @@ struct GpuWorker {
     profiler: GpuProfiler,
     presenting: bool,
     buffers: Option<TraceBuffers>,
-    inflight: InflightSubmissions<WorkerFrame>,
+    inflight: InflightSubmissions,
+    /// 已提交但还没观察完成的块，按提交顺序排队，用来限制在飞块数。
+    chunks_in_flight: VecDeque<Arc<AtomicBool>>,
+    /// 正在回传的帧结果；同一时刻最多一个。
+    upload: Option<Upload>,
+    /// 回传用的回读缓冲，按需扩到需要的大小后复用。
+    staging: Option<(Buffer, u64)>,
+    /// 上一帧的块数，用来推算下一帧该切多少块。
+    chunks_last_frame: Option<u32>,
+    /// 最近若干帧的"整帧耗时 ÷ 块数"。这就是单块耗时的上界（帧耗时里含空转），
+    /// 取其中最小的一份作为估计值，空转严重的帧自然被排除掉。
+    frame_chunk_times: VecDeque<Duration>,
     /// 该设备最近一次退休完成、结果已经上传的帧。
     completed_frame: Option<u32>,
+    /// 上一帧的分工与耗时（行数，从提交到观察到 GPU 完成的耗时），用来观测各卡的实测吞吐。
+    ///
+    /// 计时在观察到 `done` 时结束，不包含之后跨卡回传与映射的往返，那段延迟与显卡快慢无关，
+    /// 混进来会让慢卡显得更慢、把行分工推向失衡。
+    last_load: Option<(u32, Duration)>,
+    /// 非呈现设备观察到 GPU 完成时的耗时，等回传结束后随 `record_frame` 一并记录。
+    pending_load: Option<Duration>,
 }
 
 impl GpuWorker {
@@ -816,12 +1321,20 @@ impl GpuWorker {
             presenting,
             buffers: None,
             inflight: InflightSubmissions::default(),
+            chunks_in_flight: VecDeque::new(),
+            upload: None,
+            staging: None,
+            chunks_last_frame: None,
+            frame_chunk_times: VecDeque::new(),
             completed_frame: None,
+            last_load: None,
+            pending_load: None,
         }
     }
 
     /// 确保历史缓冲与当前场景匹配；返回 `true` 表示缓冲被重建、旧的在飞结果已失效。
     fn ensure_buffers(&mut self, input: &TraceInput) -> bool {
+        profile_scope!("trace.worker.ensure_buffers");
         let scene_key = input.scene_key();
         if self
             .buffers
@@ -838,204 +1351,348 @@ impl GpuWorker {
         false
     }
 
-    /// 编码并提交本帧分到的 `rows`，并用自己的 GPU 上下文记录两个计算阶段的耗时。
-    fn submit(
+    /// 编码并提交一块：`chunk` 是本次 `trace` 的行范围，`worker_rows` 是本设备负责的整段
+    /// 范围。几何阶段与末尾的遮罩阶段都按整段调度：遮罩要读相邻行，按块裁剪会在块边界留下接缝。
+    ///
+    /// `geometry` 表示这块是否附带整段几何阶段（只在帧首块且本帧需要时），`spatial` 表示是否
+    /// 附带整段遮罩阶段（只在帧尾块，此时整帧的 `trace` 都已提交）。成功时把 `done` 挂到提交
+    /// 完成回调上；返回 `false` 表示本设备无法提交。
+    #[allow(
+        clippy::let_unit_value,
+        reason = "profile_span! 在未启用 profile 时展开为 ()"
+    )]
+    fn submit_chunk(
         &mut self,
         input: &TraceInput,
         params: &FrameParams,
-        rows: &std::ops::Range<u32>,
+        chunk: &Chunk,
+        worker_rows: &Range<u32>,
+        done: Arc<AtomicBool>,
     ) -> bool {
-        let count = u32::try_from(rows.len()).unwrap_or(0);
+        // 按角色分开命名：Tracy 里才能把每块提交和同一张卡上的 GPU 区间对上，量出
+        // "提交 → GPU 真正开始"的延迟。
+        let _submit_span = if self.presenting {
+            profile_span!("trace.worker.submit.present")
+        } else {
+            profile_span!("trace.worker.submit.compute")
+        };
+        let count = u32::try_from(chunk.rows.len()).unwrap_or(0);
+        let worker_count = u32::try_from(worker_rows.len()).unwrap_or(0);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("path tracing frame"),
+                label: Some("path tracing chunk"),
             });
         self.profiler.begin_frame();
-        if count > 0 {
-            if self.ensure_buffers(input) {
-                self.clear_inflight();
-            }
-            let Some(buffers) = self.buffers.as_ref() else {
-                return false;
-            };
-            let width = buffers.width;
-            let geometry_needed = params.frame_index == 0 || params.camera_moved;
-            let camera_uniform = CameraUniform {
-                inverse_view_projection: input.inverse_view_projection,
-                previous_view_projection: params.previous_view_projection,
-                camera_position: input.camera_position,
-                forward: input.camera_forward,
-                viewport_frame: [
-                    input.width,
-                    input.height,
-                    params.frame_index,
-                    params.frame_seed,
-                ],
-                path_settings: [
-                    input.reflections,
-                    input.samples,
-                    u32::from(params.camera_moved),
-                    u32::from(geometry_needed),
-                ],
-                path_parameters: [
-                    input.history_cap as f32,
-                    input.converge_blend_start as f32,
-                    input.converge_blend_span as f32,
-                    0.0,
-                ],
-                row_bounds: [rows.start, count, 0, 0],
-            };
-            self.queue
-                .write_buffer(&buffers.camera, 0, bytemuck::bytes_of(&camera_uniform));
-            let bind_group =
-                buffers.bind_groups[params.frame_index as usize % 2][params.read_index].clone();
-            let groups_x = width.div_ceil(WORKGROUP_SIZE);
-            let groups_y = count.div_ceil(WORKGROUP_SIZE);
-            if geometry_needed {
-                self.profiler.begin_region(&mut encoder, 0);
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("path tracing geometry"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipelines.geometry);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.dispatch_workgroups(groups_x, groups_y, 1);
-                }
-                self.profiler.end_region(&mut encoder, 0);
-            }
-            self.profiler.begin_region(&mut encoder, 1);
+        let Some(buffers) = self.buffers.as_ref() else {
+            return false;
+        };
+        let width = buffers.width;
+        let geometry_needed = params.frame_index == 0 || params.camera_moved;
+        let camera_uniform = CameraUniform {
+            inverse_view_projection: input.inverse_view_projection,
+            previous_view_projection: params.previous_view_projection,
+            camera_position: input.camera_position,
+            forward: input.camera_forward,
+            viewport_frame: [
+                input.width,
+                input.height,
+                params.frame_index,
+                params.frame_seed,
+            ],
+            path_settings: [
+                input.reflections,
+                input.samples,
+                u32::from(params.camera_moved),
+                u32::from(geometry_needed),
+            ],
+            path_parameters: [
+                input.history_cap as f32,
+                input.converge_blend_start as f32,
+                input.converge_blend_span as f32,
+                0.0,
+            ],
+            row_bounds: [chunk.rows.start, count, worker_rows.start, worker_count],
+        };
+        self.queue
+            .write_buffer(&buffers.camera, 0, bytemuck::bytes_of(&camera_uniform));
+        let bind_group =
+            buffers.bind_groups[params.frame_index as usize % 2][params.read_index].clone();
+        let groups_x = width.div_ceil(WORKGROUP_SIZE);
+        if chunk.geometry && worker_count > 0 {
+            self.profiler.begin_region(&mut encoder, 0);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("path tracing"),
+                    label: Some("path tracing geometry"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipelines.trace);
+                pass.set_pipeline(&self.pipelines.geometry);
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups_x, groups_y, 1);
+                pass.dispatch_workgroups(groups_x, worker_count.div_ceil(WORKGROUP_SIZE), 1);
             }
-            // 边缘遮罩取自本帧的锚点与视深度，必须在 `trace` 之后。
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("path tracing spatial frequency"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipelines.spatial);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups_x, groups_y, 1);
-            }
-            self.profiler.end_region(&mut encoder, 1);
+            self.profiler.end_region(&mut encoder, 0);
         }
+        self.profiler.begin_region(&mut encoder, 1);
+        if count > 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("path tracing"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.trace);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, count.div_ceil(WORKGROUP_SIZE), 1);
+        }
+        // 边缘遮罩取自本帧的锚点与视深度，必须在整帧的 `trace` 之后。
+        if chunk.spatial && worker_count > 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("path tracing spatial frequency"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.spatial);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, worker_count.div_ceil(WORKGROUP_SIZE), 1);
+        }
+        self.profiler.end_region(&mut encoder, 1);
         self.profiler.finish(&mut encoder);
         let submission = self.queue.submit([encoder.finish()]);
         self.profiler.submitted();
         self.profiler.report();
-        // 呈现设备即使一行都没分到也要记录提交，其它设备靠它判断整帧是否完成。
-        self.inflight.push(Some(WorkerFrame {
-            submission,
-            frame_index: params.frame_index,
-            rows: rows.clone(),
-        }));
+        match submission {
+            Some(_) => self
+                .queue
+                .on_submitted_work_done(move || done.store(true, Ordering::Release)),
+            None => done.store(true, Ordering::Release),
+        }
         true
     }
 
-    /// 等待更早的那次提交完成；非呈现设备随即把结果回读并上传到呈现缓冲。
-    /// 返回该次提交对应的帧序号，没有在飞提交时为 `None`。
-    fn retire_oldest(&mut self, present: &PresentTarget) -> Option<u32> {
-        let oldest = self.inflight.take_wait_target()?;
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: oldest.submission,
-            timeout: None,
-        });
-        if self.presenting {
-            return Some(oldest.frame_index);
+    /// 收下已经完成的块，把在飞额度让给下一块。
+    fn reap_chunks(&mut self) {
+        while self
+            .chunks_in_flight
+            .front()
+            .is_some_and(|done| done.load(Ordering::Acquire))
+        {
+            self.chunks_in_flight.pop_front();
         }
-        let Some(buffers) = self.buffers.as_ref() else {
-            return Some(oldest.frame_index);
+    }
+
+    /// 单块 GPU 耗时的估计值：最近若干帧里最小的"整帧耗时 ÷ 块数"。
+    ///
+    /// 帧耗时里含空转，所以每个样本都是真实值的上界；取最小值等于挑最不空的那一帧，
+    /// 因此估算不会被空转一路喂大——这正是"块越切越碎、空转越多"的老路。
+    fn chunk_duration(&self) -> Option<Duration> {
+        self.frame_chunk_times.iter().copied().min()
+    }
+
+    /// 非阻塞地推进设备状态，让提交完成回调得到执行。
+    fn poll_progress(&self) {
+        profile_scope!("trace.worker.poll");
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// 退休已经完成的最旧提交；非呈现设备要把结果回传到呈现缓冲之后才算退休。
+    ///
+    /// 回传分成两步、跨 tick 推进：先提交拷贝并请求映射，映射完成后再写进呈现缓冲。任何一步
+    /// 没就绪都直接返回，因此这里从不等待 GPU。
+    #[allow(
+        clippy::let_unit_value,
+        reason = "profile_span! 在未启用 profile 时展开为 ()"
+    )]
+    fn retire_completed(&mut self, present: &PresentTarget) {
+        profile_scope!("trace.worker.retire");
+        if self.upload.is_some() {
+            self.finish_upload(present);
+            return;
+        }
+        let Some(oldest) = self.inflight.front() else {
+            return;
         };
-        let count = u32::try_from(oldest.rows.len()).unwrap_or(0);
-        if count == 0 {
-            return Some(oldest.frame_index);
+        if !oldest.done.load(Ordering::Acquire) {
+            return;
         }
+        // 观察到 GPU 完成的时刻：它与上一个 GPU 区间之间的空隙就是完成回调的延迟。
+        let _done_span = if self.presenting {
+            profile_span!("trace.worker.done.present")
+        } else {
+            profile_span!("trace.worker.done.compute")
+        };
+        let elapsed = Instant::now().saturating_duration_since(oldest.submitted_at);
+        if self.presenting || oldest.rows.is_empty() {
+            let Some(oldest) = self.inflight.pop_front() else {
+                return;
+            };
+            self.completed_frame = Some(oldest.frame_index);
+            self.record_frame(&oldest, elapsed);
+            return;
+        }
+        self.pending_load = Some(elapsed);
+        let frame_index = oldest.frame_index;
+        let rows = oldest.rows.clone();
+        if !self.begin_upload(frame_index, &rows) {
+            log::error!("显卡 {} 的第 {frame_index} 帧无法开始回传", self.id);
+            let Some(oldest) = self.inflight.pop_front() else {
+                return;
+            };
+            self.completed_frame = Some(oldest.frame_index);
+            self.record_frame(&oldest, elapsed);
+        }
+    }
+
+    /// 记录一帧的块数、"整帧耗时 ÷ 块数"与本帧实测负荷，供下一帧推算分块数与行份额。
+    ///
+    /// 块数一变就丢掉旧样本：那些样本测的是另一种切法，留着会让估计值滞后于当前切法，
+    /// 块数在几次修改之间来回摆（实测会形成 4↔9 的锯齿）。
+    fn record_frame(&mut self, frame: &WorkerFrame, elapsed: Duration) {
+        self.last_load = Some((u32::try_from(frame.rows.len()).unwrap_or(0), elapsed));
+        if self.chunks_last_frame != Some(frame.chunks) {
+            self.frame_chunk_times.clear();
+        }
+        self.chunks_last_frame = Some(frame.chunks);
+        self.frame_chunk_times
+            .push_back(elapsed / frame.chunks.max(1));
+        while self.frame_chunk_times.len() > FRAME_TIME_SAMPLES {
+            self.frame_chunk_times.pop_front();
+        }
+    }
+
+    /// 把本帧负责的行拷进回读缓冲并请求映射；返回 `false` 表示无法提交。
+    fn begin_upload(&mut self, frame_index: u32, rows: &Range<u32>) -> bool {
+        profile_scope!("trace.upload.begin");
+        let Some(buffers) = self.buffers.as_ref() else {
+            return false;
+        };
+        let count = u32::try_from(rows.len()).unwrap_or(0);
         let width = u64::from(buffers.width);
         let row_pixels = u64::from(count) * width;
-        let display_offset = u64::from(oldest.rows.start) * width * 16;
-        let Some(display_bytes) = read_buffer_blocking(
-            &self.device,
-            &self.queue,
-            &buffers.display[oldest.frame_index as usize % 2],
-            display_offset,
-            row_pixels * 16,
-        ) else {
-            log::error!("显卡 {} 的第 {} 帧回读失败", self.id, oldest.frame_index);
-            return Some(oldest.frame_index);
+        let display_bytes = row_pixels * 16;
+        let frequency_bytes = row_pixels * 4;
+        let size = display_bytes + frequency_bytes;
+        if size == 0 {
+            return false;
+        }
+        let staging = match self.staging.take() {
+            Some((buffer, capacity)) if capacity >= size => buffer,
+            _ => self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("path tracing result staging"),
+                size,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
         };
-        let frequency_offset = u64::from(oldest.rows.start) * width * 4;
-        let Some(frequency_bytes) = read_buffer_blocking(
-            &self.device,
-            &self.queue,
-            &buffers.spatial_frequency[oldest.frame_index as usize % 2],
-            frequency_offset,
-            row_pixels * 4,
-        ) else {
-            log::error!("显卡 {} 的第 {} 帧回读失败", self.id, oldest.frame_index);
-            return Some(oldest.frame_index);
-        };
-        present.queue.write_buffer(
-            present.display(oldest.frame_index),
-            display_offset,
-            &display_bytes,
+        let parity = frame_index as usize % 2;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("path tracing result copy"),
+            });
+        encoder.copy_buffer_to_buffer(
+            &buffers.display[parity],
+            u64::from(rows.start) * width * 16,
+            &staging,
+            0,
+            display_bytes,
         );
-        present.queue.write_buffer(
-            present.frequency(oldest.frame_index),
-            frequency_offset,
-            &frequency_bytes,
+        encoder.copy_buffer_to_buffer(
+            &buffers.spatial_frequency[parity],
+            u64::from(rows.start) * width * 4,
+            &staging,
+            display_bytes,
+            frequency_bytes,
         );
-        Some(oldest.frame_index)
+        let submission = self.queue.submit([encoder.finish()]);
+        if submission.is_none() {
+            return false;
+        }
+        let mapped = Arc::new(AtomicBool::new(false));
+        let flag = mapped.clone();
+        staging
+            .slice(..size)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if result.is_ok() {
+                    flag.store(true, Ordering::Release);
+                }
+            });
+        self.upload = Some(Upload {
+            frame_index,
+            rows: rows.clone(),
+            staging,
+            size,
+            display_bytes: usize::try_from(display_bytes).unwrap_or(0),
+            mapped,
+        });
+        true
     }
 
-    /// 丢弃在飞提交记录；设备换场景或分配变化时调用。
-    fn clear_inflight(&mut self) {
-        self.inflight = InflightSubmissions::default();
-        self.completed_frame = None;
-    }
-}
-
-/// 阻塞读取 `buffer` 的一段字节；用于把其它显卡的结果取回宿主。
-fn read_buffer_blocking(
-    device: &Device,
-    queue: &Queue,
-    buffer: &Buffer,
-    offset: u64,
-    size: u64,
-) -> Option<Vec<u8>> {
-    if size == 0 {
-        return Some(Vec::new());
-    }
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let slice = buffer.slice(offset..offset + size);
-    wgpu::util::DownloadBuffer::read_buffer(device, queue, &slice, move |result| {
-        let _ = sender.send(result);
-    });
-    for _ in 0..100_000 {
-        match receiver.try_recv() {
-            Ok(Ok(download)) => return Some(download.to_vec()),
-            Ok(Err(error)) => {
-                log::error!("其它显卡结果回读失败：{error:?}");
-                return None;
+    /// 映射完成后把回读缓冲写进呈现缓冲；还没映射好时什么都不做，等下一个 tick。
+    fn finish_upload(&mut self, present: &PresentTarget) {
+        let Some(upload) = self.upload.as_ref() else {
+            return;
+        };
+        if !upload.mapped.load(Ordering::Acquire) {
+            return;
+        }
+        profile_scope!("trace.upload.apply");
+        let Some(upload) = self.upload.take() else {
+            return;
+        };
+        let Upload {
+            frame_index,
+            rows,
+            staging,
+            size,
+            display_bytes,
+            ..
+        } = upload;
+        if let Some(buffers) = self.buffers.as_ref() {
+            let width = u64::from(buffers.width);
+            let display_offset = u64::from(rows.start) * width * 16;
+            let frequency_offset = u64::from(rows.start) * width * 4;
+            match staging.slice(..size).get_mapped_range() {
+                Ok(mapped) => {
+                    present.queue.write_buffer(
+                        present.display(frame_index),
+                        display_offset,
+                        &mapped[..display_bytes],
+                    );
+                    present.queue.write_buffer(
+                        present.frequency(frame_index),
+                        frequency_offset,
+                        &mapped[display_bytes..],
+                    );
+                    drop(mapped);
+                }
+                Err(error) => log::error!("显卡 {} 的回传缓冲无法读取：{error:?}", self.id),
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                let _ = device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                });
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+        }
+        staging.unmap();
+        self.staging = Some((staging, size));
+        self.completed_frame = Some(frame_index);
+        if self
+            .inflight
+            .front()
+            .is_some_and(|frame| frame.frame_index == frame_index)
+            && let Some(frame) = self.inflight.pop_front()
+        {
+            let elapsed = self
+                .pending_load
+                .take()
+                .unwrap_or_else(|| Instant::now().saturating_duration_since(frame.submitted_at));
+            self.record_frame(&frame, elapsed);
         }
     }
-    log::error!("其它显卡结果回读超时");
-    None
+
+    /// 丢弃在飞提交记录；设备换场景或行分工变化时调用。
+    ///
+    /// 每帧带着自己的完成标记，旧提交稍后到达的回调只会置位已经丢弃的标记。
+    fn clear_inflight(&mut self) {
+        self.inflight.clear();
+        self.chunks_in_flight.clear();
+        self.upload = None;
+        self.staging = None;
+        self.completed_frame = None;
+        self.pending_load = None;
+    }
 }
 
 fn create_trace_buffers(
@@ -1222,7 +1879,7 @@ fn create_trace_buffers(
                 input.converge_blend_span as f32,
                 0.0,
             ],
-            row_bounds: [0, input.height, 0, 0],
+            row_bounds: [0, input.height, 0, input.height],
         }),
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
@@ -1338,11 +1995,17 @@ fn create_trace_buffers(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::{Duration, Instant},
+    };
 
     use glam::{Mat4, Vec3};
 
-    use super::{GuideFrames, InflightSubmissions, completed_frame};
+    use super::{
+        GuideFrames, InflightSubmissions, MAX_CHUNKS, MAX_QUEUE_HORIZON, MIN_QUEUE_HORIZON, Pacing,
+        WorkerFrame, chunks_for, completed_frame, split_rows,
+    };
     use crate::{
         guides::{GuideFrame, GuideSegment},
         scene::gaussian_normalization,
@@ -1389,17 +2052,176 @@ mod tests {
     }
 
     #[test]
-    fn inflight_submissions_keep_two_frames_on_the_gpu() {
+    fn inflight_submissions_retire_in_submission_order() {
+        let frame = |frame_index| WorkerFrame {
+            frame_index,
+            rows: 0..1,
+            done: Arc::new(AtomicBool::new(true)),
+            submitted_at: Instant::now(),
+            chunks: 1,
+        };
         let mut inflight = InflightSubmissions::default();
-        assert_eq!(inflight.take_wait_target(), None);
-        inflight.push(Some(1));
-        assert_eq!(inflight.take_wait_target(), None);
-        inflight.push(Some(2));
-        assert_eq!(inflight.take_wait_target(), Some(1));
-        inflight.push(Some(3));
-        assert_eq!(inflight.take_wait_target(), Some(2));
-        inflight.push(Some(4));
-        assert_eq!(inflight.take_wait_target(), Some(3));
+        assert_eq!(inflight.front().map(|frame| frame.frame_index), None);
+        inflight.push(frame(0));
+        inflight.push(frame(1));
+        assert_eq!(inflight.len(), 2);
+        assert_eq!(inflight.front().map(|frame| frame.frame_index), Some(0));
+        assert_eq!(inflight.pop_front().map(|frame| frame.frame_index), Some(0));
+        assert_eq!(inflight.pop_front().map(|frame| frame.frame_index), Some(1));
+        assert_eq!(inflight.front().map(|frame| frame.frame_index), None);
+    }
+
+    const CHUNK_TARGET: Duration = Duration::from_millis(5);
+
+    /// 分块数让单块耗时落在目标上，并且每帧最多改变一倍。
+    #[test]
+    fn chunk_count_follows_measured_chunk_time() {
+        assert_eq!(
+            chunks_for(None, None, CHUNK_TARGET),
+            1,
+            "首次提交先整帧跑一遍"
+        );
+        assert_eq!(
+            chunks_for(Some(13), None, CHUNK_TARGET),
+            13,
+            "还没有块级样本时沿用上一帧的块数"
+        );
+        assert_eq!(
+            chunks_for(Some(13), Some(CHUNK_TARGET), CHUNK_TARGET),
+            13,
+            "正好命中目标时保持不变"
+        );
+        assert_eq!(
+            chunks_for(Some(4), Some(CHUNK_TARGET * 13), CHUNK_TARGET),
+            8,
+            "单块远超目标时这一帧最多翻倍"
+        );
+        assert_eq!(
+            chunks_for(Some(8), Some(CHUNK_TARGET / 4), CHUNK_TARGET),
+            4,
+            "单块远低于目标时这一帧最多减半"
+        );
+        assert_eq!(
+            chunks_for(Some(64), Some(Duration::from_micros(50)), CHUNK_TARGET),
+            32,
+            "压缩到一块之前逐帧减半，不会一次跳到底"
+        );
+        assert_eq!(
+            chunks_for(Some(1), Some(Duration::from_secs(60)), CHUNK_TARGET),
+            2,
+            "极慢的帧也只会翻倍，不会一次跳到上限"
+        );
+        assert_eq!(
+            chunks_for(Some(u32::MAX / 2), Some(CHUNK_TARGET), CHUNK_TARGET),
+            MAX_CHUNKS,
+            "块数不会越过上限"
+        );
+        assert_eq!(
+            chunks_for(Some(8), Some(CHUNK_TARGET), Duration::ZERO),
+            8,
+            "目标为零时保持不变，不做除零"
+        );
+    }
+
+    /// 采样稳定时块数逐帧收敛到"总开销 ÷ 目标"，并停在目标附近。
+    #[test]
+    fn chunk_count_settles_on_the_target() {
+        // 每帧的真实开销 = 块数 × 单块耗时，单块耗时里含固定的每块开销。
+        let overhead = Duration::from_millis(1);
+        let work = Duration::from_millis(20);
+        let mut chunks = 64_u32;
+        for _ in 0..12 {
+            let per_chunk = work / chunks + overhead;
+            chunks = chunks_for(Some(chunks), Some(per_chunk), CHUNK_TARGET);
+        }
+        let per_chunk = work / chunks + overhead;
+        assert!(
+            per_chunk >= CHUNK_TARGET / 2 && per_chunk <= CHUNK_TARGET * 3 / 2,
+            "收敛后单块耗时 {per_chunk:?} 应贴近目标 {CHUNK_TARGET:?}（块数 {chunks}）"
+        );
+    }
+
+    /// 提交节奏跟着显示器刷新率走：排队上限与目标块时长都随周期缩放并夹在范围内。
+    #[test]
+    fn pacing_follows_the_display_refresh_period() {
+        let at_60hz = Pacing::for_present_interval(Duration::from_micros(16_667));
+        assert!(
+            (at_60hz.horizon.as_secs_f64() - 0.013_333).abs() < 1e-4,
+            "60 Hz 的排队上限是周期的 80%：{:?}",
+            at_60hz.horizon
+        );
+
+        let at_144hz = Pacing::for_present_interval(Duration::from_micros(6_944));
+        assert_eq!(at_144hz.horizon, MIN_QUEUE_HORIZON, "高刷走排队下限");
+
+        let at_30hz = Pacing::for_present_interval(Duration::from_micros(33_333));
+        assert_eq!(at_30hz.horizon, MAX_QUEUE_HORIZON, "低刷走排队上限");
+
+        for interval in [
+            Duration::from_micros(6_944),
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+        ] {
+            let pacing = Pacing::for_present_interval(interval);
+            assert!(
+                pacing.chunk <= pacing.horizon,
+                "单块不能超过整个排队上限：{:?}",
+                pacing.chunk
+            );
+        }
+    }
+
+    /// 在飞块数按排队上限与实测单块耗时算：块短多排、块长少排，且始终夹在上下限之间。
+    #[test]
+    fn in_flight_chunks_follow_the_queue_horizon() {
+        let pacing = Pacing::for_present_interval(Duration::from_micros(16_667));
+        assert_eq!(
+            pacing.depth(Duration::from_micros(4750)),
+            3,
+            "4.75 ms 的块在 13.3 ms 的排队上限里排三块"
+        );
+        assert_eq!(
+            pacing.depth(Duration::from_millis(8)),
+            2,
+            "块很长时只排两块"
+        );
+        assert_eq!(
+            pacing.depth(Duration::from_millis(1)),
+            8,
+            "块很短时多排几块，但不超过上限"
+        );
+        assert_eq!(
+            pacing.depth(Duration::from_secs(1)),
+            2,
+            "测到荒唐的长块时也不能少于两块"
+        );
+    }
+
+    /// 分块必须首尾相接、恰好覆盖整段，空范围也要产生一块（呈现设备没分到行时仍要提交）。
+    #[test]
+    fn split_rows_covers_the_range_without_gaps() {
+        let chunks = split_rows(&(100..340), 7);
+        assert_eq!(chunks.len(), 7);
+        assert_eq!(chunks[0].start, 100);
+        assert_eq!(chunks[6].end, 340);
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "相邻块必须相接");
+        }
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+
+        let single = split_rows(&(100..340), 1);
+        assert_eq!(single, vec![100..340]);
+
+        let empty = split_rows(&(0..0), 9);
+        assert_eq!(empty, vec![0..0], "空范围只产生一块空块");
+    }
+
+    /// 块数不能超过行数，否则会切出空块。
+    #[test]
+    fn split_rows_never_exceeds_one_chunk_per_row() {
+        let chunks = split_rows(&(10..13), MAX_CHUNKS);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks, vec![10..11, 11..12, 12..13]);
     }
 
     fn guide_frame(marker: f32) -> Arc<GuideFrame> {
@@ -1409,6 +2231,7 @@ mod tests {
                 end: Vec3::new(marker, 1.0, 0.0),
                 color: [1.0; 3],
                 width: 2.0,
+                always_on_top: false,
             }]),
             view_projection: Mat4::IDENTITY,
             pixels_per_world: 100.0,

@@ -4,18 +4,18 @@ use crate::gui::GuiLayer;
 #[test]
 fn orientation_axis_draws_within_its_viewport_corner() {
     let mut layer = GuiLayer::new(400, 300);
-    let axis_region = layer.control_rect(layer.axis_region);
+    let axis_region = layer.ui.bounds(layer.axis_region).unwrap();
     assert_eq!(axis_region.x, 180.0);
-    assert_eq!(axis_region.y, 82.0);
-    assert!(!layer.ui.blocks_events(layer.axis_region).unwrap());
+    assert_eq!(axis_region.y, 90.0);
+    assert!(!layer.ui.tree().blocks_events(layer.axis_region).unwrap());
     layer.draw_orientation_axis(&Camera::default());
 
     let min_x = 2.0 * axis_region.x / 400.0 - 1.0;
     let max_x = 2.0 * (axis_region.x + axis_region.width) / 400.0 - 1.0;
     let max_y = 1.0 - 2.0 * axis_region.y / 300.0;
     let min_y = 1.0 - 2.0 * (axis_region.y + axis_region.height) / 300.0;
-    assert!(!layer.vertices.is_empty());
-    assert!(layer.vertices.iter().all(|vertex| {
+    assert!(!layer.vertices().is_empty());
+    assert!(layer.vertices().iter().all(|vertex| {
         vertex.position[0] >= min_x - 1e-6
             && vertex.position[0] <= max_x + 1e-6
             && vertex.position[1] >= min_y - 1e-6
@@ -44,17 +44,17 @@ fn orientation_axis_center_sphere_occludes_rear_axes() {
         COLOR_AXIS_X[3],
     ];
     let rear_x_index = layer
-        .vertices
+        .vertices()
         .iter()
         .position(|vertex| vertex.color == rear_x_color)
         .unwrap();
     let sphere_index = layer
-        .vertices
+        .vertices()
         .iter()
         .position(|vertex| vertex.color == COLOR_AXIS_SPHERE_BODY)
         .unwrap();
     let front_y_index = layer
-        .vertices
+        .vertices()
         .iter()
         .position(|vertex| vertex.color == COLOR_AXIS_Y)
         .unwrap();
@@ -63,7 +63,7 @@ fn orientation_axis_center_sphere_occludes_rear_axes() {
     assert!(sphere_index < front_y_index);
     assert!(
         layer
-            .vertices
+            .vertices()
             .iter()
             .any(|vertex| vertex.color == COLOR_AXIS_SPHERE_HIGHLIGHT)
     );
@@ -75,12 +75,12 @@ fn orientation_axis_stays_inside_small_window() {
     layer.draw_orientation_axis(&Camera::default());
 
     assert!(
-        layer.vertices.iter().all(|vertex| {
+        layer.vertices().iter().all(|vertex| {
             (-1.0..=1.0).contains(&vertex.position[0]) && (-1.0..=1.0).contains(&vertex.position[1])
         }),
         "{:?}",
         layer
-            .vertices
+            .vertices()
             .iter()
             .filter(|vertex| {
                 !(-1.0..=1.0).contains(&vertex.position[0])
@@ -115,7 +115,7 @@ fn axis_labels_remain_visible_when_axes_collapse_to_dots() {
         let label_color = color.map(|component| (component * 255.0) as u8 as f32 / 255.0);
         assert!(
             layer
-                .vertices
+                .vertices()
                 .iter()
                 .any(|vertex| { vertex.color[..3] == label_color[..3] && vertex.color[3] > 0.0 }),
             "missing axis label with color {label_color:?}"

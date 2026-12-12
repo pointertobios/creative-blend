@@ -1,7 +1,9 @@
+//! 悬浮在世界视口右上角的三向轴；不阻隔指针事件。
+
+use cbl_uifw::{Rect as GuiRect, TEXT_FONT_SIZE};
 use glam::Vec3;
 
-use super::style::TEXT_FONT_SIZE;
-use super::{GuiLayer, GuiRect};
+use super::GuiLayer;
 use crate::camera::Camera;
 
 const AXIS_REGION_SIZE: f32 = 88.0;
@@ -26,7 +28,7 @@ struct ProjectedAxis {
     color: [f32; 4],
 }
 
-/// 三向轴悬浮在世界视口右上角，不阻隔指针事件。
+/// 三向轴在世界视口中的矩形。
 pub(super) fn axis_rect(viewport: GuiRect) -> GuiRect {
     let size = AXIS_REGION_SIZE.min(viewport.width).min(viewport.height);
     GuiRect {
@@ -40,10 +42,13 @@ pub(super) fn axis_rect(viewport: GuiRect) -> GuiRect {
 impl GuiLayer {
     /// 为三向轴更新朝向并生成当前帧图元。
     pub fn draw_orientation_axis(&mut self, camera: &Camera) {
-        if self.width == 0 || self.height == 0 {
+        let (width, height) = self.ui.logical_size();
+        if width == 0.0 || height == 0.0 {
             return;
         }
-        let region = self.control_rect(self.axis_region);
+        let Some(region) = self.ui.bounds(self.axis_region) else {
+            return;
+        };
         let size = region.width.min(region.height);
         let axis_length = size * 0.36;
 
@@ -123,8 +128,11 @@ impl GuiLayer {
         } else {
             axis.color
         };
+        let region = self.axis_region;
         if axis.projected_length < AXIS_DOT_THRESHOLD {
-            self.draw_disc(self.axis_region, center, size * 0.03, color);
+            self.ui.paint(region, |painter| {
+                painter.disc(center, size * 0.03, color);
+            });
             return;
         }
 
@@ -148,52 +156,48 @@ impl GuiLayer {
         } else {
             center
         };
-        self.draw_line(self.axis_region, start, head_base, line_width, color);
         let side = [-direction[1] * arrow_width, direction[0] * arrow_width];
-        self.draw_triangle(
-            self.axis_region,
-            tip,
-            [head_base[0] + side[0], head_base[1] + side[1]],
-            [head_base[0] - side[0], head_base[1] - side[1]],
-            color,
-        );
+        self.ui.paint(region, |painter| {
+            painter.line(start, head_base, line_width, color);
+            painter.triangle(
+                tip,
+                [head_base[0] + side[0], head_base[1] + side[1]],
+                [head_base[0] - side[0], head_base[1] - side[1]],
+                color,
+            );
+        });
     }
 
     fn draw_orientation_center_sphere(&mut self, center: [f32; 2], size: f32) {
-        self.draw_disc(self.axis_region, center, size * 0.07, COLOR_AXIS_SPHERE_RIM);
-        self.draw_disc(
-            self.axis_region,
-            center,
-            size * 0.055,
-            COLOR_AXIS_SPHERE_BODY,
-        );
-        self.draw_disc(
-            self.axis_region,
-            [center[0] - size * 0.012, center[1] - size * 0.014],
-            size * 0.04,
-            COLOR_AXIS_SPHERE_LIGHT,
-        );
-        self.draw_disc(
-            self.axis_region,
-            [center[0] - size * 0.022, center[1] - size * 0.025],
-            size * 0.012,
-            COLOR_AXIS_SPHERE_HIGHLIGHT,
-        );
+        let region = self.axis_region;
+        self.ui.paint(region, |painter| {
+            painter.disc(center, size * 0.07, COLOR_AXIS_SPHERE_RIM);
+            painter.disc(center, size * 0.055, COLOR_AXIS_SPHERE_BODY);
+            painter.disc(
+                [center[0] - size * 0.012, center[1] - size * 0.014],
+                size * 0.04,
+                COLOR_AXIS_SPHERE_LIGHT,
+            );
+            painter.disc(
+                [center[0] - size * 0.022, center[1] - size * 0.025],
+                size * 0.012,
+                COLOR_AXIS_SPHERE_HIGHLIGHT,
+            );
+        });
     }
 
     fn draw_axis_label(&mut self, label: char, origin: [f32; 2], font_size: f32, color: [f32; 4]) {
-        let region = self.control_rect(self.axis_region);
+        let Some(region) = self.ui.bounds(self.axis_region) else {
+            return;
+        };
         let origin = [
             origin[0].clamp(2.0, (region.width - 12.0).max(2.0)),
             origin[1].clamp(2.0, (region.height - 16.0).max(2.0)),
         ];
-        self.draw_text(
-            self.axis_region,
-            &label.to_string(),
-            origin,
-            font_size,
-            color,
-        );
+        let region_id = self.axis_region;
+        self.ui.paint(region_id, |painter| {
+            painter.text(&label.to_string(), origin, font_size, color);
+        });
     }
 }
 

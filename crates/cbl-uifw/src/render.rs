@@ -1,4 +1,7 @@
-//! 使用透明多重采样目标绘制并合成屏幕空间图元。
+//! 把 [`Vertex`] 绘制并合成到窗口表面的 wgpu 渲染器。
+//!
+//! 图元先画到带 4 倍多重采样的透明目标，再以预乘 alpha 合成到表面；
+//! 表面格式由构造时传入，目标尺寸变化时调用 [`GuiRenderer::resize`]。
 
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
@@ -10,14 +13,13 @@ use wgpu::{
     TextureUsages, TextureView, TextureViewDescriptor, VertexState, util::DeviceExt,
 };
 
-use crate::{gui::GuiVertex, profile::profile_scope};
-
-use super::premultiplied_alpha_blend;
+use crate::paint::Vertex;
+use crate::profile::profile_scope;
 
 const ANTIALIAS_SAMPLE_COUNT: u32 = 4;
 const GUI_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
-struct GuiTargets {
+struct Targets {
     _multisampled_texture: Texture,
     _resolve_texture: Texture,
     multisampled_view: TextureView,
@@ -25,10 +27,10 @@ struct GuiTargets {
     composite_bind_group: BindGroup,
 }
 
-impl GuiTargets {
+impl Targets {
     fn new(device: &Device, bind_group_layout: &BindGroupLayout, width: u32, height: u32) -> Self {
         let multisampled_texture = device.create_texture(&TextureDescriptor {
-            label: Some("gui msaa"),
+            label: Some("ui msaa"),
             size: extent(width, height),
             mip_level_count: 1,
             sample_count: ANTIALIAS_SAMPLE_COUNT,
@@ -39,7 +41,7 @@ impl GuiTargets {
             texture_binding_view_dimension: None,
         });
         let resolve_texture = device.create_texture(&TextureDescriptor {
-            label: Some("gui resolve"),
+            label: Some("ui resolve"),
             size: extent(width, height),
             mip_level_count: 1,
             sample_count: 1,
@@ -52,7 +54,7 @@ impl GuiTargets {
         let multisampled_view = multisampled_texture.create_view(&TextureViewDescriptor::default());
         let resolve_view = resolve_texture.create_view(&TextureViewDescriptor::default());
         let composite_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("gui composite"),
+            label: Some("ui composite"),
             layout: bind_group_layout,
             entries: &[BindGroupEntry {
                 binding: 0,
@@ -74,24 +76,24 @@ pub struct GuiRenderer {
     draw_pipeline: RenderPipeline,
     composite_pipeline: RenderPipeline,
     composite_bind_group_layout: BindGroupLayout,
-    targets: GuiTargets,
+    targets: Targets,
 }
 
 impl GuiRenderer {
     pub fn new(device: &Device, surface_format: TextureFormat, width: u32, height: u32) -> Self {
         let draw_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("gui"),
-            source: ShaderSource::Wgsl(include_str!("gui.wgsl").into()),
+            label: Some("ui"),
+            source: ShaderSource::Wgsl(include_str!("render/gui.wgsl").into()),
         });
         let draw_pipeline = profile_scope!("gui.init.draw_pipeline", {
             device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some("gui msaa"),
+                label: Some("ui msaa"),
                 layout: None,
                 vertex: VertexState {
                     module: &draw_shader,
                     entry_point: Some("vs_main"),
                     compilation_options: PipelineCompilationOptions::default(),
-                    buffers: &[Some(GuiVertex::LAYOUT)],
+                    buffers: &[Some(Vertex::LAYOUT)],
                 },
                 primitive: PrimitiveState {
                     cull_mode: None,
@@ -118,12 +120,12 @@ impl GuiRenderer {
         });
 
         let composite_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("gui composite"),
-            source: ShaderSource::Wgsl(include_str!("gui_composite.wgsl").into()),
+            label: Some("ui composite"),
+            source: ShaderSource::Wgsl(include_str!("render/gui_composite.wgsl").into()),
         });
         let composite_bind_group_layout =
             device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some("gui composite"),
+                label: Some("ui composite"),
                 entries: &[BindGroupLayoutEntry {
                     binding: 0,
                     visibility: ShaderStages::FRAGMENT,
@@ -136,13 +138,13 @@ impl GuiRenderer {
                 }],
             });
         let composite_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("gui composite"),
+            label: Some("ui composite"),
             bind_group_layouts: &[Some(&composite_bind_group_layout)],
             immediate_size: 0,
         });
         let composite_pipeline = profile_scope!("gui.init.composite_pipeline", {
             device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some("gui composite"),
+                label: Some("ui composite"),
                 layout: Some(&composite_pipeline_layout),
                 vertex: VertexState {
                     module: &composite_shader,
@@ -172,7 +174,7 @@ impl GuiRenderer {
         });
 
         let targets = profile_scope!("gui.init.targets", {
-            GuiTargets::new(
+            Targets::new(
                 device,
                 &composite_bind_group_layout,
                 width.max(1),
@@ -192,31 +194,31 @@ impl GuiRenderer {
             return;
         }
         profile_scope!("gui.resize", {
-            self.targets =
-                GuiTargets::new(device, &self.composite_bind_group_layout, width, height);
+            self.targets = Targets::new(device, &self.composite_bind_group_layout, width, height);
         });
     }
 
+    /// 绘制图元并合成到表面；顶点为空时不启动任何渲染通道。
     pub fn draw(
         &self,
         device: &Device,
         encoder: &mut CommandEncoder,
         surface_view: &TextureView,
-        vertices: &[GuiVertex],
+        vertices: &[Vertex],
     ) {
         if vertices.is_empty() {
             return;
         }
         let buffer = profile_scope!("gui.upload_vertices", {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gui vertices"),
+                label: Some("ui vertices"),
                 contents: bytemuck::cast_slice(vertices),
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
         profile_scope!("gui.msaa_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("gui msaa"),
+                label: Some("ui msaa"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &self.targets.multisampled_view,
                     depth_slice: None,
@@ -237,7 +239,7 @@ impl GuiRenderer {
         });
         profile_scope!("gui.composite_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("gui composite"),
+                label: Some("ui composite"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: surface_view,
                     depth_slice: None,
@@ -259,6 +261,19 @@ impl GuiRenderer {
     }
 }
 
+/// 预乘 alpha 混合：源颜色已乘过覆盖率，目标颜色按剩余透明度衰减。
+fn premultiplied_alpha_blend() -> BlendState {
+    let component = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    BlendState {
+        color: component,
+        alpha: component,
+    }
+}
+
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
@@ -266,3 +281,6 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
         depth_or_array_layers: 1,
     }
 }
+
+#[cfg(test)]
+mod tests;

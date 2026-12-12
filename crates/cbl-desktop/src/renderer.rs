@@ -1,19 +1,20 @@
 //! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
 
-mod gui;
-pub(crate) mod overlay;
+mod overlay;
 
 use cbl_path_tracer::{GpuProfiler, LatestFrame};
+use cbl_uifw::render::GuiRenderer;
 use std::sync::{Arc, RwLock};
 
 use wgpu::{
     Backend, Backends, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState,
-    Buffer, BufferBindingType, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
-    CurrentSurfaceTexture, Device, DeviceDescriptor, Features, FragmentState, Instance, LoadOp,
-    Operations, PipelineCompilationOptions, PipelineLayoutDescriptor, PowerPreference, PresentMode,
-    PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
-    ShaderStages, StoreOp, Surface, SurfaceConfiguration, VertexState, util::DeviceExt,
+    Buffer, BufferBindingType, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
+    CompositeAlphaMode, CurrentSurfaceTexture, Device, DeviceDescriptor, Features, FragmentState,
+    Instance, LoadOp, Operations, PipelineCompilationOptions, PipelineLayoutDescriptor,
+    PowerPreference, PresentMode, PrimitiveState, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, Surface, SurfaceConfiguration,
+    SurfaceTexture, VertexState, util::DeviceExt,
 };
 use winit::window::Window;
 
@@ -23,23 +24,14 @@ use crate::{
     renderer::overlay::{OverlayFrame, OverlayRenderer},
 };
 
-/// 后台世界任务发往事件循环的用户事件。
-///
-/// 世界任务用事件循环代理请求重绘，而不是直接持有窗口，从而保证窗口始终在
-/// 事件循环线程上销毁。
+/// 后台阻塞任务发回事件循环的用户事件。
 pub(crate) enum UserEvent {
-    RequestRedraw,
+    /// 表面纹理的获取结果；取图可能阻塞到垂直同步，因此在阻塞任务里完成。
+    SurfaceFrame(CurrentSurfaceTexture),
 }
 
 /// 呈现阶段的 GPU 测量区间，名称即 Tracy 中的 GPU zone 名。
 const GPU_REGIONS: &[&str] = &["gpu.present", "gpu.overlay", "gpu.gui"];
-
-const BACKGROUND: wgpu::Color = wgpu::Color {
-    r: 0.02,
-    g: 0.02,
-    b: 0.025,
-    a: 1.0,
-};
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -48,7 +40,7 @@ struct ScreenUniform {
     size: [u32; 4],
 }
 
-/// 世界视口在窗口中的物理像素矩形。
+/// 窗口中的一块物理像素矩形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Viewport {
     pub x: u32,
@@ -66,12 +58,33 @@ impl Viewport {
             height: height.max(1),
         }
     }
+
+    /// 收进 `width`×`height` 的窗口内，宽高至少为 1。
+    fn clamp(self, width: u32, height: u32) -> Self {
+        let x = self.x.min(width.saturating_sub(1));
+        let y = self.y.min(height.saturating_sub(1));
+        Self {
+            x,
+            y,
+            width: self.width.clamp(1, width.saturating_sub(x).max(1)),
+            height: self.height.clamp(1, height.saturating_sub(y).max(1)),
+        }
+    }
+
+    fn from_array(rect: [u32; 4]) -> Self {
+        Self {
+            x: rect[0],
+            y: rect[1],
+            width: rect[2],
+            height: rect[3],
+        }
+    }
 }
 
 /// 一块物理 GPU 及其计算设备；`presenting` 表示它负责呈现（其余 GPU 结果回传到它）。
 pub(crate) struct AdapterEntry {
     pub name: String,
-    /// 设备分配使用的稳定标识。
+    /// 跨运行稳定的设备标识。
     pub id: String,
     pub presenting: bool,
     /// 计算设备与队列；创建失败时为 `None`。
@@ -79,15 +92,19 @@ pub(crate) struct AdapterEntry {
 }
 
 pub struct Presenter {
-    surface: Surface<'static>,
+    surface: Arc<Surface<'static>>,
     device: Arc<Device>,
     queue: Arc<Queue>,
     config: SurfaceConfiguration,
+    /// 世界画面在窗口中的物理像素矩形。
     viewport: Viewport,
+    /// 外壳内容（窗口调整区以内）的物理像素矩形，用来给世界画面衬不透明底色。
+    content: Viewport,
     pipeline: RenderPipeline,
+    backdrop_pipeline: RenderPipeline,
     bind_group_layout: BindGroupLayout,
     screen_buffer: Buffer,
-    gui_renderer: gui::GuiRenderer,
+    gui_renderer: GuiRenderer,
     overlay_renderer: OverlayRenderer,
     gpu_profiler: GpuProfiler,
     latest_frame: Arc<RwLock<Option<LatestFrame>>>,
@@ -107,9 +124,11 @@ impl Presenter {
     ) -> (Self, Backend, Vec<AdapterEntry>) {
         let size = window.inner_size();
         let instance = Instance::default();
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("无法为窗口创建渲染表面");
+        let surface = Arc::new(
+            instance
+                .create_surface(window.clone())
+                .expect("无法为窗口创建渲染表面"),
+        );
         let adapter = profile_scope!("renderer.init.adapter", {
             pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
                 power_preference: PowerPreference::HighPerformance,
@@ -202,6 +221,15 @@ impl Presenter {
                 device,
             });
         }
+        for adapter in &adapters {
+            crate::profile::message(format!(
+                "adapter {} = {} (presenting: {}, computes: {})",
+                adapter.id,
+                adapter.name,
+                adapter.presenting,
+                adapter.device.is_some()
+            ));
+        }
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -214,7 +242,22 @@ impl Presenter {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .expect("窗口表面不支持任何纹理格式");
         config.format = format;
-        config.present_mode = PresentMode::AutoVsync;
+        // 调整区要透出桌面与窗口阴影，表面必须使用能保留 alpha 的合成方式。
+        config.alpha_mode = if caps
+            .alpha_modes
+            .contains(&CompositeAlphaMode::PreMultiplied)
+        {
+            CompositeAlphaMode::PreMultiplied
+        } else if caps
+            .alpha_modes
+            .contains(&CompositeAlphaMode::PostMultiplied)
+        {
+            CompositeAlphaMode::PostMultiplied
+        } else {
+            CompositeAlphaMode::Opaque
+        };
+        // 呈现与显示器刷新同步：取图像会等到下一个刷新周期，界面随之每次刷新只出一帧。
+        config.present_mode = PresentMode::Fifo;
         surface.configure(&device, &config);
 
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -287,13 +330,44 @@ impl Presenter {
             cache: None,
         });
         let viewport = Viewport::from_size(config.width, config.height);
+        let backdrop_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("content backdrop"),
+            source: ShaderSource::Wgsl(include_str!("renderer/backdrop.wgsl").into()),
+        });
+        let backdrop_pipeline = profile_scope!("renderer.init.backdrop_pipeline", {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("content backdrop"),
+                layout: None,
+                vertex: VertexState {
+                    module: &backdrop_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &backdrop_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: config.format,
+                        blend: Some(BlendState::REPLACE),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
         let screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("screen dimensions"),
             contents: bytemuck::bytes_of(&screen_uniform(&viewport)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let gui_renderer = profile_scope!("renderer.init.gui", {
-            gui::GuiRenderer::new(&device, config.format, config.width, config.height)
+            GuiRenderer::new(&device, config.format, config.width, config.height)
         });
         let overlay_renderer = profile_scope!("renderer.init.overlay", {
             OverlayRenderer::new(&device, config.format)
@@ -309,7 +383,9 @@ impl Presenter {
                 queue: queue.clone(),
                 config,
                 viewport,
+                content: viewport,
                 pipeline,
+                backdrop_pipeline,
                 bind_group_layout,
                 screen_buffer,
                 gui_renderer,
@@ -325,7 +401,8 @@ impl Presenter {
 
     /// 跟随窗口尺寸重建表面配置；宽或高为 0（最小化）时忽略。
     ///
-    /// 视口重置为整个窗口，随后应由 [`Presenter::set_viewport`] 提交实际世界视口。
+    /// 视口与内容矩形都重置为整个窗口，随后应由 [`Presenter::set_viewport`] 与
+    /// [`Presenter::set_content`] 提交实际矩形。
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -336,64 +413,63 @@ impl Presenter {
             self.surface.configure(&self.device, &self.config);
             self.gui_renderer.resize(&self.device, width, height);
             self.set_viewport(Viewport::from_size(width, height));
+            self.content = Viewport::from_size(width, height);
         });
+    }
+
+    /// 供取出下一张表面纹理的阻塞任务使用。
+    pub(crate) fn surface(&self) -> Arc<Surface<'static>> {
+        self.surface.clone()
+    }
+
+    /// 按当前配置重建表面；取图返回 `Outdated`/`Lost` 后调用。
+    ///
+    /// # Panics
+    ///
+    /// 调用时仍有 [`wgpu::SurfaceTexture`] 存活会 panic；调用方需先丢弃已取到的纹理。
+    pub(crate) fn reconfigure(&mut self) {
+        profile_scope!("renderer.reconfigure");
+        self.surface.configure(&self.device, &self.config);
     }
 
     /// 设置世界画面在窗口中的物理像素矩形，并更新呈现用的尺寸与偏移。
     pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
-        let viewport = Viewport {
-            x: viewport.x.min(self.config.width.saturating_sub(1)),
-            y: viewport.y.min(self.config.height.saturating_sub(1)),
-            width: viewport
-                .width
-                .clamp(1, self.config.width.saturating_sub(viewport.x).max(1)),
-            height: viewport
-                .height
-                .clamp(1, self.config.height.saturating_sub(viewport.y).max(1)),
-        };
-        self.viewport = viewport;
+        self.viewport = viewport.clamp(self.config.width, self.config.height);
         self.queue.write_buffer(
             &self.screen_buffer,
             0,
-            bytemuck::bytes_of(&screen_uniform(&viewport)),
+            bytemuck::bytes_of(&screen_uniform(&self.viewport)),
         );
     }
 
-    /// 显示最近一次已提交的路径追踪结果，不等待计算任务完成。
-    pub fn render(&mut self, gui_layer: Option<&GuiLayer>) {
-        let frame = profile_scope!("renderer.acquire_surface", {
-            match self.surface.get_current_texture() {
-                CurrentSurfaceTexture::Success(frame)
-                | CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
-                    self.surface.configure(&self.device, &self.config);
-                    return;
-                }
-                CurrentSurfaceTexture::Validation => {
-                    log::error!("获取表面纹理时发生校验错误");
-                    return;
-                }
-                CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return,
-            }
-        });
+    /// 设置外壳内容在窗口中的物理像素矩形；世界画面与界面之外的部分保持透明。
+    pub(crate) fn set_content(&mut self, content: [u32; 4]) {
+        self.content = Viewport::from_array(content).clamp(self.config.width, self.config.height);
+    }
+
+    /// 把已取到的表面纹理绘制为最近一次提交的路径追踪结果；取图与等待垂直同步都在
+    /// 阻塞任务里完成，这里不再阻塞。
+    pub fn render(&mut self, gui_layer: Option<&GuiLayer>, frame: SurfaceTexture) {
+        profile_scope!("renderer.render");
         let view = profile_scope!("renderer.create_view", {
             frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
         });
-        let path_frame = self
-            .latest_frame
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|frame| LatestFrame {
-                pixels: frame.pixels.clone(),
-                spatial_frequency: frame.spatial_frequency.clone(),
-                guides: frame.guides.clone(),
-                width: frame.width,
-                height: frame.height,
-                fps: frame.fps,
-            });
+        let path_frame = profile_scope!("renderer.latest_frame_read", {
+            self.latest_frame
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|frame| LatestFrame {
+                    pixels: frame.pixels.clone(),
+                    spatial_frequency: frame.spatial_frequency.clone(),
+                    guides: frame.guides.clone(),
+                    width: frame.width,
+                    height: frame.height,
+                    fps: frame.fps,
+                })
+        });
         let bind_group = profile_scope!("renderer.present_bind_group", {
             path_frame
                 .as_ref()
@@ -412,15 +488,15 @@ impl Presenter {
         });
         self.gpu_profiler.begin_frame();
         self.gpu_profiler.begin_region(&mut encoder, 0);
-        profile_scope!("renderer.trace_present_pass", {
+        profile_scope!("renderer.backdrop_and_trace_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("latest path tracing result"),
+                label: Some("content backdrop and latest path tracing result"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(BACKGROUND),
+                        load: LoadOp::Clear(Color::TRANSPARENT),
                         store: StoreOp::Store,
                     },
                 })],
@@ -429,6 +505,15 @@ impl Presenter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // 外壳内容先铺一层不透明底色：调整区之外保持透明，世界画面未就绪时内容也不会透出桌面。
+            pass.set_scissor_rect(
+                self.content.x,
+                self.content.y,
+                self.content.width,
+                self.content.height,
+            );
+            pass.set_pipeline(&self.backdrop_pipeline);
+            pass.draw(0..3, 0..1);
             if let Some(bind_group) = &bind_group {
                 pass.set_viewport(
                     self.viewport.x as f32,
@@ -621,6 +706,11 @@ mod tests {
     #[test]
     fn path_tracing_presentation_shader_is_valid() {
         validate_wgsl(include_str!("renderer/present.wgsl"));
+    }
+
+    #[test]
+    fn backdrop_shader_is_valid() {
+        validate_wgsl(include_str!("renderer/backdrop.wgsl"));
     }
 
     #[test]

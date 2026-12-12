@@ -9,7 +9,8 @@ struct Camera {
     /// `w` 本帧是否运行了几何阶段（其中心命中可被 `trace` 复用）。
     path_settings: vec4<u32>,
     path_parameters: vec4<f32>,
-    /// `x` 本设备负责的起始像素行，`y` 行数；`z`、`w` 未使用。
+    /// `x` 本次调度的起始像素行，`y` 本次调度的行数；`z` 本设备负责的起始像素行，`w` 行数。
+    /// 几何阶段与边缘遮罩按整段调度，`trace` 按块调度。
     row_bounds: vec4<u32>,
 };
 
@@ -474,11 +475,11 @@ fn geometry_spatial_frequency(pixel: vec2<u32>, pixel_index: u32) -> f32 {
         vec2<i32>(0, -1),
         vec2<i32>(0, 1),
     );
-    let row_start = i32(camera.row_bounds.x);
+    let row_start = i32(camera.row_bounds.z);
     let minimum_pixel = vec2<i32>(0, row_start);
     let maximum_pixel = vec2<i32>(
         i32(camera.viewport_frame.x) - 1,
-        row_start + i32(camera.row_bounds.y) - 1,
+        row_start + i32(camera.row_bounds.w) - 1,
     );
     var frequency = 0.0;
     for (var index = 0u; index < 4u; index += 1u) {
@@ -890,10 +891,10 @@ fn trace_reflections(
 fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
     let height = camera.viewport_frame.y;
-    if invocation.x >= width || invocation.y >= camera.row_bounds.y {
+    if invocation.x >= width || invocation.y >= camera.row_bounds.w {
         return;
     }
-    let y = camera.row_bounds.x + invocation.y;
+    let y = camera.row_bounds.z + invocation.y;
     let pixel_index = y * width + invocation.x;
     let pixel_center = vec2<f32>(f32(invocation.x), f32(y)) + vec2<f32>(0.5);
     let ndc = vec2<f32>(
@@ -922,10 +923,10 @@ fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
 @compute @workgroup_size(8, 8)
 fn spatial(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
-    if invocation.x >= width || invocation.y >= camera.row_bounds.y {
+    if invocation.x >= width || invocation.y >= camera.row_bounds.w {
         return;
     }
-    let y = camera.row_bounds.x + invocation.y;
+    let y = camera.row_bounds.z + invocation.y;
     let pixel_index = y * width + invocation.x;
     spatial_frequency[pixel_index] =
         geometry_spatial_frequency(vec2<u32>(invocation.x, y), pixel_index);
@@ -1053,8 +1054,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         let tolerance =
                             0.01 * length(anchor_position - camera.position.xyz) + 0.001;
                         let same_surface = history_position.w > 0.0
-                            && history_pixel.y >= camera.row_bounds.x
-                            && history_pixel.y < camera.row_bounds.x + camera.row_bounds.y
+                            && history_pixel.y >= camera.row_bounds.z
+                            && history_pixel.y < camera.row_bounds.z + camera.row_bounds.w
                             && distance(history_position.xyz, anchor_position) <= tolerance
                             && dot(history_guide.xyz, anchor_normal) >= HISTORY_NORMAL_THRESHOLD
                             && history_guide.w == anchor_material;

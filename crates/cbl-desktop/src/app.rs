@@ -4,19 +4,23 @@
 //! - 中键拖动：上下左右平移摄像机。
 //! - Build 模式滚轮：沿视线前后移动；左 Ctrl+滚轮调整垂直视场角。
 //! - Play 模式滚轮：调整垂直视场角。
-//! - 工具栏摄像机菜单：调整 Build 滚轮位移与 FOVb。
-//! - 工具栏路径追踪菜单：滚轮依次调整反射次数、每像素采样次数、历史样本上限、交叉淡入起点与跨度。
-//! - 路径追踪菜单的 `Devices` 行：打开设备分配悬浮窗，按占比把视口像素行分给各显卡；
-//!   Apply 提交并重启采样，Cancel 恢复为调整前的占比，只有右上角关闭按钮收起窗口。
+//! - 菜单栏摄像机菜单：调整 Build 滚轮位移与 FOVb。
+//! - 菜单栏路径追踪菜单：滚轮依次调整反射次数、每像素采样次数、历史样本上限、交叉淡入起点与跨度。
+//! - 视口像素行在各显卡间的分工由路径追踪器按实测吞吐自动平衡，界面不提供手动调整。
+//! - Play 模式禁用整个 GUI：界面继续绘制但统一降低不透明度，且不接收指针与键盘输入；Esc 退出。
 //! - 世界画在视口中：顶部是菜单栏与工具栏，底部是状态栏，左右是可通过手柄拖拽调整宽度的侧栏。
-//! - 左侧栏是实体树：点击行选中对应实体，行高亮与视口拾取保持同步。
+//! - 工具栏中间的编辑模式复选组切换叠加层：普通显示轮廓，顶点显示完整网格线，
+//!   位置/旋转/缩放在本地区域显示始终可见的三轴把手；把手暂不响应编辑交互。
+//! - 左侧栏是实体树：点击行选中对应实体，点击行首箭头折叠或展开子树；
+//!   选中实体（含在视口中拾取）时自动展开它的整条父实体链，行高亮与视口拾取保持同步。
 //! - 首启场景由实体创建命令组成；球体的父实体由快照里的 `Cube` 解析，成为立方体的子物体。
 //! - 三向轴悬浮在视口右上角，视口本身是非阻隔区域，指针事件继续传递给世界层。
-//! - 窗口关闭系统装饰：菜单栏同时充当标题栏，空白处拖动窗口，右端是最小化、最大化、关闭按钮；
-//!   窗口四边与四角的自绘热区通过系统拖动完成缩放。
+//! - 窗口关闭系统装饰：窗口背景透明，外壳内容整体内缩，内容向右下投出硬阴影，让出的调整区是缩放热区；
+//!   菜单栏同时充当标题栏，空白处拖动窗口，右端是最小化、最大化、关闭按钮；
+//!   调整区的四边与四角通过系统拖动完成缩放，最大化时调整区消失。
 //!
-//! 平时使用 `ControlFlow::Wait` 只在输入或尺寸变化时重绘；滚轮移动尚未结束时
-//! 切换到 `ControlFlow::Poll` 连续出帧，到位后回到等待。
+//! 界面在后台阻塞任务里取下一张表面纹理：取图会等到垂直同步，事件循环本身不等待；
+//! 取到后重绘一次，只取世界任务最近发布完成的一整帧。
 
 use std::{
     collections::BTreeSet,
@@ -25,9 +29,9 @@ use std::{
 };
 
 use cbl_path_tracer::{
-    DeviceAllocation, LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS,
-    MAX_SAMPLES, MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS,
-    MIN_SAMPLES, PathTracingSettings, SamplingDevice, SamplingDeviceKind,
+    GuideSegment, LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS, MAX_SAMPLES,
+    MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS, MIN_SAMPLES,
+    PathTracingSettings,
 };
 use tokio::{
     runtime::{Builder, Runtime},
@@ -46,18 +50,22 @@ use winit::{
     window::{CursorGrabMode, CursorIcon, ResizeDirection, Window, WindowId},
 };
 
+use wgpu::CurrentSurfaceTexture;
+
 use crate::{
     camera::Camera,
+    edit_mode::EditMode,
+    gizmo::GuideView,
     gui::{
-        AllocationLayout, EntityTreeRow, GuiInputEvent, GuiLayer, GuiMenu, MenuEvent, SidebarSide,
-        WindowControl, WindowControlState,
+        EntityTreeRow, GuiInputEvent, GuiLayer, GuiMenu, MenuEvent, SidebarSide,
+        WINDOW_RESIZE_BORDER, WindowControl, WindowControlState,
     },
-    gui_state::{AllocationShare, GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
-    profile::{self, profile_scope},
+    gui_state::{GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
+    profile::{self, profile_scope, profile_span},
     renderer::{Presenter, UserEvent, Viewport},
     selection::{Selection, pick_entity},
     world::{
-        MeshModel, Model, MovementDirection, NormalSource, Reflection, ReflectionSource,
+        EntityId, MeshModel, Model, MovementDirection, NormalSource, Reflection, ReflectionSource,
         SceneSnapshot, SharedScene, SharedView, Surface, Transform, ViewState, WorldCommand,
         WorldTaskSetup, spawn_world_task,
     },
@@ -66,15 +74,54 @@ use crate::{
 const WINDOW_TITLE: &str = "creative-blend";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const SCROLL_PIXELS_PER_LINE: f32 = 50.0;
+/// 界面状态保存的防抖时长。
 const GUI_STATE_SAVE_DELAY: Duration = Duration::from_millis(500);
+/// 拿不到显示器刷新率时按 60 Hz 计算刷新周期。
+const DEFAULT_PRESENT_INTERVAL: Duration = Duration::from_micros(16_667);
+/// 交换链节奏估计接受的间隔范围：低于下限的多半是同一帧里的连续取图，
+/// 高于上限的多半是被卡顿或最小化拖慢的间隔。
+const MIN_SWAPCHAIN_INTERVAL: Duration = Duration::from_millis(4);
+const MAX_SWAPCHAIN_INTERVAL: Duration = Duration::from_millis(40);
+/// 取图超时或被遮挡后的重试间隔。
+const SURFACE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// 每个滚轮行调整的每像素历史样本上限步长。
 const HISTORY_CAP_STEP: u32 = 16;
 /// 每个滚轮行调整的交叉淡入起止样本数步长。
 const CONVERGE_BLEND_STEP: u32 = 16;
-/// 自绘窗口边框的拖拽缩放热区宽度（逻辑像素）。
-const WINDOW_RESIZE_BORDER: f64 = 6.0;
 /// 菜单栏移动窗口或边缘缩放从按下到启动所需的最小位移（物理像素）。
 const WINDOW_DRAG_THRESHOLD: f64 = 2.0;
+
+/// GUI 状态的后台写入器：事件循环只投递快照，`fsync` 在阻塞任务里按投递顺序完成。
+struct GuiStateWriter {
+    requests: UnboundedSender<(GuiState, Vec<GuiStateSection>)>,
+    task: JoinHandle<()>,
+}
+
+impl GuiStateWriter {
+    fn spawn(runtime: &Runtime, store: GuiStateStore) -> Self {
+        let (requests, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(GuiState, Vec<GuiStateSection>)>();
+        let task = runtime.spawn(async move {
+            while let Some((state, sections)) = receiver.recv().await {
+                let store = store.clone();
+                let record = move || store.save_sections(&state, &sections);
+                match tokio::task::spawn_blocking(record).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => log::error!("无法保存 GUI 状态：{error}"),
+                    Err(error) => log::error!("GUI 状态保存任务失败：{error}"),
+                }
+            }
+        });
+        Self { requests, task }
+    }
+
+    /// 等已投递的写入全部完成；调用前必须先丢弃 `Self::requests`。
+    fn finish(self, runtime: &Runtime) {
+        let Self { requests, task } = self;
+        drop(requests);
+        let _ = runtime.block_on(task);
+    }
+}
 
 /// 侧栏手柄按下但尚未开始拖动的状态；按键保持期间出现位移后才进入拖动。
 #[derive(Clone, Copy)]
@@ -100,7 +147,6 @@ enum WindowDragPress {
 /// 窗口按钮的悬停与按下状态决定其底色。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GuiMode {
-    play_mode: bool,
     maximized: bool,
     hovered_window_control: Option<WindowControl>,
     pressed_window_control: Option<WindowControl>,
@@ -120,11 +166,16 @@ pub struct App {
     presenter: Option<Presenter>,
     view: SharedView,
     settings: Arc<RwLock<PathTracingSettings>>,
-    allocation: Arc<RwLock<DeviceAllocation>>,
-    allocation_editing: DeviceAllocation,
-    allocation_drag: Option<usize>,
+    /// 显示刷新周期；世界任务按它算路径追踪的排队上限。
+    present_interval: Arc<RwLock<Duration>>,
+    /// 实测的交换链节奏（相邻两次取图的间隔），优先于平台报告的刷新率。
+    swapchain_interval: Option<Duration>,
+    /// 上一次取到表面纹理的时刻，用于测量交换链节奏。
+    last_acquire_at: Option<Instant>,
     sidebar_press: Option<SidebarPress>,
     sidebar_drag: Option<SidebarSide>,
+    /// 实体树里被折叠了子树的实体；后代行不再显示。
+    collapsed_entities: BTreeSet<EntityId>,
     pending_entities: Vec<PendingEntity>,
     window_press: Option<WindowDragPress>,
     window_drag_active: bool,
@@ -134,9 +185,20 @@ pub struct App {
     /// 世界发布给业务层的场景快照，用于拾取与生成引导线。
     scene: SharedScene,
     selection: Selection,
+    edit_mode: EditMode,
+    /// 最近一次提交给世界的覆盖层线段，用于避免相机静止时重复发送。
+    sent_guides: Option<Vec<GuideSegment>>,
     world_commands: Option<UnboundedSender<WorldCommand>>,
     world_runtime: Option<Runtime>,
     world_task: Option<JoinHandle<()>>,
+    /// 后台取图任务是否正在进行。
+    acquiring_surface: bool,
+    /// 已取到、等待下次重绘呈现的表面纹理。
+    acquired_surface: Option<CurrentSurfaceTexture>,
+    /// 有取图任务或纹理尚未处理时推迟应用的窗口尺寸。
+    pending_surface_resize: Option<(u32, u32)>,
+    /// 取图超时或被遮挡后的重试时刻。
+    surface_retry_at: Option<Instant>,
     cursor: Option<PhysicalPosition<f64>>,
     world_drag_button: Option<MouseButton>,
     world_drag_started: bool,
@@ -156,23 +218,27 @@ pub struct App {
     converge_blend_span_wheel: f32,
     gui_state: GuiState,
     gui_state_store: Option<GuiStateStore>,
+    /// 后台写入器；`fsync` 不能占用事件循环线程。
+    gui_state_writer: Option<GuiStateWriter>,
     dirty_gui_state_sections: BTreeSet<GuiStateSection>,
     gui_state_changed_at: Option<Instant>,
     modifiers: Modifiers,
     // 窗口必须最后声明：`Presenter`/世界任务持有的 GPU 与任务资源先于窗口析构。
     window: Option<Arc<Window>>,
-    /// 仅用于把后台世界任务的重绘请求送回事件循环；单元测试不创建窗口时为 `None`。
+    /// 供后台取图任务把结果送回事件循环；单元测试不创建窗口时为 `None`。
     event_loop_proxy: Option<EventLoopProxy<UserEvent>>,
 }
 
 impl App {
     /// 窗口创建参数：有保存的几何时恢复位置与大小，否则使用初始尺寸。
     ///
-    /// 平台不支持通过参数设置位置时（如 Wayland）该位置被忽略。
+    /// 窗口背景透明，只有外壳内容与调整区阴影是不透明或半透明的；平台不支持通过参数设置
+    /// 位置时（如 Wayland）该位置被忽略。
     fn window_attributes(&self) -> winit::window::WindowAttributes {
         let attributes = Window::default_attributes()
             .with_title(WINDOW_TITLE)
-            .with_decorations(false);
+            .with_decorations(false)
+            .with_transparent(true);
         match self.gui_state.window {
             Some(geometry) => attributes
                 .with_inner_size(PhysicalSize::new(
@@ -184,7 +250,7 @@ impl App {
         }
     }
 
-    /// 创建应用；`event_loop_proxy` 把后台世界任务的重绘请求送回事件循环。
+    /// 创建应用；`event_loop_proxy` 把后台取图任务的结果送回事件循环。
     pub fn new(event_loop_proxy: EventLoopProxy<UserEvent>) -> Self {
         let (gui_state_store, gui_state) = match GuiStateStore::open_default() {
             Ok(store) => {
@@ -229,18 +295,17 @@ impl App {
             converge_blend_start,
             converge_blend_span,
         };
-        let mut allocation = default_allocation();
-        apply_stored_shares(&mut allocation, &gui_state.path_tracing.allocation);
         Self {
             gui: None,
             presenter: None,
             view: Arc::new(RwLock::new(ViewState::default())),
             settings: Arc::new(RwLock::new(settings)),
-            allocation: Arc::new(RwLock::new(allocation.clone())),
-            allocation_editing: allocation,
-            allocation_drag: None,
+            present_interval: Arc::new(RwLock::new(DEFAULT_PRESENT_INTERVAL)),
+            swapchain_interval: None,
+            last_acquire_at: None,
             sidebar_press: None,
             sidebar_drag: None,
+            collapsed_entities: BTreeSet::new(),
             pending_entities: Vec::new(),
             window_press: None,
             window_drag_active: false,
@@ -249,9 +314,15 @@ impl App {
             latest_frame: Arc::new(RwLock::new(None)),
             scene: Arc::new(RwLock::new(Arc::new(SceneSnapshot::default()))),
             selection: Selection::default(),
+            edit_mode: EditMode::default(),
+            sent_guides: None,
             world_commands: None,
             world_runtime: None,
             world_task: None,
+            acquiring_surface: false,
+            acquired_surface: None,
+            pending_surface_resize: None,
+            surface_retry_at: None,
             cursor: None,
             world_drag_button: None,
             world_drag_started: false,
@@ -271,6 +342,7 @@ impl App {
             converge_blend_span_wheel: 0.0,
             gui_state,
             gui_state_store,
+            gui_state_writer: None,
             dirty_gui_state_sections: BTreeSet::new(),
             gui_state_changed_at: None,
             modifiers: Modifiers::default(),
@@ -278,16 +350,6 @@ impl App {
             event_loop_proxy: Some(event_loop_proxy),
         }
     }
-}
-
-/// 尚未枚举适配器时的默认分配：单显卡独占。
-fn default_allocation() -> DeviceAllocation {
-    DeviceAllocation::new(vec![SamplingDevice {
-        id: "gpu:0".to_owned(),
-        name: "GPU".to_owned(),
-        kind: SamplingDeviceKind::Gpu,
-        share: 1.0,
-    }])
 }
 
 /// 首启场景里的根实体；父子关系由 [`pending_entities`] 在父实体出现后补上。
@@ -357,6 +419,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        profile_scope!("app.resumed");
         if self.window.is_some() {
             return;
         }
@@ -388,14 +451,6 @@ impl ApplicationHandler<UserEvent> for App {
         });
         self.presenter = Some(presenter);
         self.apply_viewport();
-        let mut allocation = build_allocation(
-            adapters
-                .iter()
-                .map(|entry| (entry.id.clone(), entry.name.clone(), entry.device.is_some())),
-        );
-        apply_stored_shares(&mut allocation, &self.gui_state.path_tracing.allocation);
-        *self.allocation.write().unwrap() = allocation.clone();
-        self.allocation_editing = allocation;
         let gpu_workers: Vec<_> = adapters
             .iter()
             .filter_map(|entry| {
@@ -412,16 +467,16 @@ impl ApplicationHandler<UserEvent> for App {
 
         let (world_commands, world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
         self.world_commands = Some(world_commands);
-        let event_loop_proxy = self
-            .event_loop_proxy
-            .clone()
-            .expect("窗口创建后应持有事件循环代理");
         let runtime = profile_scope!("world_runtime.init", {
             Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("无法创建世界 Tokio runtime")
         });
+        self.gui_state_writer = self
+            .gui_state_store
+            .clone()
+            .map(|store| GuiStateWriter::spawn(&runtime, store));
         let world_task = spawn_world_task(
             &runtime,
             WorldTaskSetup {
@@ -430,9 +485,8 @@ impl ApplicationHandler<UserEvent> for App {
                 view: self.view.clone(),
                 scene: self.scene.clone(),
                 settings: self.settings.clone(),
-                allocation: self.allocation.clone(),
+                present_interval: self.present_interval.clone(),
                 latest_frame: self.latest_frame.clone(),
-                event_loop_proxy,
                 initial_commands: initial_world_commands().to_vec(),
             },
             world_command_receiver,
@@ -441,15 +495,41 @@ impl ApplicationHandler<UserEvent> for App {
         self.world_runtime = Some(runtime);
         self.world_task = Some(world_task);
         self.window = Some(window);
-        self.request_redraw();
+        self.update_present_interval();
+        self.request_surface_frame();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        profile_scope!("user_event");
         match event {
-            UserEvent::RequestRedraw => self.request_redraw(),
+            UserEvent::SurfaceFrame(frame) => {
+                profile::message(match &frame {
+                    CurrentSurfaceTexture::Success(_) => "surface: acquired",
+                    CurrentSurfaceTexture::Suboptimal(_) => "surface: acquired (suboptimal)",
+                    CurrentSurfaceTexture::Timeout => "surface: acquire timeout",
+                    CurrentSurfaceTexture::Occluded => "surface: acquire occluded",
+                    CurrentSurfaceTexture::Outdated => "surface: acquire outdated",
+                    CurrentSurfaceTexture::Lost => "surface: acquire lost",
+                    CurrentSurfaceTexture::Validation => "surface: acquire validation error",
+                });
+                self.acquiring_surface = false;
+                if matches!(
+                    frame,
+                    CurrentSurfaceTexture::Success(_) | CurrentSurfaceTexture::Suboptimal(_)
+                ) {
+                    self.observe_swapchain_frame();
+                }
+                self.acquired_surface = Some(frame);
+                self.surface_retry_at = None;
+                self.request_redraw();
+            }
         }
     }
 
+    #[allow(
+        clippy::let_unit_value,
+        reason = "profile_span! 在未启用 profile 时展开为 ()"
+    )]
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -457,24 +537,51 @@ impl ApplicationHandler<UserEvent> for App {
         event: WindowEvent,
     ) {
         let original_event = event.clone();
+        let _event_scope = match &event {
+            WindowEvent::ActivationTokenDone { .. } => profile_span!("event.ActivationTokenDone"),
+            WindowEvent::Resized(_) => profile_span!("event.Resized"),
+            WindowEvent::Moved(_) => profile_span!("event.Moved"),
+            WindowEvent::CloseRequested => profile_span!("event.CloseRequested"),
+            WindowEvent::Destroyed => profile_span!("event.Destroyed"),
+            WindowEvent::DroppedFile(_) => profile_span!("event.DroppedFile"),
+            WindowEvent::HoveredFile(_) => profile_span!("event.HoveredFile"),
+            WindowEvent::HoveredFileCancelled => profile_span!("event.HoveredFileCancelled"),
+            WindowEvent::Focused(_) => profile_span!("event.Focused"),
+            WindowEvent::KeyboardInput { .. } => profile_span!("event.KeyboardInput"),
+            WindowEvent::ModifiersChanged(_) => profile_span!("event.ModifiersChanged"),
+            WindowEvent::Ime(_) => profile_span!("event.Ime"),
+            WindowEvent::CursorMoved { .. } => profile_span!("event.CursorMoved"),
+            WindowEvent::CursorEntered { .. } => profile_span!("event.CursorEntered"),
+            WindowEvent::CursorLeft { .. } => profile_span!("event.CursorLeft"),
+            WindowEvent::MouseWheel { .. } => profile_span!("event.MouseWheel"),
+            WindowEvent::MouseInput { .. } => profile_span!("event.MouseInput"),
+            WindowEvent::PinchGesture { .. } => profile_span!("event.PinchGesture"),
+            WindowEvent::PanGesture { .. } => profile_span!("event.PanGesture"),
+            WindowEvent::DoubleTapGesture { .. } => profile_span!("event.DoubleTapGesture"),
+            WindowEvent::RotationGesture { .. } => profile_span!("event.RotationGesture"),
+            WindowEvent::TouchpadPressure { .. } => profile_span!("event.TouchpadPressure"),
+            WindowEvent::AxisMotion { .. } => profile_span!("event.AxisMotion"),
+            WindowEvent::Touch(_) => profile_span!("event.Touch"),
+            WindowEvent::ScaleFactorChanged { .. } => profile_span!("event.ScaleFactorChanged"),
+            WindowEvent::ThemeChanged(_) => profile_span!("event.ThemeChanged"),
+            WindowEvent::Occluded(_) => profile_span!("event.Occluded"),
+            WindowEvent::RedrawRequested => profile_span!("event.RedrawRequested"),
+        };
         match event {
             WindowEvent::CloseRequested => {
-                self.shutdown_world();
                 self.save_gui_state(true);
+                self.shutdown_world();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
                 profile_scope!("app.resize", {
                     if size.width > 0 && size.height > 0 {
-                        if let Some(presenter) = &mut self.presenter {
-                            presenter.resize(size.width, size.height);
-                        }
                         if let Some(gui) = &mut self.gui {
                             gui.resize(size.width, size.height);
                         }
-                        self.apply_viewport();
+                        self.resize_surface(size.width, size.height);
+                        self.update_present_interval();
                         self.mark_gui_state_dirty(GuiStateSection::Window);
-                        self.request_redraw();
                     }
                 });
             }
@@ -485,76 +592,123 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(gui) = &mut self.gui {
                     gui.set_scale_factor(scale_factor);
                 }
+                self.update_present_interval();
                 self.apply_viewport();
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                profile_scope!("frame", {
-                    profile::frame_mark();
-                    let scene = self.scene.read().unwrap().clone();
-                    self.spawn_pending_entities(&scene);
-                    if self.selection.observe_scene(&scene) {
-                        self.refresh_guides();
-                    }
-                    let settings = self.path_tracing_settings();
-                    let fps = self
-                        .latest_frame
-                        .read()
-                        .unwrap()
-                        .as_ref()
-                        .map(|frame| frame.fps);
-                    self.maximized = self
-                        .window
-                        .as_ref()
-                        .is_some_and(|window| window.is_maximized());
-                    let maximized = self.maximized;
-                    let hovered_window_control = if self.play_mode {
-                        None
-                    } else {
-                        self.window_control_under_cursor()
-                    };
-                    let pressed_window_control = self.pressed_window_control();
-                    let entity_rows: Vec<EntityTreeRow<'_>> = scene
-                        .nodes
-                        .iter()
-                        .map(|node| EntityTreeRow {
-                            name: &node.name,
-                            depth: node.depth,
-                            selected: self.selection.is_selected(node.id),
-                        })
-                        .collect();
-                    if let Some(gui) = &mut self.gui {
-                        let view = self.view.read().unwrap();
-                        let allocation_open = gui.allocation_panel_open();
-                        let allocation = &self.allocation_editing;
-                        profile_scope!("gui.build", {
-                            draw_gui(
-                                gui,
-                                GuiFrame {
-                                    camera: &view.camera,
-                                    fps,
-                                    settings,
-                                    mode: GuiMode {
-                                        play_mode: self.play_mode,
-                                        maximized,
-                                        hovered_window_control,
-                                        pressed_window_control,
-                                    },
-                                    allocation,
-                                    allocation_open,
-                                    entity_rows,
-                                },
-                            );
-                        });
-                    }
+                let surface = self.acquired_surface.take();
+                // 取图任务在飞时不能重建表面：交换链仍被该任务持有，配置会与取图互斥。
+                if !self.acquiring_surface
+                    && let Some((width, height)) = self.pending_surface_resize.take()
+                {
+                    profile::message(format!("surface: resize to {width}x{height}"));
+                    // 旧尺寸的纹理必须在重建表面之前释放。
+                    drop(surface);
                     if let Some(presenter) = &mut self.presenter {
-                        profile_scope!("present", {
-                            presenter.render(self.gui.as_ref());
-                        });
+                        presenter.resize(width, height);
                     }
-                });
+                    self.apply_viewport();
+                    self.request_surface_frame();
+                    return;
+                }
+                let Some(surface) = surface else {
+                    self.request_surface_frame();
+                    return;
+                };
+                match surface {
+                    CurrentSurfaceTexture::Success(frame)
+                    | CurrentSurfaceTexture::Suboptimal(frame) => {
+                        profile_scope!("frame", {
+                            profile::frame_mark();
+                            let scene = profile_scope!("app.scene_read", {
+                                self.scene.read().unwrap().clone()
+                            });
+                            profile_scope!("app.pending_entities", {
+                                self.spawn_pending_entities(&scene);
+                            });
+                            profile_scope!("app.selection", {
+                                self.selection.observe_scene(&scene);
+                            });
+                            profile_scope!("app.refresh_guides", {
+                                self.refresh_guides();
+                            });
+                            let settings =
+                                profile_scope!("app.settings", { self.path_tracing_settings() });
+                            let fps = profile_scope!("app.latest_frame_read", {
+                                self.latest_frame
+                                    .read()
+                                    .unwrap()
+                                    .as_ref()
+                                    .map(|frame| frame.fps)
+                            });
+                            profile_scope!("app.window_state", {
+                                self.maximized = self
+                                    .window
+                                    .as_ref()
+                                    .is_some_and(|window| window.is_maximized());
+                                self.sync_window_border();
+                            });
+                            let maximized = self.maximized;
+                            let hovered_window_control = profile_scope!("app.hover", {
+                                if self.play_mode {
+                                    None
+                                } else {
+                                    self.window_control_under_cursor()
+                                }
+                            });
+                            let pressed_window_control = self.pressed_window_control();
+                            let entity_rows = profile_scope!("app.entity_rows", {
+                                self.entity_tree_rows(&scene)
+                            });
+                            if let Some(gui) = &mut self.gui {
+                                let view =
+                                    profile_scope!("app.view_read", { self.view.read().unwrap() });
+                                profile_scope!("gui.build", {
+                                    draw_gui(
+                                        gui,
+                                        GuiFrame {
+                                            camera: &view.camera,
+                                            fps,
+                                            settings,
+                                            mode: GuiMode {
+                                                maximized,
+                                                hovered_window_control,
+                                                pressed_window_control,
+                                            },
+                                            entity_rows,
+                                        },
+                                    );
+                                });
+                            }
+                            if let Some(presenter) = &mut self.presenter {
+                                profile_scope!("present", {
+                                    presenter.render(self.gui.as_ref(), frame);
+                                });
+                            }
+                        });
+                        self.request_surface_frame();
+                    }
+                    CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
+                        profile::message("surface: outdated or lost, reconfiguring");
+                        if let Some(presenter) = &mut self.presenter {
+                            presenter.reconfigure();
+                        }
+                        self.request_surface_frame();
+                    }
+                    CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
+                        profile::message("surface: timeout or occluded, retrying");
+                        self.surface_retry_at = Some(Instant::now() + SURFACE_RETRY_DELAY);
+                    }
+                    CurrentSurfaceTexture::Validation => {
+                        log::error!("获取表面纹理时发生校验错误");
+                        profile::message("surface: validation error, retrying");
+                        self.surface_retry_at = Some(Instant::now() + SURFACE_RETRY_DELAY);
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                profile::message(format!("mouse {state:?} {button:?} at {:?}", self.cursor));
                 let position = self
                     .cursor
                     .map_or([-1.0, -1.0], |position| [position.x, position.y]);
@@ -580,26 +734,42 @@ impl ApplicationHandler<UserEvent> for App {
                     .gui
                     .as_ref()
                     .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
-                let (gui_blocked, play_button_events, menu_events, window_events, tree_events) =
-                    if self.play_mode {
-                        (false, Vec::new(), Vec::new(), Vec::new(), Vec::new())
-                    } else if let Some(gui) = &mut self.gui {
-                        let blocked =
-                            gui.route_event(position, GuiInputEvent::MouseInput { button, state });
-                        (
-                            blocked,
-                            gui.take_play_button_events(),
-                            gui.take_menu_events(),
-                            gui.take_window_control_events(),
-                            gui.take_entity_tree_events(),
-                        )
-                    } else {
-                        (false, Vec::new(), Vec::new(), Vec::new(), Vec::new())
-                    };
+                let (
+                    gui_blocked,
+                    play_button_events,
+                    edit_mode_events,
+                    menu_events,
+                    window_events,
+                    tree_events,
+                    tree_toggle_events,
+                ) = if let Some(gui) = &mut self.gui {
+                    let blocked =
+                        gui.route_event(position, GuiInputEvent::PointerButton { button, state });
+                    (
+                        blocked,
+                        gui.take_play_button_events(),
+                        gui.take_edit_mode_events(),
+                        gui.take_menu_events(),
+                        gui.take_window_control_events(),
+                        gui.take_entity_tree_events(),
+                        gui.take_entity_tree_toggle_events(),
+                    )
+                } else {
+                    (
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
                 self.sync_camera_menu_focus(camera_menu_was_open);
-                if !self.play_mode && self.handle_allocation_mouse(button, state, position) {
-                    self.request_redraw();
-                    return;
+                if !self.play_mode
+                    && let Some(mode) = edit_mode_events.last().copied()
+                {
+                    self.set_edit_mode(mode);
                 }
                 if self.handle_sidebar_mouse(button, state, position) {
                     self.request_redraw();
@@ -610,7 +780,7 @@ impl ApplicationHandler<UserEvent> for App {
                     for (row, event) in tree_events {
                         if matches!(
                             event,
-                            GuiInputEvent::MouseInput {
+                            GuiInputEvent::PointerButton {
                                 button: MouseButton::Left,
                                 state: ElementState::Pressed,
                             }
@@ -618,7 +788,19 @@ impl ApplicationHandler<UserEvent> for App {
                             selected |= self.select_tree_row(row);
                         }
                     }
-                    if selected {
+                    let mut toggled = false;
+                    for (row, event) in tree_toggle_events {
+                        if matches!(
+                            event,
+                            GuiInputEvent::PointerButton {
+                                button: MouseButton::Left,
+                                state: ElementState::Pressed,
+                            }
+                        ) {
+                            toggled |= self.toggle_tree_row(row);
+                        }
+                    }
+                    if selected || toggled {
                         self.request_redraw();
                     }
                 }
@@ -644,7 +826,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if button == MouseButton::Left && !self.play_mode {
                     let mut activate = false;
                     for event in play_button_events {
-                        if let GuiInputEvent::MouseInput {
+                        if let GuiInputEvent::PointerButton {
                             button: MouseButton::Left,
                             state,
                         } = event
@@ -669,7 +851,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if button == MouseButton::Left && !self.play_mode {
                     let mut toggles = [false; GuiMenu::ALL.len()];
-                    let mut open_allocation = false;
                     for (menu_event, event) in menu_events {
                         match menu_event {
                             MenuEvent::Toggle(menu) => {
@@ -678,25 +859,8 @@ impl ApplicationHandler<UserEvent> for App {
                                     event,
                                 );
                             }
-                            MenuEvent::Row {
-                                menu: GuiMenu::PathTracing,
-                                row: 5,
-                            } => {
-                                if matches!(
-                                    event,
-                                    GuiInputEvent::MouseInput {
-                                        button: MouseButton::Left,
-                                        state: ElementState::Released,
-                                    }
-                                ) {
-                                    open_allocation = true;
-                                }
-                            }
                             MenuEvent::Row { .. } => {}
                         }
-                    }
-                    if open_allocation {
-                        self.open_allocation_panel();
                     }
                     if state == ElementState::Released {
                         self.menu_pressed = [false; GuiMenu::ALL.len()];
@@ -768,11 +932,6 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.update_drag_cursor();
-                if self.allocation_drag.is_some() {
-                    self.update_allocation_drag([position.x, position.y]);
-                    self.request_redraw();
-                    return;
-                }
                 if self.update_sidebar_drag([position.x, position.y]) {
                     self.request_redraw();
                     return;
@@ -781,20 +940,31 @@ impl ApplicationHandler<UserEvent> for App {
                     .gui
                     .as_ref()
                     .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
-                let gui_blocked = self.gui.as_mut().is_some_and(|gui| {
-                    let pointer = [position.x, position.y];
-                    let hit_play_button = gui.play_button_contains(pointer);
-                    let blocked =
-                        gui.route_event(pointer, GuiInputEvent::CursorMoved { position: pointer });
-                    if hit_play_button {
-                        gui.take_play_button_events();
-                    }
-                    gui.take_menu_events();
-                    gui.take_window_control_events();
-                    gui.take_entity_tree_events();
-                    blocked
-                });
+                let (gui_blocked, gui_hover_changed) =
+                    self.gui.as_mut().map_or((false, false), |gui| {
+                        let pointer = [position.x, position.y];
+                        let hovered_row = gui.hovered_entity_tree_row();
+                        let hovered_menu = gui.hovered_menu_button();
+                        let hit_play_button = gui.play_button_contains(pointer);
+                        let blocked = gui.route_event(pointer, GuiInputEvent::PointerMoved);
+                        if hit_play_button {
+                            gui.take_play_button_events();
+                        }
+                        gui.take_edit_mode_events();
+                        gui.take_menu_events();
+                        gui.take_window_control_events();
+                        gui.take_entity_tree_events();
+                        gui.take_entity_tree_toggle_events();
+                        (
+                            blocked,
+                            gui.hovered_entity_tree_row() != hovered_row
+                                || gui.hovered_menu_button() != hovered_menu,
+                        )
+                    });
                 self.sync_camera_menu_focus(camera_menu_was_open);
+                if gui_hover_changed {
+                    self.request_redraw();
+                }
                 if gui_blocked {
                     self.request_redraw();
                     return;
@@ -819,18 +989,31 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
+                if let Some(gui) = &mut self.gui {
+                    gui.clear_pointer();
+                }
                 self.update_drag_cursor();
+                self.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers,
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(key) = event.physical_key
-                    && !self.play_mode
-                    && self
-                        .gui
-                        .as_mut()
-                        .is_some_and(|gui| gui.route_keyboard_event(key, event.state))
-                {
-                    return;
+                profile::message(format!("key {:?} {:?}", event.physical_key, event.state));
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    let routed = self.gui.as_mut().is_some_and(|gui| {
+                        gui.route_keyboard_event(key, event.state, self.modifiers.state())
+                    });
+                    if routed {
+                        let mode = self
+                            .gui
+                            .as_mut()
+                            .and_then(|gui| gui.take_edit_mode_events().last().copied());
+                        if let Some(mode) = mode
+                            && !self.play_mode
+                        {
+                            self.set_edit_mode(mode);
+                        }
+                        return;
+                    }
                 }
                 if self.handle_keyboard_input(event) {
                     return;
@@ -843,6 +1026,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.play_button_pressed = false;
                 self.menu_pressed = [false; GuiMenu::ALL.len()];
                 self.window_control_pressed = [false; WindowControl::ALL.len()];
+                if let Some(gui) = &mut self.gui {
+                    gui.cancel_interaction();
+                }
                 self.world_drag_button = None;
                 self.world_drag_started = false;
                 self.cancel_sidebar_drag();
@@ -859,8 +1045,14 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw();
                 }
             }
-            WindowEvent::Focused(true) if self.play_mode => self.capture_play_mouse(),
+            WindowEvent::Focused(true) => {
+                self.update_present_interval();
+                if self.play_mode {
+                    self.capture_play_mouse();
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
+                profile::message(format!("wheel {delta:?} at {:?}", self.cursor));
                 let (horizontal, vertical) = scroll_lines(&delta);
                 let position = self
                     .cursor
@@ -869,22 +1061,21 @@ impl ApplicationHandler<UserEvent> for App {
                     .gui
                     .as_ref()
                     .is_some_and(|gui| gui.menu_open(GuiMenu::Camera));
-                let (gui_blocked, menu_events) = if !self.play_mode {
+                let (gui_blocked, menu_events) =
                     self.gui.as_mut().map_or((false, Vec::new()), |gui| {
                         let blocked = gui.route_event(
                             position,
-                            GuiInputEvent::MouseWheel {
+                            GuiInputEvent::Wheel {
                                 delta: [horizontal, vertical],
                             },
                         );
                         gui.take_play_button_events();
+                        gui.take_edit_mode_events();
                         gui.take_window_control_events();
                         gui.take_entity_tree_events();
+                        gui.take_entity_tree_toggle_events();
                         (blocked, gui.take_menu_events())
-                    })
-                } else {
-                    (false, Vec::new())
-                };
+                    });
                 self.sync_camera_menu_focus(camera_menu_was_open);
                 if gui_blocked {
                     for (menu_event, event) in menu_events {
@@ -897,26 +1088,39 @@ impl ApplicationHandler<UserEvent> for App {
                 let commands = world_commands_from_window_event(&original_event, context);
                 self.forward_world_commands(commands);
             }
+            WindowEvent::Occluded(occluded) => {
+                profile::message(format!("window occluded={occluded}"));
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        profile_scope!("about_to_wait");
+        let now = Instant::now();
+        let mut wake_at: Option<Instant> = None;
+        if let Some(retry_at) = self.surface_retry_at {
+            if now >= retry_at {
+                self.surface_retry_at = None;
+                self.request_surface_frame();
+            } else {
+                wake_at = Some(retry_at);
+            }
+        }
         if let Some(changed_at) = self.gui_state_changed_at {
             let save_at = changed_at + GUI_STATE_SAVE_DELAY;
-            if Instant::now() >= save_at {
-                if self.save_gui_state(false) {
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(
-                        Instant::now() + GUI_STATE_SAVE_DELAY,
-                    ));
+            if now >= save_at {
+                if !self.save_gui_state(false) {
+                    let retry_at = now + GUI_STATE_SAVE_DELAY;
+                    wake_at = Some(wake_at.map_or(retry_at, |at| at.min(retry_at)));
                 }
             } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(save_at));
+                wake_at = Some(wake_at.map_or(save_at, |at| at.min(save_at)));
             }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+        match wake_at {
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -930,16 +1134,32 @@ impl App {
             return false;
         };
         if key == KeyCode::Escape && event.state == ElementState::Pressed {
-            self.play_mode = false;
-            self.release_play_mouse();
-            self.play_button_pressed = false;
-            self.send_world_command(WorldCommand::SetPlayMode(false));
-            self.send_world_command(WorldCommand::ClearMovement);
-            self.refresh_guides();
-            self.request_redraw();
+            self.exit_play_mode();
             return true;
         }
         false
+    }
+
+    fn exit_play_mode(&mut self) {
+        self.play_mode = false;
+        self.release_play_mouse();
+        self.play_button_pressed = false;
+        self.send_world_command(WorldCommand::SetPlayMode(false));
+        self.send_world_command(WorldCommand::ClearMovement);
+        if let Some(gui) = &mut self.gui {
+            gui.set_enabled(true);
+        }
+        self.refresh_guides();
+        self.request_redraw();
+    }
+
+    fn set_edit_mode(&mut self, mode: EditMode) {
+        if self.edit_mode == mode {
+            return;
+        }
+        self.edit_mode = mode;
+        self.refresh_guides();
+        self.request_redraw();
     }
 
     fn enter_play_mode(&mut self) {
@@ -958,6 +1178,7 @@ impl App {
                 gui.set_menu_open(menu, false);
             }
             gui.clear_focus();
+            gui.set_enabled(false);
         }
         self.capture_play_mouse();
         self.refresh_guides();
@@ -987,7 +1208,11 @@ impl App {
             view.camera.ray(uv, width as f32 / height as f32)
         };
         let scene = self.scene.read().unwrap().clone();
-        self.selection.click(pick_entity(&scene, ray.0, ray.1));
+        let picked = pick_entity(&scene, ray.0, ray.1);
+        self.selection.click(picked);
+        if let Some(id) = picked {
+            self.reveal_entity(&scene, id);
+        }
         self.refresh_guides();
         self.request_redraw();
     }
@@ -1024,21 +1249,111 @@ impl App {
         self.send_world_commands(commands);
     }
 
+    /// 实体树的可见行：按先序节点顺序列出，被折叠实体的后代整段跳过。
+    fn entity_tree_rows<'a>(&self, scene: &'a SceneSnapshot) -> Vec<EntityTreeRow<'a>> {
+        let mut rows = Vec::with_capacity(scene.nodes.len());
+        let mut collapsed_depth: Option<u32> = None;
+        for (index, node) in scene.nodes.iter().enumerate() {
+            if let Some(depth) = collapsed_depth {
+                if node.depth > depth {
+                    continue;
+                }
+                collapsed_depth = None;
+            }
+            let has_children = scene
+                .nodes
+                .get(index + 1)
+                .is_some_and(|next| next.depth > node.depth);
+            let collapsed = has_children && self.collapsed_entities.contains(&node.id);
+            rows.push(EntityTreeRow {
+                id: node.id,
+                name: &node.name,
+                depth: node.depth,
+                selected: self.selection.is_selected(node.id),
+                has_children,
+                collapsed,
+            });
+            if collapsed {
+                collapsed_depth = Some(node.depth);
+            }
+        }
+        rows
+    }
+
     /// 选中实体树第 `row` 行对应的实体；返回 `false` 表示该行没有实体。
     fn select_tree_row(&mut self, row: usize) -> bool {
         let scene = self.scene.read().unwrap().clone();
-        let Some(node) = scene.nodes.get(row) else {
+        let rows = self.entity_tree_rows(&scene);
+        let Some(row) = rows.get(row) else {
             return false;
         };
-        self.selection.click(Some(node.id));
+        let id = row.id;
+        self.selection.click(Some(id));
+        self.reveal_entity(&scene, id);
         self.refresh_guides();
         true
     }
 
-    /// 把选中实体的引导线交给世界；Play 模式不显示任何引导线。
+    /// 展开 `id` 的整条父实体链，让它在实体树里可见；同级实体的折叠状态不变。
+    fn reveal_entity(&mut self, scene: &SceneSnapshot, id: EntityId) {
+        let Some(index) = scene.nodes.iter().position(|node| node.id == id) else {
+            return;
+        };
+        let mut depth = scene.nodes[index].depth;
+        for node in scene.nodes[..index].iter().rev() {
+            if node.depth >= depth {
+                continue;
+            }
+            depth = node.depth;
+            self.collapsed_entities.remove(&node.id);
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+
+    /// 折叠或展开实体树第 `row` 行实体的子树；返回 `false` 表示该行没有子树。
+    fn toggle_tree_row(&mut self, row: usize) -> bool {
+        let scene = self.scene.read().unwrap().clone();
+        let rows = self.entity_tree_rows(&scene);
+        let Some(row) = rows.get(row) else {
+            return false;
+        };
+        if !row.has_children {
+            return false;
+        }
+        if !self.collapsed_entities.remove(&row.id) {
+            self.collapsed_entities.insert(row.id);
+        }
+        true
+    }
+
+    /// 按当前编辑模式、选中实体与相机重新生成覆盖层；内容未变时不重复发送。
     fn refresh_guides(&mut self) {
         let scene = self.scene.read().unwrap().clone();
-        let segments = self.selection.displayed_guides(&scene, self.play_mode);
+        let viewport = self
+            .gui
+            .as_ref()
+            .map_or([0, 0, 1, 1], GuiLayer::viewport_physical);
+        let view = {
+            let view = self.view.read().unwrap();
+            let camera = &view.camera;
+            let aspect = viewport[2] as f32 / viewport[3] as f32;
+            GuideView {
+                position: camera.position(),
+                direction: camera.direction(),
+                pixels_per_world: camera.pixels_per_world(),
+                view_projection: camera.view_projection(aspect),
+                viewport: [viewport[2] as f32, viewport[3] as f32],
+            }
+        };
+        let segments =
+            self.selection
+                .displayed_guides(&scene, self.play_mode, self.edit_mode, view);
+        if self.sent_guides.as_deref() == Some(segments.as_slice()) {
+            return;
+        }
+        self.sent_guides = Some(segments.clone());
         self.send_world_command(WorldCommand::SetGuides { segments });
     }
 
@@ -1096,8 +1411,9 @@ impl App {
         self.request_redraw();
     }
 
-    /// 通知世界任务停止并等待其结束（最多等待一个路径追踪帧），随后丢弃 runtime。
+    /// 通知世界任务停止并等待其结束，随后丢弃 runtime。
     fn shutdown_world(&mut self) {
+        profile_scope!("app.shutdown_world");
         if let Some(sender) = self.world_commands.take() {
             let _ = sender.send(WorldCommand::Stop);
         }
@@ -1106,6 +1422,10 @@ impl App {
         };
         if let Some(task) = self.world_task.take() {
             let _ = runtime.block_on(task);
+        }
+        // 等最后一次 GUI 状态写入落盘，否则进程退出会把投递出去的快照丢掉。
+        if let Some(writer) = self.gui_state_writer.take() {
+            writer.finish(&runtime);
         }
     }
 
@@ -1131,7 +1451,7 @@ impl App {
 
     /// 按滚轮行数调整每条采样路径的反射次数，不足一格的滚动量累加到下一次。
     fn handle_menu_wheel(&mut self, menu_event: MenuEvent, event: GuiInputEvent) {
-        let GuiInputEvent::MouseWheel {
+        let GuiInputEvent::Wheel {
             delta: [_, vertical],
         } = event
         else {
@@ -1276,8 +1596,56 @@ impl App {
         }
     }
 
+    /// 重新确定呈现节奏：优先用实测的交换链节奏，其次才用平台报告的刷新率。
+    ///
+    /// 变了才记录消息，避免每帧刷屏。
+    fn update_present_interval(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let interval = self
+            .swapchain_interval
+            .unwrap_or_else(|| present_interval(window));
+        let mut stored = self.present_interval.write().unwrap();
+        if *stored != interval {
+            profile::message(format!(
+                "display: {:.1} Hz",
+                1.0 / interval.as_secs_f64().max(f64::EPSILON)
+            ));
+            *stored = interval;
+        }
+    }
+
+    /// 用相邻两次取图的间隔更新交换链节奏估计。
+    ///
+    /// 平台报告的刷新率常常高于合成器实际的呈现节奏（高刷屏按 60 Hz 合成），真正决定
+    /// "界面最多等多久"的是这个间隔。
+    fn observe_swapchain_frame(&mut self) {
+        let now = Instant::now();
+        let previous = self.last_acquire_at.replace(now);
+        let Some(previous) = previous else {
+            return;
+        };
+        let interval = now.saturating_duration_since(previous);
+        if !(MIN_SWAPCHAIN_INTERVAL..=MAX_SWAPCHAIN_INTERVAL).contains(&interval) {
+            return;
+        }
+        let interval = interval.as_secs_f32();
+        self.swapchain_interval = Some(match self.swapchain_interval {
+            Some(estimated) => {
+                Duration::from_secs_f32(estimated.as_secs_f32() * 0.8 + interval * 0.2)
+            }
+            None => Duration::from_secs_f32(interval),
+        });
+        self.update_present_interval();
+    }
+
+    /// 把需要保存的分区交给后台写入器；返回 `false` 表示没投递出去，调用方稍后重试。
+    ///
+    /// 事件循环只做快照与投递，落盘（含 `fsync`）在写入器的阻塞任务里按顺序完成。
     fn save_gui_state(&mut self, force: bool) -> bool {
-        let sections = if force {
+        profile_scope!("app.save_gui_state");
+        let sections: Vec<GuiStateSection> = if force {
             vec![
                 GuiStateSection::Window,
                 GuiStateSection::CameraLens,
@@ -1291,7 +1659,7 @@ impl App {
         if sections.is_empty() {
             return true;
         }
-        let Some(store) = self.gui_state_store.as_ref() else {
+        let Some(store) = self.gui_state_store.clone() else {
             return true;
         };
 
@@ -1304,23 +1672,28 @@ impl App {
         self.gui_state.path_tracing.history_cap = self.history_cap;
         self.gui_state.path_tracing.converge_blend_start = self.converge_blend_start;
         self.gui_state.path_tracing.converge_blend_span = self.converge_blend_span;
-        self.gui_state.path_tracing.allocation =
-            allocation_shares(&self.allocation.read().unwrap());
         if let Some(gui) = &self.gui {
             self.gui_state.interface.camera_settings_menu.open = gui.menu_open(GuiMenu::Camera);
         }
-        match store.save_sections(&self.gui_state, &sections) {
-            Ok(()) => {
-                self.dirty_gui_state_sections.clear();
-                self.gui_state_changed_at = None;
-                true
-            }
-            Err(error) => {
-                log::error!("无法保存 GUI 状态：{error}");
-                self.gui_state_changed_at = Some(Instant::now());
-                false
-            }
+        let state = self.gui_state.clone();
+        // 写入包含 `fsync`，几十毫秒起；有后台写入器时只投递快照。
+        let saved = match self.gui_state_writer.as_ref() {
+            Some(writer) => writer.requests.send((state, sections)).is_ok(),
+            None => match store.save_sections(&state, &sections) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error!("无法保存 GUI 状态：{error}");
+                    false
+                }
+            },
+        };
+        if saved {
+            self.dirty_gui_state_sections.clear();
+            self.gui_state_changed_at = None;
+        } else {
+            self.gui_state_changed_at = Some(Instant::now());
         }
+        saved
     }
 
     /// 窗口当前的位置与大小；尺寸为 0（最小化）或平台不提供位置时不返回。
@@ -1424,118 +1797,14 @@ impl App {
         }
     }
 
-    fn open_allocation_panel(&mut self) {
-        self.allocation_drag = None;
-        self.allocation_editing = self.allocation.read().unwrap().clone();
-        if let Some(gui) = &mut self.gui {
-            gui.set_allocation_device_count(self.allocation_editing.devices.len());
-            gui.set_allocation_panel_open(true);
-        }
-        self.request_redraw();
-    }
-
-    fn close_allocation_panel(&mut self) {
-        self.allocation_drag = None;
-        if let Some(gui) = &mut self.gui {
-            gui.set_allocation_panel_open(false);
-        }
-        self.request_redraw();
-    }
-
-    fn apply_allocation(&mut self) {
-        *self.allocation.write().unwrap() = self.allocation_editing.clone();
-        self.mark_gui_state_dirty(GuiStateSection::PathTracing);
-    }
-
-    fn cancel_allocation(&mut self) {
-        self.allocation_editing = self.allocation.read().unwrap().clone();
-    }
-
-    /// 处理设备分配子窗口内的鼠标按下/抬起；返回 `true` 表示事件已被消费。
-    fn handle_allocation_mouse(
-        &mut self,
-        button: MouseButton,
-        state: ElementState,
-        physical: [f64; 2],
-    ) -> bool {
-        if button != MouseButton::Left {
-            return false;
-        }
-        let Some(gui) = self.gui.as_ref() else {
-            return false;
-        };
-        if !gui.allocation_panel_open() {
-            return false;
-        }
-        let logical = gui.logical_position(physical);
-        let count = self.allocation_editing.devices.len();
-        let layout = gui.allocation_layout(count);
-        match state {
-            ElementState::Pressed => {
-                if rect_contains(&layout.close, logical) {
-                    self.close_allocation_panel();
-                    return true;
-                }
-                if rect_contains(&layout.apply, logical) {
-                    self.apply_allocation();
-                    self.request_redraw();
-                    return true;
-                }
-                if rect_contains(&layout.cancel, logical) {
-                    self.cancel_allocation();
-                    self.request_redraw();
-                    return true;
-                }
-                if let Some(index) = slider_index_at(&layout, &self.allocation_editing, logical) {
-                    self.allocation_drag = Some(index);
-                    self.update_allocation_from_pointer(logical);
-                    self.request_redraw();
-                    return true;
-                }
-                rect_contains(&layout.panel, logical)
-            }
-            ElementState::Released => {
-                if self.allocation_drag.take().is_some() {
-                    return true;
-                }
-                rect_contains(&layout.panel, logical)
-            }
-        }
-    }
-
-    fn update_allocation_drag(&mut self, physical: [f64; 2]) {
-        let Some(gui) = self.gui.as_ref() else {
-            return;
-        };
-        let logical = gui.logical_position(physical);
-        self.update_allocation_from_pointer(logical);
-    }
-
-    fn update_allocation_from_pointer(&mut self, logical: [f64; 2]) {
-        let Some(index) = self.allocation_drag else {
-            return;
-        };
-        let Some(gui) = self.gui.as_ref() else {
-            return;
-        };
-        let count = self.allocation_editing.devices.len();
-        let layout = gui.allocation_layout(count);
-        let Some(track) = layout.tracks.get(index) else {
-            return;
-        };
-        if track.width <= 0.0 {
-            return;
-        }
-        let value = ((logical[0] as f32 - track.x) / track.width).clamp(0.0, 1.0);
-        self.allocation_editing.set_share(index, value);
-    }
-
     /// 世界只按视口尺寸渲染；呈现层把画面画进视口，GUI 占据其余区域。
     fn apply_viewport(&mut self) {
+        profile_scope!("app.apply_viewport");
         let Some(gui) = self.gui.as_ref() else {
             return;
         };
         let [x, y, width, height] = gui.viewport_physical();
+        let content = gui.content_physical();
         {
             let mut view = self.view.write().unwrap();
             view.camera.resize(width, height);
@@ -1549,7 +1818,26 @@ impl App {
                 width,
                 height,
             });
+            presenter.set_content(content);
         }
+    }
+
+    /// 最大化时去掉窗口调整区，让外壳内容铺满窗口；恢复时重新让出调整区，供边缘缩放与阴影使用。
+    fn sync_window_border(&mut self) {
+        let border = if self.maximized {
+            0.0
+        } else {
+            WINDOW_RESIZE_BORDER
+        };
+        let Some(gui) = &mut self.gui else {
+            return;
+        };
+        if gui.border() == border {
+            return;
+        }
+        gui.set_border(border);
+        self.apply_viewport();
+        self.request_redraw();
     }
 
     /// 处理侧栏手柄上的左键按下/抬起；返回 `true` 表示事件已被消费。
@@ -1646,8 +1934,8 @@ impl App {
                 self.maximized = maximized;
             }
             WindowControl::Close => {
-                self.shutdown_world();
                 self.save_gui_state(true);
+                self.shutdown_world();
                 event_loop.exit();
                 return;
             }
@@ -1700,6 +1988,53 @@ impl App {
         )
     }
 
+    /// 在阻塞任务里取下一张表面纹理；等待垂直同步不占用事件循环线程。
+    ///
+    /// 同一时刻只允许一次取图：已有任务在飞或已有纹理等待呈现时直接返回，避免同一表面
+    /// 同时持有两张纹理。
+    fn request_surface_frame(&mut self) {
+        profile_scope!("app.request_surface_frame");
+        if self.acquiring_surface || self.acquired_surface.is_some() {
+            return;
+        }
+        let Some(proxy) = self.event_loop_proxy.clone() else {
+            return;
+        };
+        let Some(runtime) = self.world_runtime.as_ref().map(Runtime::handle) else {
+            return;
+        };
+        let Some(presenter) = self.presenter.as_ref() else {
+            return;
+        };
+        let surface = presenter.surface();
+        self.acquiring_surface = true;
+        runtime.spawn_blocking(move || {
+            profile_scope!("surface.acquire");
+            let frame = surface.get_current_texture();
+            let _ = proxy.send_event(UserEvent::SurfaceFrame(frame));
+        });
+    }
+
+    /// 重建表面；有取图任务或已取到的纹理时推迟到下一帧，避免配置时纹理仍存活。
+    fn resize_surface(&mut self, width: u32, height: u32) {
+        profile_scope!("app.resize_surface");
+        if self.acquiring_surface || self.acquired_surface.is_some() {
+            profile::message(format!(
+                "surface: resize deferred to {width}x{height} (acquiring={}, acquired={})",
+                self.acquiring_surface,
+                self.acquired_surface.is_some()
+            ));
+            self.pending_surface_resize = Some((width, height));
+            return;
+        }
+        profile::message(format!("surface: resize to {width}x{height}"));
+        if let Some(presenter) = &mut self.presenter {
+            presenter.resize(width, height);
+        }
+        self.apply_viewport();
+        self.request_surface_frame();
+    }
+
     fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -1715,6 +2050,19 @@ struct WinitInputContext {
     drag_button: Option<MouseButton>,
     pointer_delta: Option<[f32; 2]>,
     viewport_height: f32,
+}
+
+/// 显示器刷新周期；平台未报告刷新率时按 60 Hz 计算。
+///
+/// 世界任务按它决定路径追踪的排队上限，界面才不会排在整帧之后错过垂直同步。
+fn present_interval(window: &Window) -> Duration {
+    window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+        .filter(|milli| *milli > 0)
+        .map_or(DEFAULT_PRESENT_INTERVAL, |milli| {
+            Duration::from_millis(1000) / milli
+        })
 }
 
 fn world_commands_from_window_event(
@@ -1797,7 +2145,7 @@ fn resize_direction_at(
     if physical[0] < 0.0 || physical[1] < 0.0 || physical[0] >= size[0] || physical[1] >= size[1] {
         return None;
     }
-    let border = WINDOW_RESIZE_BORDER * scale_factor;
+    let border = f64::from(WINDOW_RESIZE_BORDER) * scale_factor;
     let left = physical[0] < border;
     let right = physical[0] >= size[0] - border;
     let top = physical[1] < border;
@@ -1847,47 +2195,6 @@ fn scroll_lines(delta: &MouseScrollDelta) -> (f32, f32) {
     }
 }
 
-fn rect_contains(rect: &crate::gui::GuiRect, point: [f64; 2]) -> bool {
-    rect.contains(point)
-}
-
-fn slider_index_at(
-    layout: &AllocationLayout,
-    allocation: &DeviceAllocation,
-    point: [f64; 2],
-) -> Option<usize> {
-    for (index, track) in layout.tracks.iter().enumerate() {
-        let Some(device) = allocation.devices.get(index) else {
-            continue;
-        };
-        if !device.adjustable() {
-            continue;
-        }
-        let top = track.y - 6.0;
-        let bottom = track.y + track.height + 6.0;
-        if point[0] >= track.x as f64
-            && point[0] < (track.x + track.width) as f64
-            && point[1] >= top as f64
-            && point[1] < bottom as f64
-        {
-            return Some(index);
-        }
-    }
-    None
-}
-
-fn allocation_shares(allocation: &DeviceAllocation) -> Vec<AllocationShare> {
-    allocation
-        .devices
-        .iter()
-        .filter(|device| device.adjustable())
-        .map(|device| AllocationShare {
-            id: device.id.clone(),
-            share: device.share,
-        })
-        .collect()
-}
-
 /// 需要持久化的窗口几何：尺寸为 0 或位置不可用时返回 `None`。
 fn stored_window_geometry(position: Option<[i32; 2]>, size: [u32; 2]) -> Option<WindowGeometry> {
     let [x, y] = position?;
@@ -1902,63 +2209,12 @@ fn stored_window_geometry(position: Option<[i32; 2]>, size: [u32; 2]) -> Option<
     })
 }
 
-/// 按枚举结果生成默认分配：所有能参与计算的显卡平分视口像素行。
-fn build_allocation(gpus: impl IntoIterator<Item = (String, String, bool)>) -> DeviceAllocation {
-    let mut devices: Vec<SamplingDevice> = gpus
-        .into_iter()
-        .map(|(id, name, computes)| SamplingDevice {
-            id,
-            name,
-            kind: if computes {
-                SamplingDeviceKind::Gpu
-            } else {
-                SamplingDeviceKind::UnavailableGpu
-            },
-            share: 0.0,
-        })
-        .collect();
-    let computing = devices
-        .iter()
-        .filter(|device| device.kind == SamplingDeviceKind::Gpu)
-        .count();
-    if computing == 0 {
-        devices.insert(
-            0,
-            SamplingDevice {
-                id: "gpu:0".to_owned(),
-                name: "GPU".to_owned(),
-                kind: SamplingDeviceKind::Gpu,
-                share: 1.0,
-            },
-        );
-    } else {
-        let share = 1.0 / computing as f32;
-        for device in &mut devices {
-            if device.kind == SamplingDeviceKind::Gpu {
-                device.share = share;
-            }
-        }
-    }
-    DeviceAllocation::new(devices)
-}
-
-fn apply_stored_shares(allocation: &mut DeviceAllocation, stored: &[AllocationShare]) {
-    for device in &mut allocation.devices {
-        if let Some(saved) = stored.iter().find(|saved| saved.id == device.id) {
-            device.share = saved.share;
-        }
-    }
-    allocation.normalize();
-}
-
 /// 一帧 GUI 需要的世界与编辑状态；实体树的行借用场景快照中的名称。
 struct GuiFrame<'a> {
     camera: &'a Camera,
     fps: Option<f32>,
     settings: PathTracingSettings,
     mode: GuiMode,
-    allocation: &'a DeviceAllocation,
-    allocation_open: bool,
     entity_rows: Vec<EntityTreeRow<'a>>,
 }
 
@@ -1969,8 +2225,6 @@ fn draw_gui(gui: &mut GuiLayer, frame: GuiFrame<'_>) {
         fps,
         settings,
         mode,
-        allocation,
-        allocation_open,
         entity_rows,
     } = frame;
     gui.begin_frame();
@@ -1983,54 +2237,50 @@ fn draw_gui(gui: &mut GuiLayer, frame: GuiFrame<'_>) {
         });
         gui.draw_entity_tree(&entity_rows);
     });
-    if !mode.play_mode {
-        profile_scope!("gui.orientation_axis", {
-            gui.draw_orientation_axis(camera);
-        });
-        profile_scope!("gui.play_button", {
-            gui.draw_play_button();
-        });
-        profile_scope!("gui.menus", {
-            for menu in GuiMenu::ALL {
-                gui.draw_menu_button(menu);
-            }
-            let move_speed = format!("{:.2}", camera.build_move_distance());
-            let fovb = format!("{:.2}", camera.fovb());
-            gui.draw_parameter_menu(
-                GuiMenu::Camera,
-                "Camera / Parameters",
-                &[("Move speed", move_speed.as_str()), ("Fovb", fovb.as_str())],
-            );
-            let reflections = settings.reflections.to_string();
-            let samples = settings.samples.to_string();
-            let history = settings.history_cap.to_string();
-            let blend_start = settings.converge_blend_start.to_string();
-            let blend_span = settings.converge_blend_span.to_string();
-            gui.draw_parameter_menu(
-                GuiMenu::PathTracing,
-                "Path Tracing / Parameters",
-                &[
-                    ("Reflections", reflections.as_str()),
-                    ("Samples", samples.as_str()),
-                    ("History cap", history.as_str()),
-                    ("Converge blend", blend_start.as_str()),
-                    ("Blend ramp", blend_span.as_str()),
-                    ("Devices", "open"),
-                ],
-            );
-            if allocation_open {
-                gui.set_allocation_device_count(allocation.devices.len());
-                gui.draw_allocation_panel(allocation);
-            }
-        });
-    }
+    profile_scope!("gui.orientation_axis", {
+        gui.draw_orientation_axis(camera);
+    });
+    profile_scope!("gui.play_button", {
+        gui.draw_play_button();
+    });
+    profile_scope!("gui.edit_modes", {
+        gui.draw_edit_modes();
+    });
+    profile_scope!("gui.menus", {
+        for menu in GuiMenu::ALL {
+            gui.draw_menu_button(menu);
+        }
+        let move_speed = format!("{:.2}", camera.build_move_distance());
+        let fovb = format!("{:.2}", camera.fovb());
+        gui.draw_parameter_menu(
+            GuiMenu::Camera,
+            "Camera / Parameters",
+            &[("Move speed", move_speed.as_str()), ("Fovb", fovb.as_str())],
+        );
+        let reflections = settings.reflections.to_string();
+        let samples = settings.samples.to_string();
+        let history = settings.history_cap.to_string();
+        let blend_start = settings.converge_blend_start.to_string();
+        let blend_span = settings.converge_blend_span.to_string();
+        gui.draw_parameter_menu(
+            GuiMenu::PathTracing,
+            "Path Tracing / Parameters",
+            &[
+                ("Reflections", reflections.as_str()),
+                ("Samples", samples.as_str()),
+                ("History cap", history.as_str()),
+                ("Converge blend", blend_start.as_str()),
+                ("Blend ramp", blend_span.as_str()),
+            ],
+        );
+    });
     profile_scope!("gui.status_bar", {
         gui.draw_world_render_fps(fps);
     });
 }
 
 fn handle_button_activation(pressed: &mut bool, event: GuiInputEvent) -> bool {
-    let GuiInputEvent::MouseInput {
+    let GuiInputEvent::PointerButton {
         button: MouseButton::Left,
         state,
     } = event
@@ -2053,17 +2303,45 @@ fn handle_button_activation(pressed: &mut bool, event: GuiInputEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui_state::PathTracingGuiState;
     use cbl_path_tracer::{
         DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
         DEFAULT_SAMPLES,
     };
 
-    /// 两块显卡各占一半的分配，用于检查多显卡的拖动与提交行为。
-    fn two_gpu_allocation() -> DeviceAllocation {
-        build_allocation(vec![
-            ("gpu:0".to_owned(), "A".to_owned(), true),
-            ("gpu:1".to_owned(), "B".to_owned(), true),
-        ])
+    /// 后台写入器按投递顺序落盘，并且 `finish` 会把已投递的快照全部写完。
+    #[test]
+    fn gui_state_writer_flushes_every_queued_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "cbl-gui-state-writer-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = GuiStateStore::open(&root).expect("临时状态目录");
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        let writer = GuiStateWriter::spawn(&runtime, store.clone());
+        let mut state = GuiState::default();
+        state.path_tracing.samples = 7;
+        writer
+            .requests
+            .send((state.clone(), vec![GuiStateSection::PathTracing]))
+            .expect("投递第一次保存");
+        state.path_tracing.samples = 9;
+        writer
+            .requests
+            .send((state, vec![GuiStateSection::PathTracing]))
+            .expect("投递第二次保存");
+        writer.finish(&runtime);
+
+        let stored: PathTracingGuiState = store
+            .load_section(GuiStateSection::PathTracing)
+            .expect("读回状态分区");
+        assert_eq!(stored.samples, 9, "最后一次投递必须最后落盘");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -2088,6 +2366,7 @@ mod tests {
                 id,
                 name: "Entity".to_owned(),
                 depth: 0,
+                world_transform: glam::Mat4::IDENTITY,
             }]),
         });
         app.selection.click(Some(id));
@@ -2107,6 +2386,68 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn edit_mode_selects_outline_grid_or_gizmo_segments() {
+        let (world_commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = test_app(None);
+        app.world_commands = Some(world_commands);
+        let id = crate::world::EntityId::from_index(0);
+        *app.scene.write().unwrap() = Arc::new(SceneSnapshot {
+            revision: 1,
+            entities: Arc::from([crate::world::EntityMesh {
+                id,
+                positions: Arc::from([
+                    glam::Vec3::new(-1.0, -1.0, 0.0),
+                    glam::Vec3::new(1.0, -1.0, 0.0),
+                    glam::Vec3::new(1.0, 1.0, 0.0),
+                    glam::Vec3::new(-1.0, 1.0, 0.0),
+                ]),
+                indices: Arc::from([0, 1, 2, 0, 2, 3]),
+            }]),
+            nodes: Arc::from([crate::world::SceneNode {
+                id,
+                name: "Quad".to_owned(),
+                depth: 0,
+                world_transform: glam::Mat4::IDENTITY,
+            }]),
+        });
+        app.selection.click(Some(id));
+
+        app.edit_mode = EditMode::Normal;
+        app.refresh_guides();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorldCommand::SetGuides { segments }) if segments.len() == 4
+        ));
+
+        app.edit_mode = EditMode::Vertex;
+        app.refresh_guides();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorldCommand::SetGuides { segments }) if segments.len() == 5
+        ));
+
+        app.edit_mode = EditMode::Position;
+        app.refresh_guides();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WorldCommand::SetGuides { segments })
+                if segments.iter().any(|segment| segment.always_on_top)
+        ));
+    }
+
+    #[test]
+    fn play_mode_disables_the_gui_and_exit_reenables_it() {
+        let mut app = test_app(Some(GuiLayer::new(1280, 800)));
+        app.enter_play_mode();
+        assert!(app.play_mode);
+        assert!(!app.gui.as_ref().unwrap().is_enabled());
+
+        app.exit_play_mode();
+        assert!(!app.play_mode);
+        assert!(app.gui.as_ref().unwrap().is_enabled());
+    }
+
     fn test_app(gui: Option<GuiLayer>) -> App {
         let (world_commands, _world_command_receiver) = tokio::sync::mpsc::unbounded_channel();
         App {
@@ -2120,11 +2461,12 @@ mod tests {
                 converge_blend_start: DEFAULT_CONVERGE_BLEND_START,
                 converge_blend_span: DEFAULT_CONVERGE_BLEND_SPAN,
             })),
-            allocation: Arc::new(RwLock::new(default_allocation())),
-            allocation_editing: default_allocation(),
-            allocation_drag: None,
+            present_interval: Arc::new(RwLock::new(DEFAULT_PRESENT_INTERVAL)),
+            swapchain_interval: None,
+            last_acquire_at: None,
             sidebar_press: None,
             sidebar_drag: None,
+            collapsed_entities: BTreeSet::new(),
             pending_entities: Vec::new(),
             window_press: None,
             window_drag_active: false,
@@ -2133,9 +2475,15 @@ mod tests {
             latest_frame: Arc::new(RwLock::new(None)),
             scene: Arc::new(RwLock::new(Arc::new(SceneSnapshot::default()))),
             selection: Selection::default(),
+            edit_mode: EditMode::default(),
+            sent_guides: None,
             world_commands: Some(world_commands),
             world_runtime: None,
             world_task: None,
+            acquiring_surface: false,
+            acquired_surface: None,
+            pending_surface_resize: None,
+            surface_retry_at: None,
             window: None,
             event_loop_proxy: None,
             cursor: None,
@@ -2157,6 +2505,7 @@ mod tests {
             converge_blend_span_wheel: 0.0,
             gui_state: GuiState::default(),
             gui_state_store: None,
+            gui_state_writer: None,
             dirty_gui_state_sections: BTreeSet::new(),
             gui_state_changed_at: None,
             modifiers: Modifiers::default(),
@@ -2316,7 +2665,7 @@ mod tests {
         );
         assert!(gui.route_event(
             [10.0, 10.0],
-            GuiInputEvent::MouseInput {
+            GuiInputEvent::PointerButton {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
             },
@@ -2344,83 +2693,26 @@ mod tests {
         let mut pressed = false;
         assert!(!handle_button_activation(
             &mut pressed,
-            GuiInputEvent::MouseInput {
+            GuiInputEvent::PointerButton {
                 button: MouseButton::Right,
                 state: ElementState::Pressed,
             },
         ));
         assert!(!handle_button_activation(
             &mut pressed,
-            GuiInputEvent::MouseInput {
+            GuiInputEvent::PointerButton {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
             },
         ));
         assert!(handle_button_activation(
             &mut pressed,
-            GuiInputEvent::MouseInput {
+            GuiInputEvent::PointerButton {
                 button: MouseButton::Left,
                 state: ElementState::Released,
             },
         ));
         assert!(!pressed);
-    }
-    #[test]
-    fn allocation_drag_scales_other_devices_proportionally() {
-        let mut app = test_app(Some(GuiLayer::new(800, 600)));
-        *app.allocation.write().unwrap() = two_gpu_allocation();
-        app.open_allocation_panel();
-        let count = app.allocation_editing.devices.len();
-        let layout = app.gui.as_ref().unwrap().allocation_layout(count);
-        let track = layout.tracks[0];
-        let physical = [
-            (track.x + track.width * 0.8) as f64,
-            (track.y + track.height * 0.5) as f64,
-        ];
-        assert!(app.handle_allocation_mouse(MouseButton::Left, ElementState::Pressed, physical));
-        let shares: Vec<f32> = app
-            .allocation_editing
-            .devices
-            .iter()
-            .map(|device| device.share)
-            .collect();
-        assert!((shares[0] - 0.8).abs() < 0.05, "dragged share {shares:?}");
-        assert!((shares.iter().sum::<f32>() - 1.0).abs() < 1e-4);
-        assert!(app.allocation_drag.is_some());
-        assert!(app.handle_allocation_mouse(MouseButton::Left, ElementState::Released, physical));
-        assert!(app.allocation_drag.is_none());
-    }
-
-    #[test]
-    fn default_allocation_splits_rows_evenly_across_computing_gpus() {
-        let allocation = build_allocation(vec![
-            ("gpu:0".to_owned(), "A".to_owned(), true),
-            ("gpu:1".to_owned(), "B".to_owned(), true),
-            ("gpu:2".to_owned(), "C".to_owned(), false),
-        ]);
-        assert!((allocation.devices[0].share - 0.5).abs() < 1e-6);
-        assert!((allocation.devices[1].share - 0.5).abs() < 1e-6);
-        assert_eq!(allocation.devices[2].share, 0.0, "不可用显卡不参与分配");
-        assert_eq!(allocation.devices.len(), 3);
-    }
-
-    #[test]
-    fn allocation_apply_commits_and_cancel_reverts() {
-        let mut app = test_app(Some(GuiLayer::new(800, 600)));
-        *app.allocation.write().unwrap() = two_gpu_allocation();
-        app.open_allocation_panel();
-        app.allocation_editing.set_share(0, 0.5);
-        app.cancel_allocation();
-        assert_eq!(app.allocation_editing, *app.allocation.read().unwrap());
-
-        app.allocation_editing.set_share(0, 1.0);
-        app.apply_allocation();
-        assert_eq!(*app.allocation.read().unwrap(), app.allocation_editing);
-        assert_eq!(
-            app.allocation.read().unwrap().devices[1].share,
-            0.0,
-            "另一块显卡的占比应为 0"
-        );
     }
 
     fn sidebar_handle_center(app: &App, side: SidebarSide) -> [f64; 2] {
@@ -2454,7 +2746,10 @@ mod tests {
             app.gui.as_ref().unwrap().sidebar_width(SidebarSide::Left),
             280.0
         );
-        assert_eq!(app.view.read().unwrap().width, 1280 - 280 - 240 - 16);
+        assert_eq!(
+            app.view.read().unwrap().width,
+            1280 - 2 * WINDOW_RESIZE_BORDER as u32 - 280 - 240 - 16
+        );
         let [_, _, width, height] = app.gui.as_ref().unwrap().viewport_physical();
         assert_eq!(app.view.read().unwrap().width, width);
         assert_eq!(app.view.read().unwrap().height, height);
@@ -2587,7 +2882,7 @@ mod tests {
         assert_eq!(resize_direction_at(size, 1.0, [1000.0, 400.0]), None);
 
         assert_eq!(resize_direction_at(size, 2.0, [10.0, 400.0]), Some(West));
-        assert_eq!(resize_direction_at(size, 2.0, [13.0, 400.0]), None);
+        assert_eq!(resize_direction_at(size, 2.0, [17.0, 400.0]), None);
     }
 
     #[test]
@@ -2617,6 +2912,7 @@ mod tests {
                     id: crate::world::EntityId::from_index(index as u32),
                     name: (*name).to_owned(),
                     depth: *depth,
+                    world_transform: glam::Mat4::IDENTITY,
                 })
                 .collect(),
         })
@@ -2641,6 +2937,62 @@ mod tests {
 
         assert!(!app.select_tree_row(7), "没有对应实体的行不改变选中");
         assert!(app.selection.is_selected(sphere));
+    }
+
+    #[test]
+    fn folding_a_parent_hides_its_descendants_from_the_tree() {
+        let mut app = test_app(Some(GuiLayer::new(1280, 800)));
+        *app.scene.write().unwrap() =
+            scene_with_nodes(&[("Cube", 0), ("Sphere", 1), ("Ground", 0)]);
+        let scene = app.scene.read().unwrap().clone();
+        let names = |app: &App| -> Vec<String> {
+            let scene = app.scene.read().unwrap().clone();
+            app.entity_tree_rows(&scene)
+                .iter()
+                .map(|row| row.name.to_owned())
+                .collect()
+        };
+        assert_eq!(names(&app), ["Cube", "Sphere", "Ground"]);
+        assert!(app.entity_tree_rows(&scene)[0].has_children);
+
+        assert!(app.toggle_tree_row(0));
+        assert_eq!(names(&app), ["Cube", "Ground"]);
+        assert!(app.entity_tree_rows(&scene)[0].collapsed);
+
+        assert!(
+            app.select_tree_row(1),
+            "折叠后第 2 行对应 Ground 而不是被藏起的 Sphere"
+        );
+        assert!(app.selection.is_selected(EntityId::from_index(2)));
+
+        assert!(!app.toggle_tree_row(1), "叶子行没有子树可折叠");
+        assert!(app.toggle_tree_row(0));
+        assert_eq!(names(&app), ["Cube", "Sphere", "Ground"]);
+    }
+
+    #[test]
+    fn revealing_an_entity_expands_only_its_parent_chain() {
+        let mut app = test_app(Some(GuiLayer::new(1280, 800)));
+        *app.scene.write().unwrap() =
+            scene_with_nodes(&[("A", 0), ("B", 1), ("C", 2), ("D", 0), ("E", 1)]);
+        let a = EntityId::from_index(0);
+        let d = EntityId::from_index(3);
+        app.collapsed_entities.extend([a, d]);
+
+        let scene = app.scene.read().unwrap().clone();
+        app.reveal_entity(&scene, EntityId::from_index(2));
+
+        assert!(!app.collapsed_entities.contains(&a), "选中实体的祖先被展开");
+        assert!(
+            app.collapsed_entities.contains(&d),
+            "无关实体的折叠状态不变"
+        );
+        let names: Vec<&str> = app
+            .entity_tree_rows(&scene)
+            .iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
     }
 
     #[test]

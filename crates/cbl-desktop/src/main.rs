@@ -2,12 +2,13 @@
 
 mod app;
 mod camera;
+mod edit_mode;
+mod gizmo;
 pub mod gui;
 pub mod gui_state;
 mod profile;
 mod renderer;
 mod selection;
-pub mod ui;
 mod world;
 
 use std::error::Error;

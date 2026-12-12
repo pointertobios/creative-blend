@@ -8,19 +8,21 @@ use std::{
 };
 
 use cbl_path_tracer::{
-    Aabb, DeviceAllocation, DirectionalLight, GuideSegment, LatestFrame, NO_TEXTURE,
-    NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT, NORMAL_MODE_VERTEX_SMOOTH,
-    PathTracer, PathTracingSettings, REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN,
-    REFLECTION_MODE_MAP, REFLECTION_MODE_SPECULAR, Sbvh, SceneTextures, TraceFrame, TraceMaterial,
+    Aabb, DirectionalLight, GuideSegment, LatestFrame, NO_TEXTURE, NORMAL_MODE_FLAT,
+    NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT, NORMAL_MODE_VERTEX_SMOOTH, PathTracer,
+    PathTracingSettings, REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP,
+    REFLECTION_MODE_SPECULAR, Sbvh, SceneTextures, TraceFrame, TraceMaterial, TraceStep,
     TraceTriangle, gaussian_normalization,
 };
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Runtime, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 use wgpu::{Backend, Device, Queue};
-use winit::event_loop::EventLoopProxy;
 
-use crate::{camera::Camera, profile::profile_scope, renderer::UserEvent};
+use crate::{
+    camera::Camera,
+    profile::{profile_scope, profile_span},
+};
 #[cfg(test)]
 use model::EnvelopeModel;
 pub(crate) use model::{
@@ -54,9 +56,11 @@ pub(crate) struct SceneNode {
     pub id: EntityId,
     pub name: String,
     pub depth: u32,
+    /// 实体本地变换累积到世界空间的矩阵。
+    pub world_transform: Mat4,
 }
 
-/// 世界发布给业务层的场景快照：修订号、逐实体的世界空间网格与实体树。
+/// 世界发布给业务层的场景快照：修订号、逐实体的世界空间网格，以及带累积世界变换的实体树。
 #[derive(Default)]
 pub(crate) struct SceneSnapshot {
     pub revision: u64,
@@ -73,6 +77,11 @@ impl SceneSnapshot {
     /// 实体是否存在于快照的实体树中。
     pub fn contains(&self, id: EntityId) -> bool {
         self.nodes.iter().any(|node| node.id == id)
+    }
+
+    /// 快照中的实体树节点。
+    pub fn node(&self, id: EntityId) -> Option<&SceneNode> {
+        self.nodes.iter().find(|node| node.id == id)
     }
 }
 
@@ -195,20 +204,22 @@ impl World {
     /// 按先序把实体树展开成节点列表，子实体排在父实体之后。
     fn scene_nodes(&self) -> Vec<SceneNode> {
         let mut nodes = Vec::with_capacity(self.entities.len());
-        let mut pending: Vec<(EntityId, u32)> = Vec::new();
+        let mut pending: Vec<(EntityId, u32, Mat4)> = Vec::new();
         let mut roots = Vec::new();
         let mut root = self.first_root;
         while let Some(id) = root {
             roots.push(id);
             root = self.entities[id.index()].next_sibling;
         }
-        pending.extend(roots.into_iter().rev().map(|id| (id, 0)));
-        while let Some((id, depth)) = pending.pop() {
+        pending.extend(roots.into_iter().rev().map(|id| (id, 0, Mat4::IDENTITY)));
+        while let Some((id, depth, parent_transform)) = pending.pop() {
             let entity = &self.entities[id.index()];
+            let world_transform = parent_transform * entity.transform.matrix();
             nodes.push(SceneNode {
                 id,
                 name: entity.name.clone(),
                 depth,
+                world_transform,
             });
             let mut child = entity.first_child;
             let mut children = Vec::new();
@@ -220,7 +231,7 @@ impl World {
                 children
                     .into_iter()
                     .rev()
-                    .map(|child_id| (child_id, depth + 1)),
+                    .map(|child_id| (child_id, depth + 1, world_transform)),
             );
         }
         nodes
@@ -519,6 +530,11 @@ pub(crate) type SharedView = Arc<RwLock<ViewState>>;
 const MAX_WORLD_TICK: Duration = Duration::from_millis(50);
 /// 尚无有效视口尺寸时世界循环的休眠间隔，避免空转。
 const IDLE_SLEEP: Duration = Duration::from_millis(16);
+/// 追踪器还在等块完成回调时的休眠间隔；回调在下一轮的非阻塞检查中被读取。
+///
+/// 把块喂给 GPU 只能在这个循环里做，所以这个间隔同时是"一块最多白等多久"的上限：
+/// 块被抽干时 GPU 的空转时间约等于它。
+const BUSY_SLEEP: Duration = Duration::from_millis(1);
 
 /// 启动后台世界任务所需的共享资源与初始命令。
 pub(crate) struct WorldTaskSetup {
@@ -529,9 +545,9 @@ pub(crate) struct WorldTaskSetup {
     /// 发布给业务层的场景快照。
     pub scene: SharedScene,
     pub settings: Arc<RwLock<PathTracingSettings>>,
-    pub allocation: Arc<RwLock<DeviceAllocation>>,
+    /// 显示刷新周期；分块排队上限按它算，界面才不会排在路径追踪整帧之后。
+    pub present_interval: Arc<RwLock<Duration>>,
     pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
-    pub event_loop_proxy: EventLoopProxy<UserEvent>,
     pub initial_commands: Vec<WorldCommand>,
 }
 
@@ -544,8 +560,9 @@ pub(crate) fn spawn_world_task(
     runtime.spawn(world_loop(setup, commands))
 }
 
-/// 世界主循环：每个 tick 把路径追踪交给 `spawn_blocking`，等待期间处理命令并推进相机，
-/// 提交后请求重绘。路径追踪之外的所有世界逻辑都由它驱动。
+/// 世界主循环：每个 tick 把路径追踪交给 `spawn_blocking`，等待期间处理命令并推进相机。
+/// 追踪器还有块没提交完（等 GPU 完成回调）时返回 `Busy`，循环短暂休眠后重试；提交完成由
+/// 设备回调通知，不阻塞等待 GPU。呈现节奏由界面自己决定，这里只管发布完成的帧。
 async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<WorldCommand>) {
     let WorldTaskSetup {
         backend,
@@ -553,9 +570,8 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         view,
         scene,
         settings,
-        allocation,
+        present_interval,
         latest_frame,
-        event_loop_proxy,
         initial_commands,
     } = setup;
     let mut world = World::default();
@@ -570,14 +586,19 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
     let mut last_tick = Instant::now();
 
     loop {
-        let trace_settings = *settings.read().unwrap();
-        let device_allocation = allocation.read().unwrap().clone();
-        let frame = build_trace_frame(&mut world, &view, &scene, trace_settings, device_allocation);
+        let trace_settings = profile_scope!("world.settings_read", { *settings.read().unwrap() });
+        let present_interval = *present_interval.read().unwrap();
+        let frame = profile_scope!("world.build_frame", {
+            build_trace_frame(&mut world, &view, &scene, trace_settings)
+        });
         let join = frame.map(|frame| {
             let tracer = tracer.clone();
             let latest_frame = latest_frame.clone();
             tokio::task::spawn_blocking(move || {
-                tracer.lock().unwrap().render_frame(frame, &latest_frame)
+                profile_scope!("world.render_frame");
+                let mut tracer = profile_scope!("world.tracer_lock", { tracer.lock().unwrap() });
+                tracer.set_present_interval(present_interval);
+                tracer.render_frame(frame, &latest_frame)
             })
         });
 
@@ -589,16 +610,25 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             .as_secs_f32();
         last_tick = now;
         let mut stop = false;
-        while let Ok(command) = commands.try_recv() {
-            if apply_command(&mut world, &view, &mut play, &mut play_mode, command) {
-                stop = true;
-                break;
+        profile_scope!("world.commands", {
+            while let Ok(command) = commands.try_recv() {
+                if apply_command(&mut world, &view, &mut play, &mut play_mode, command) {
+                    stop = true;
+                    break;
+                }
             }
-        }
+        });
         advance_camera(&view, dt, play_mode, &play);
 
         let keep_going = match join {
-            Some(join) => join.await.unwrap_or(false),
+            Some(join) => match join.await.unwrap_or(TraceStep::Failed) {
+                TraceStep::Submitted => true,
+                TraceStep::Busy => {
+                    tokio::time::sleep(BUSY_SLEEP).await;
+                    true
+                }
+                TraceStep::Failed => false,
+            },
             None => {
                 tokio::time::sleep(IDLE_SLEEP).await;
                 true
@@ -607,7 +637,6 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         if !keep_going {
             stop = true;
         }
-        let _ = event_loop_proxy.send_event(UserEvent::RequestRedraw);
         if stop {
             break;
         }
@@ -615,6 +644,10 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
 }
 
 /// 应用一条世界命令；返回 `true` 表示收到停止请求。
+#[allow(
+    clippy::let_unit_value,
+    reason = "profile_span! 在未启用 profile 时展开为 ()"
+)]
 fn apply_command(
     world: &mut World,
     view: &SharedView,
@@ -622,6 +655,21 @@ fn apply_command(
     play_mode: &mut bool,
     command: WorldCommand,
 ) -> bool {
+    let _command_scope = match &command {
+        WorldCommand::CreateEntity { .. } => profile_span!("cmd.CreateEntity"),
+        WorldCommand::RotateCamera { .. } => profile_span!("cmd.RotateCamera"),
+        WorldCommand::PanCamera { .. } => profile_span!("cmd.PanCamera"),
+        WorldCommand::MoveCameraForward { .. } => profile_span!("cmd.MoveCameraForward"),
+        WorldCommand::AdjustVerticalFov { .. } => profile_span!("cmd.AdjustVerticalFov"),
+        WorldCommand::AdjustBuildMoveDistance { .. } => {
+            profile_span!("cmd.AdjustBuildMoveDistance")
+        }
+        WorldCommand::SetMovement { .. } => profile_span!("cmd.SetMovement"),
+        WorldCommand::SetPlayMode(_) => profile_span!("cmd.SetPlayMode"),
+        WorldCommand::ClearMovement => profile_span!("cmd.ClearMovement"),
+        WorldCommand::SetGuides { .. } => profile_span!("cmd.SetGuides"),
+        WorldCommand::Stop => profile_span!("cmd.Stop"),
+    };
     match command {
         WorldCommand::Stop => return true,
         WorldCommand::CreateEntity {
@@ -687,10 +735,9 @@ fn build_trace_frame(
     view: &SharedView,
     scene: &SharedScene,
     settings: PathTracingSettings,
-    allocation: DeviceAllocation,
 ) -> Option<TraceFrame> {
     let (width, height, view_projection, camera_position, camera_forward, pixels_per_world) = {
-        let view = view.read().unwrap();
+        let view = profile_scope!("world.view_read", { view.read().unwrap() });
         if view.width == 0 || view.height == 0 {
             return None;
         }
@@ -708,7 +755,9 @@ fn build_trace_frame(
     let light = world.light;
     let guides = world.guides.clone();
     let geometry = profile_scope!("world.geometry", { world.geometry() });
-    publish_scene(scene, revision, &geometry.entities, &geometry.nodes);
+    profile_scope!("world.publish_scene", {
+        publish_scene(scene, revision, &geometry.entities, &geometry.nodes);
+    });
     Some(TraceFrame {
         width,
         height,
@@ -724,7 +773,6 @@ fn build_trace_frame(
         light,
         settings,
         guides,
-        allocation,
     })
 }
 
@@ -798,12 +846,7 @@ mod tests {
     }
 
     /// 打开视口并返回世界帧构建所需的固定参数。
-    fn trace_frame_settings() -> (
-        SharedView,
-        PathTracingSettings,
-        DeviceAllocation,
-        SharedScene,
-    ) {
+    fn trace_frame_settings() -> (SharedView, PathTracingSettings, SharedScene) {
         let view = shared_view();
         {
             let mut view = view.write().unwrap();
@@ -818,9 +861,6 @@ mod tests {
                 history_cap: 0,
                 converge_blend_start: 0,
                 converge_blend_span: 1,
-            },
-            DeviceAllocation {
-                devices: Vec::new(),
             },
             SharedScene::default(),
         )
@@ -981,6 +1021,13 @@ mod tests {
             instances[1].1.transform_point3(glam::Vec3::ZERO),
             glam::Vec3::new(2.0, 3.0, 0.0)
         );
+
+        let nodes = world.scene_nodes();
+        assert_eq!(
+            nodes[1].world_transform.transform_point3(glam::Vec3::ZERO),
+            glam::Vec3::new(2.0, 3.0, 0.0),
+            "场景节点携带累积后的世界变换，供编辑器把手定位"
+        );
     }
 
     #[test]
@@ -1044,7 +1091,7 @@ mod tests {
     #[test]
     fn set_guides_command_replaces_the_overlay_segments_of_every_frame() {
         let mut world = World::default();
-        let (view, settings, allocation, scene) = trace_frame_settings();
+        let (view, settings, scene) = trace_frame_settings();
         let mut play = PlayMovement::default();
         let mut play_mode = false;
         let segment = GuideSegment {
@@ -1052,6 +1099,7 @@ mod tests {
             end: glam::Vec3::new(1.0, 0.0, 0.0),
             color: [1.0, 0.5, 0.25],
             width: 2.0,
+            always_on_top: false,
         };
         let revision = world.revision;
 
@@ -1064,8 +1112,7 @@ mod tests {
                 segments: vec![segment],
             },
         );
-        let frame =
-            build_trace_frame(&mut world, &view, &scene, settings, allocation.clone()).unwrap();
+        let frame = build_trace_frame(&mut world, &view, &scene, settings).unwrap();
         assert_eq!(frame.guides.as_ref(), [segment]);
         assert_eq!(frame.world_revision, revision);
         assert_eq!(
@@ -1082,7 +1129,7 @@ mod tests {
                 segments: Vec::new(),
             },
         );
-        let frame = build_trace_frame(&mut world, &view, &scene, settings, allocation).unwrap();
+        let frame = build_trace_frame(&mut world, &view, &scene, settings).unwrap();
         assert!(frame.guides.is_empty());
     }
 
@@ -1090,7 +1137,7 @@ mod tests {
     #[test]
     fn scene_snapshot_publishes_world_space_meshes_per_entity() {
         let mut world = World::default();
-        let (view, settings, allocation, scene) = trace_frame_settings();
+        let (view, settings, scene) = trace_frame_settings();
         let id = world
             .add_entity(
                 None,
@@ -1102,7 +1149,7 @@ mod tests {
             )
             .unwrap();
 
-        build_trace_frame(&mut world, &view, &scene, settings, allocation).unwrap();
+        build_trace_frame(&mut world, &view, &scene, settings).unwrap();
 
         let snapshot = scene.read().unwrap().clone();
         assert_eq!(snapshot.revision, world.revision);

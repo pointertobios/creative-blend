@@ -1,8 +1,14 @@
 //! 多 GPU 路径追踪器。
 //!
-//! [`PathTracer`] 按 [`DeviceAllocation`] 把视口像素行分给各块计算设备，每块设备独立维护
-//! 历史缓冲与「两帧在飞」的提交。负责呈现的设备把整帧结果发布到 [`LatestFrame`]，其余设备
-//! 回读自己负责的行后上传到它的呈现缓冲。
+//! [`PathTracer`] 把视口像素行分给各块计算设备，每块设备独立维护历史缓冲与在飞提交。分工
+//! 由实测吞吐自动平衡：从均分开始，按各设备整帧完成时刻逐步调整为同时完成，收敛后固定。
+//! 负责呈现的设备把整帧结果发布到 [`LatestFrame`]，其余设备回读自己负责的行后上传到它的
+//! 呈现缓冲。
+//!
+//! 呈现设备负责的行按块提交：每块只占住队列很短的一段 GPU 时间，界面自己的渲染 pass 因此
+//! 不用排在整帧之后，世界帧率再低也不会拖慢界面。提交完成由
+//! `Queue::on_submitted_work_done` 的回调标记，[`PathTracer::render_frame`] 不阻塞等待 GPU；
+//! 还有块没提交完时它返回 [`TraceStep::Busy`]，调用方稍后重试即可。
 //!
 //! 场景通过 [`TraceFrame`] 一次性交给 [`PathTracer::render_frame`]：几何、材质与贴图分别由
 //! [`TraceTriangle`]、[`TraceMaterial`] 与 [`SceneTextures`] 描述，空间索引是 [`Sbvh`]。
@@ -11,7 +17,7 @@
 //!
 //! 启用 `profile` feature 时，CPU 作用域与 GPU 阶段耗时通过 Tracy 呈现。
 
-mod allocation;
+mod balance;
 mod bvh;
 mod gpu_timer;
 mod guides;
@@ -19,7 +25,6 @@ mod path_tracer;
 mod profile;
 mod scene;
 
-pub use allocation::{DeviceAllocation, SamplingDevice, SamplingDeviceKind};
 pub use bvh::{Aabb, Sbvh};
 pub use gpu_timer::GpuProfiler;
 pub use guides::{GuideFrame, GuideSegment};
@@ -27,7 +32,7 @@ pub use path_tracer::{
     DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
     DEFAULT_SAMPLES, LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS,
     MAX_SAMPLES, MIN_CONVERGE_BLEND, MIN_CONVERGE_BLEND_SPAN, MIN_HISTORY_CAP, MIN_REFLECTIONS,
-    MIN_SAMPLES, PathTracer, PathTracingSettings, TraceFrame,
+    MIN_SAMPLES, PathTracer, PathTracingSettings, TraceFrame, TraceStep,
 };
 pub use scene::{
     DirectionalLight, NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,

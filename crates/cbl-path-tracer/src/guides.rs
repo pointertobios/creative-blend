@@ -11,6 +11,8 @@ pub struct GuideSegment {
     pub end: Vec3,
     pub color: [f32; 3],
     pub width: f32,
+    /// 为 `true` 时不做隐藏线消除，始终叠加在画面最上层。
+    pub always_on_top: bool,
 }
 
 /// 已发布帧的引导线快照：线段属于世界空间，相机相关数据属于该帧。

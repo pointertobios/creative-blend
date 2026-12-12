@@ -2,6 +2,7 @@
 //!
 //! 线段在顶点着色器里按像素扩张，片元读取已发布帧 `display` 的 alpha（中心主射线的视深度）
 //! 逐像素做隐藏线消除，因此被几何遮挡的部分不画，贴在表面上的线也不会因深度相当而消失。
+//! 标记为 `always_on_top` 的线段跳过隐藏线消除，始终叠加在最上层。
 //! 覆盖层不进入 BVH、材质、光照与路径追踪的历史累积。
 
 use std::sync::Arc;
@@ -54,7 +55,12 @@ impl From<&GuideSegment> for GuideInstance {
         Self {
             start: segment.start.extend(segment.width).to_array(),
             end: segment.end.extend(0.0).to_array(),
-            color: [segment.color[0], segment.color[1], segment.color[2], 0.0],
+            color: [
+                segment.color[0],
+                segment.color[1],
+                segment.color[2],
+                if segment.always_on_top { 1.0 } else { 0.0 },
+            ],
         }
     }
 }
