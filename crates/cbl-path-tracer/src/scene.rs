@@ -147,12 +147,20 @@ impl SceneTextures {
     /// 追加一张高斯参数贴图，返回其索引。逐 texel 预计算 `(factor, norm)`。
     ///
     /// 参数图每个 texel 的红、绿通道以 `π/2`、`π` 归一化编码 `[σθ, σφ]`，其余通道未使用。
+    /// 红绿通道只有 256×256 种组合，归一化结果按通道值缓存，避免逐 texel 重复数值积分。
     pub fn push_reflection_map(&mut self, width: u32, height: u32, pixels: &[u8]) -> u32 {
         let texels = texel_count(width, height);
         let mut weights = Vec::with_capacity(texels * 2);
+        let mut normalization: Vec<Option<(f32, f32)>> = vec![None; 256 * 256];
         for index in 0..texels {
-            let sigma = gaussian_sigmas(pixels, index);
-            let (factor, norm) = gaussian_normalization(sigma[0], sigma[1]);
+            let [red, green, _, _] = texel_channels(pixels, index);
+            let key = usize::from(red) * 256 + usize::from(green);
+            let (factor, norm) = *normalization[key].get_or_insert_with(|| {
+                gaussian_normalization(
+                    f32::from(red) / 255.0 * std::f32::consts::FRAC_PI_2,
+                    f32::from(green) / 255.0 * std::f32::consts::PI,
+                )
+            });
             weights.push(factor);
             weights.push(norm);
         }
@@ -188,15 +196,11 @@ fn texel_count(width: u32, height: u32) -> usize {
     (width as usize).saturating_mul(height as usize).max(1)
 }
 
-/// 解码某个 texel 为高斯宽度 `[σθ, σφ]`：红通道按 `π/2`、绿通道按 `π` 归一化。
-fn gaussian_sigmas(pixels: &[u8], index: usize) -> [f32; 2] {
-    let pixel = pixels
+/// 某个 texel 的 RGBA 通道；贴图长度不足时按全零处理。
+fn texel_channels(pixels: &[u8], index: usize) -> [u8; 4] {
+    pixels
         .get(index * 4..index * 4 + 4)
-        .unwrap_or(&[0, 0, 0, 0]);
-    [
-        pixel[0] as f32 / 255.0 * std::f32::consts::FRAC_PI_2,
-        pixel[1] as f32 / 255.0 * std::f32::consts::PI,
-    ]
+        .map_or([0; 4], |pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
 }
 
 /// 高斯反射的归一化常数，θ 以波瓣轴（高斯反射为理想镜面出射方向）为 0。
@@ -248,21 +252,4 @@ pub fn gaussian_normalization(sigma_theta: f32, sigma_phi: f32) -> (f32, f32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::SunLight;
-    use glam::Vec3;
-
-    #[test]
-    fn sun_center_falls_back_to_up_for_a_zero_direction() {
-        let light = SunLight {
-            direction: [0.0, 0.0, 0.0],
-            ..SunLight::default()
-        };
-
-        assert_eq!(light.center(), Vec3::Y);
-        assert_eq!(
-            SunLight::default().center(),
-            Vec3::new(0.6, 1.0, 0.4).normalize()
-        );
-    }
-}
+mod tests;

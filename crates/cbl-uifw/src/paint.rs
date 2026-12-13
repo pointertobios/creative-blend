@@ -25,6 +25,42 @@ use crate::profile::profile_scope;
 
 static NEXT_ICON_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 三角形被四条边裁剪后最多有 7 个顶点。
+const MAX_CLIPPED_VERTICES: usize = 7;
+
+/// 裁剪矩形的一条边；边界上的点算在内部。
+#[derive(Clone, Copy)]
+enum ClipPlane {
+    Left(f32),
+    Right(f32),
+    Top(f32),
+    Bottom(f32),
+}
+
+impl ClipPlane {
+    fn contains(self, point: [f32; 2]) -> bool {
+        match self {
+            Self::Left(value) => point[0] >= value,
+            Self::Right(value) => point[0] <= value,
+            Self::Top(value) => point[1] >= value,
+            Self::Bottom(value) => point[1] <= value,
+        }
+    }
+
+    /// 线段与该边的交点；只在两端分别位于边两侧时调用。
+    fn crossing(self, from: [f32; 2], to: [f32; 2]) -> [f32; 2] {
+        let (axis, value) = match self {
+            Self::Left(value) | Self::Right(value) => (0, value),
+            Self::Top(value) | Self::Bottom(value) => (1, value),
+        };
+        let t = (value - from[axis]) / (to[axis] - from[axis]);
+        [
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+        ]
+    }
+}
+
 /// 可多次绘制的 SVG 图标。
 ///
 /// 图标按绘制时的物理像素尺寸光栅化并缓存；绘制只使用 SVG 的覆盖度，
@@ -216,8 +252,11 @@ impl Painter {
         self.clip = Rect::from_size(width, height);
     }
 
-    /// 绘制填充矩形。
+    /// 绘制填充矩形；超出当前层裁剪矩形的部分被裁掉。
     pub fn rect(&mut self, rect: Rect, color: [f32; 4]) {
+        let Some(rect) = self.clipped(rect) else {
+            return;
+        };
         let left = rect.x;
         let top = rect.y;
         let right = left + rect.width;
@@ -258,10 +297,14 @@ impl Painter {
         self.triangle(c, b, d, color);
     }
 
+    /// 绘制三角形；超出当前层裁剪矩形的部分被裁掉。
     pub fn triangle(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: [f32; 4]) {
-        self.push_vertex(a, color);
-        self.push_vertex(b, color);
-        self.push_vertex(c, color);
+        let (polygon, count) = self.clip_triangle([a, b, c]);
+        for corner in 1..count.saturating_sub(1) {
+            self.push_vertex(polygon[0], color);
+            self.push_vertex(polygon[corner], color);
+            self.push_vertex(polygon[corner + 1], color);
+        }
     }
 
     /// 绘制用 12 个三角形近似的圆盘；`center` 与 `radius` 都是逻辑像素。
@@ -418,6 +461,49 @@ impl Painter {
             Some(family) => Attrs::new().family(Family::Name(family)),
             None => Attrs::new().family(Family::SansSerif),
         }
+    }
+
+    /// 与当前层裁剪矩形求交；没有重叠时返回 `None`。
+    fn clipped(&self, rect: Rect) -> Option<Rect> {
+        let left = rect.x.max(self.clip.x);
+        let top = rect.y.max(self.clip.y);
+        let right = rect.right().min(self.clip.right());
+        let bottom = rect.bottom().min(self.clip.bottom());
+        (right > left && bottom > top).then(|| Rect::new(left, top, right - left, bottom - top))
+    }
+
+    /// 把三角形裁剪成落在当前层裁剪矩形内的凸多边形；返回顶点与顶点数，完全在外时为 0。
+    fn clip_triangle(&self, triangle: [[f32; 2]; 3]) -> ([[f32; 2]; MAX_CLIPPED_VERTICES], usize) {
+        let mut current = [[0.0; 2]; MAX_CLIPPED_VERTICES];
+        current[..3].copy_from_slice(&triangle);
+        let mut count = 3;
+        let mut next = [[0.0; 2]; MAX_CLIPPED_VERTICES];
+        for plane in [
+            ClipPlane::Left(self.clip.x),
+            ClipPlane::Right(self.clip.right()),
+            ClipPlane::Top(self.clip.y),
+            ClipPlane::Bottom(self.clip.bottom()),
+        ] {
+            let mut next_count = 0;
+            for index in 0..count {
+                let from = current[index];
+                let to = current[(index + 1) % count];
+                if plane.contains(from) {
+                    next[next_count] = from;
+                    next_count += 1;
+                }
+                if plane.contains(from) != plane.contains(to) {
+                    next[next_count] = plane.crossing(from, to);
+                    next_count += 1;
+                }
+            }
+            current = next;
+            count = next_count;
+            if count == 0 {
+                break;
+            }
+        }
+        (current, count)
     }
 
     fn push_vertex(&mut self, local: [f32; 2], color: [f32; 4]) {

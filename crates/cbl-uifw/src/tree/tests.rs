@@ -254,3 +254,38 @@ fn non_blocking_controls_never_receive_pointer_events() {
     assert!(!tree.dispatch_pointer([5.0, 5.0], click()));
     assert!(tree.take_events(control).is_empty());
 }
+
+#[test]
+fn pressing_a_non_blocking_area_clears_focus() {
+    let mut tree = Tree::new();
+    let row = tree.add_control(tree.root(), Some(rect(0.0, 0.0, 20.0, 20.0)), true);
+    let viewport = tree.add_control(tree.root(), Some(rect(20.0, 0.0, 20.0, 20.0)), false);
+
+    assert!(tree.focus(row));
+    assert!(!tree.dispatch_pointer([25.0, 5.0], click()));
+    assert!(tree.focused_path().is_empty());
+    assert!(tree.take_events(viewport).is_empty());
+
+    assert!(tree.focus(row));
+    assert!(!tree.dispatch_pointer([200.0, 200.0], click()));
+    assert!(tree.focused_path().is_empty());
+}
+
+#[test]
+fn hiding_or_disabling_a_subtree_keeps_unrelated_hover() {
+    let mut tree = Tree::new();
+    let menu = tree.add_control(tree.root(), Some(rect(0.0, 0.0, 40.0, 20.0)), true);
+    let panel = tree.add_control(tree.root(), Some(rect(0.0, 20.0, 40.0, 40.0)), true);
+    let row = tree.add_control(panel, Some(rect(0.0, 20.0, 40.0, 10.0)), true);
+
+    assert!(tree.dispatch_pointer([5.0, 5.0], Event::PointerMoved));
+    assert!(tree.is_hovered(menu));
+
+    assert!(tree.set_visible(row, false));
+    assert!(tree.is_hovered(menu), "隐藏其他子树不应清除悬停");
+    assert!(tree.set_enabled(panel, false));
+    assert!(tree.is_hovered(menu), "禁用其他子树不应清除悬停");
+
+    assert!(tree.set_visible(menu, false));
+    assert!(!tree.is_hovered(menu));
+}

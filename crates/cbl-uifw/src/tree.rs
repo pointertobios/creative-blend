@@ -9,7 +9,8 @@
 //!
 //! 指针事件命中指针下最上层的可见控件，然后沿根到目标的路径执行捕获阶段，
 //! 再沿目标到根的路径执行冒泡阶段。处理器返回 [`Response::stop`] 可阻止事件继续传播。
-//! 按下指针或滚动滚轮会把焦点移到命中控件最近的可用祖先。
+//! 按下指针或滚动滚轮会把焦点移到命中控件最近的可用祖先；按下非阻隔控件或空白处
+//! 会清除焦点，让菜单等依赖焦点的界面收起。
 //!
 //! 控件可以捕获指针：捕获期间指针事件不再做命中测试，全部交给被捕获控件，
 //! 指针抬起后自动释放。指针进入、离开控件时，控件收到 [`Event::PointerEnter`] 与
@@ -91,6 +92,17 @@ impl Response {
 
 type EventHandler = Box<dyn FnMut(ControlId, &Event) -> Response>;
 type FocusHandler = Box<dyn FnMut(ControlId) -> Response>;
+
+/// 事件是否为按下指针。
+fn is_pointer_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerButton {
+            state: ElementState::Pressed,
+            ..
+        }
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -312,7 +324,7 @@ impl Tree {
             {
                 self.pointer_capture = None;
             }
-            self.hovered_path.clear();
+            self.clear_hover_within(id);
         }
         true
     }
@@ -349,7 +361,7 @@ impl Tree {
             {
                 self.pointer_capture = None;
             }
-            self.hovered_path.clear();
+            self.clear_hover_within(id);
         }
         true
     }
@@ -415,7 +427,8 @@ impl Tree {
 
     /// 把指针事件交给命中的阻隔控件；返回 `true` 表示调用方不得再把该事件交给世界层。
     ///
-    /// 命中非阻隔控件或没有命中任何控件时返回 `false`，且不产生事件。
+    /// 命中非阻隔控件或没有命中任何控件时返回 `false`，且不产生事件；按下指针会清除焦点，
+    /// 因此点击世界视口等非阻隔区域同样会让菜单等依赖焦点的界面收起。
     /// 指针被捕获时，无论位置都在走捕获控件，返回 `true`。
     pub fn dispatch_pointer(&mut self, position: [f64; 2], event: Event) -> bool {
         self.update_hover(position);
@@ -430,6 +443,9 @@ impl Tree {
             None => self.hit_test(position),
         };
         let Some(target) = target else {
+            if is_pointer_press(&event) {
+                self.clear_focus();
+            }
             return false;
         };
         let blocking = self.pointer_capture.is_some()
@@ -437,6 +453,9 @@ impl Tree {
                 .control(target)
                 .is_some_and(|control| control.blocks_events);
         if !blocking {
+            if is_pointer_press(&event) {
+                self.clear_focus();
+            }
             return false;
         }
         if matches!(
@@ -686,6 +705,13 @@ impl Tree {
             current = self.control(id).and_then(|control| control.parent);
         }
         false
+    }
+
+    /// 只清除位于该子树内的悬停项；路径按根到最深控件排列，子树之外的部分保持不变。
+    fn clear_hover_within(&mut self, id: ControlId) {
+        if let Some(position) = self.hovered_path.iter().position(|control| *control == id) {
+            self.hovered_path.truncate(position);
+        }
     }
 
     fn update_hover(&mut self, position: [f64; 2]) {
