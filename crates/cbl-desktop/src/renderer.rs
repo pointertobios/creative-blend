@@ -1,13 +1,18 @@
 //! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
 //!
-//! 路径追踪、覆盖层与界面都画到一张线性 HDR 场景缓冲，最后由输出管线编码成表面色彩空间
-//! 要求的信号：HDR10（PQ）、scRGB 或 SDR，按硬件能力选择。
+//! 世界画面由三层叠加而成：底层是路径追踪结果，中间是空间引导线覆盖层，最上层是与路径追踪
+//! 完全独立的光栅层（编辑把手与世界三向轴）。三层都取自同一个已发布世界帧的相机快照，
+//! 相机移动时不会相对画面滑动。引导线与光栅层共用多重采样离屏缓冲，解析后按预乘 alpha 叠到
+//! 一张线性 HDR 场景缓冲，再由输出管线编码成表面色彩空间要求的信号：HDR10（PQ）、scRGB 或
+//! SDR，按硬件能力选择。
 
+mod layers;
 mod overlay;
+pub(crate) mod raster;
 
 use cbl_path_tracer::{GpuProfiler, LatestFrame};
 use cbl_uifw::render::GuiRenderer;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use tokio::runtime::Handle;
 use wgpu::{
@@ -29,7 +34,11 @@ use winit::window::Window;
 use crate::{
     gui::GuiLayer,
     profile::profile_scope,
-    renderer::overlay::{OverlayFrame, OverlayRenderer},
+    renderer::{
+        layers::LayeredTarget,
+        overlay::{OverlayFrame, OverlayRenderer},
+        raster::{RasterFrame, RasterRenderer},
+    },
 };
 
 /// 后台阻塞任务发回事件循环的用户事件。
@@ -41,7 +50,14 @@ pub(crate) enum UserEvent {
 }
 
 /// 呈现阶段的 GPU 测量区间，名称即 Tracy 中的 GPU zone 名。
-const GPU_REGIONS: &[&str] = &["gpu.present", "gpu.overlay", "gpu.gui", "gpu.output"];
+const GPU_REGIONS: &[&str] = &[
+    "gpu.present",
+    "gpu.overlay",
+    "gpu.raster",
+    "gpu.composite",
+    "gpu.gui",
+    "gpu.output",
+];
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -180,10 +196,11 @@ pub struct Presenter {
     screen_buffer: Buffer,
     gui_renderer: GuiRenderer,
     overlay_renderer: OverlayRenderer,
+    raster_renderer: RasterRenderer,
+    layers: LayeredTarget,
     gpu_profiler: GpuProfiler,
     /// 后台线程正在创建的 GPU 计时器；就绪后在下一次绘制时替换。
     profiler_pending: Option<std::sync::mpsc::Receiver<GpuProfiler>>,
-    latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     /// 呈现绑定组按像素缓冲缓存；两套历史缓冲交替使用，因此保留少量条目。
     present_cache: Vec<(Arc<Buffer>, BindGroup)>,
 }
@@ -200,7 +217,6 @@ impl Presenter {
     /// 窗口无法作为渲染目标、系统没有可用的图形适配器，或设备创建失败时 panic。
     pub fn new(
         window: Arc<Window>,
-        latest_frame: Arc<RwLock<Option<LatestFrame>>>,
         prewarm: Option<GpuPrewarm>,
         handle: &Handle,
     ) -> (Self, PresentedGpu) {
@@ -260,6 +276,19 @@ impl Presenter {
 
         let scene_format =
             scene_buffer_format(adapter.get_texture_format_features(TextureFormat::Rgba16Float));
+        let msaa_samples = if adapter
+            .get_texture_format_features(scene_format)
+            .flags
+            .sample_count_supported(4)
+            && adapter
+                .get_texture_format_features(TextureFormat::Depth32Float)
+                .flags
+                .sample_count_supported(4)
+        {
+            4
+        } else {
+            1
+        };
         let config = profile_scope!("renderer.init.surface_config", {
             let caps = surface.get_capabilities(&adapter);
             let (format, color_space) =
@@ -403,7 +432,19 @@ impl Presenter {
             GuiRenderer::new(&device, scene_format, config.width, config.height)
         });
         let overlay_renderer = profile_scope!("renderer.init.overlay", {
-            OverlayRenderer::new(&device, scene_format)
+            OverlayRenderer::new(&device, scene_format, msaa_samples)
+        });
+        let raster_renderer = profile_scope!("renderer.init.raster", {
+            RasterRenderer::new(&device, scene_format, msaa_samples)
+        });
+        let layers = profile_scope!("renderer.init.layers", {
+            LayeredTarget::new(
+                &device,
+                scene_format,
+                msaa_samples,
+                config.width,
+                config.height,
+            )
         });
         let output_layout = profile_scope!("renderer.init.output_layout", {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -502,9 +543,10 @@ impl Presenter {
                 screen_buffer,
                 gui_renderer,
                 overlay_renderer,
+                raster_renderer,
+                layers,
                 gpu_profiler,
                 profiler_pending: Some(profiler_pending),
-                latest_frame,
                 present_cache: Vec::new(),
             },
             PresentedGpu {
@@ -539,6 +581,7 @@ impl Presenter {
                 height,
             );
             self.gui_renderer.resize(&self.device, width, height);
+            self.layers.resize(&self.device, width, height);
             self.set_viewport(Viewport::from_size(width, height));
             self.content = Viewport::from_size(width, height);
         });
@@ -579,9 +622,15 @@ impl Presenter {
         (self.config.width, self.config.height)
     }
 
-    /// 把已取到的表面纹理绘制为最近一次提交的路径追踪结果；取图与等待垂直同步都在
-    /// 阻塞任务里完成，这里不再阻塞。
-    pub fn render(&mut self, gui_layer: Option<&GuiLayer>, frame: SurfaceTexture) {
+    /// 把已取到的表面纹理绘制为给定的世界帧；取图与等待垂直同步都在阻塞任务里完成，
+    /// 这里不再阻塞。`path_frame` 同时决定路径追踪画面、引导线与光栅层使用的相机。
+    pub fn render(
+        &mut self,
+        gui_layer: Option<&GuiLayer>,
+        raster_frame: &RasterFrame,
+        path_frame: Option<&LatestFrame>,
+        frame: SurfaceTexture,
+    ) {
         profile_scope!("renderer.render");
         if let Some(receiver) = self.profiler_pending.as_ref()
             && let Ok(profiler) = receiver.try_recv()
@@ -594,22 +643,8 @@ impl Presenter {
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
         });
-        let path_frame = profile_scope!("renderer.latest_frame_read", {
-            self.latest_frame
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|frame| LatestFrame {
-                    pixels: frame.pixels.clone(),
-                    guides: frame.guides.clone(),
-                    width: frame.width,
-                    height: frame.height,
-                    fps: frame.fps,
-                })
-        });
         let bind_group = profile_scope!("renderer.present_bind_group", {
             path_frame
-                .as_ref()
                 .filter(|frame| {
                     frame.width == self.viewport.width && frame.height == self.viewport.height
                 })
@@ -672,18 +707,20 @@ impl Presenter {
             }
         });
         self.gpu_profiler.end_region(&mut encoder, 0);
-        if let Some(frame) = path_frame.as_ref()
+        let mut first_layer_pass = true;
+        if let Some(frame) = path_frame
             && frame.width == self.viewport.width
             && frame.height == self.viewport.height
             && let Some(guides) = &frame.guides
         {
             self.gpu_profiler.begin_region(&mut encoder, 1);
             profile_scope!("renderer.overlay_pass", {
-                self.overlay_renderer.draw(
+                let drew = self.overlay_renderer.draw(
                     &self.device,
                     &self.queue,
                     &mut encoder,
-                    &self.scene.view,
+                    &self.layers,
+                    first_layer_pass,
                     OverlayFrame {
                         guides,
                         display: &frame.pixels,
@@ -692,18 +729,39 @@ impl Presenter {
                         origin: [self.viewport.x, self.viewport.y],
                     },
                 );
+                first_layer_pass &= !drew;
             });
             self.gpu_profiler.end_region(&mut encoder, 1);
         }
+        self.gpu_profiler.begin_region(&mut encoder, 2);
+        profile_scope!("renderer.raster_pass", {
+            let drew = self.raster_renderer.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.layers,
+                first_layer_pass,
+                raster_frame,
+            );
+            first_layer_pass &= !drew;
+        });
+        self.gpu_profiler.end_region(&mut encoder, 2);
+        if !first_layer_pass {
+            self.gpu_profiler.begin_region(&mut encoder, 3);
+            profile_scope!("renderer.composite_pass", {
+                self.layers.composite(&mut encoder, &self.scene.view);
+            });
+            self.gpu_profiler.end_region(&mut encoder, 3);
+        }
         if gui_layer.is_some() {
-            self.gpu_profiler.begin_region(&mut encoder, 2);
+            self.gpu_profiler.begin_region(&mut encoder, 4);
             profile_scope!("renderer.gui_pass", {
                 self.gui_renderer
                     .draw(&self.device, &mut encoder, &self.scene.view, gui_vertices);
             });
-            self.gpu_profiler.end_region(&mut encoder, 2);
+            self.gpu_profiler.end_region(&mut encoder, 4);
         }
-        self.gpu_profiler.begin_region(&mut encoder, 3);
+        self.gpu_profiler.begin_region(&mut encoder, 5);
         profile_scope!("renderer.output_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("surface output"),
@@ -725,7 +783,7 @@ impl Presenter {
             pass.set_bind_group(0, &self.scene.bind_group, &[]);
             pass.draw(0..3, 0..1);
         });
-        self.gpu_profiler.end_region(&mut encoder, 3);
+        self.gpu_profiler.end_region(&mut encoder, 5);
         profile_scope!("renderer.gpu_queries", {
             self.gpu_profiler.finish(&mut encoder);
         });

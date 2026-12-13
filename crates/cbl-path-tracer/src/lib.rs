@@ -14,7 +14,8 @@
 //! 场景通过 [`TraceFrame`] 一次性交给 [`PathTracer::render_frame`]：几何、材质与贴图分别由
 //! [`TraceTriangle`]、[`TraceMaterial`] 与 [`SceneTextures`] 描述，空间索引是 [`Sbvh`]。
 //! 叠加在画面上的空间线段通过 [`GuideSegment`] 随帧传入，并与该帧的 [`GuideFrame`] 快照
-//! 一起发布。路径追踪参数由 [`PathTracingSettings`] 给出。
+//! 一起发布；同一快照里的 [`FrameCamera`] 供覆盖层与光栅层使用，保证它们与该帧画面使用
+//! 完全一致的相机。路径追踪参数由 [`PathTracingSettings`] 给出。
 //!
 //! 启用 `profile` feature 时，CPU 作用域与 GPU 阶段耗时通过 Tracy 呈现。
 
@@ -28,7 +29,7 @@ mod scene;
 
 pub use bvh::{Aabb, Sbvh};
 pub use gpu_timer::GpuProfiler;
-pub use guides::{GuideFrame, GuideSegment};
+pub use guides::{FrameCamera, GuideFrame, GuideSegment};
 pub use path_tracer::{
     DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
     DEFAULT_SAMPLES, LatestFrame, MAX_CONVERGE_BLEND, MAX_HISTORY_CAP, MAX_REFLECTIONS,

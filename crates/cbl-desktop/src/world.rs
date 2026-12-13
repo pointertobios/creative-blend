@@ -791,7 +791,15 @@ fn build_trace_frame(
     settings: PathTracingSettings,
     tone_map_peak: f32,
 ) -> Option<TraceFrame> {
-    let (width, height, view_projection, camera_position, camera_forward, pixels_per_world) = {
+    let (
+        width,
+        height,
+        view_projection,
+        camera_view,
+        camera_position,
+        camera_forward,
+        pixels_per_world,
+    ) = {
         let view = profile_scope!("world.view_read", { view.read().unwrap() });
         if view.width == 0 || view.height == 0 {
             return None;
@@ -801,6 +809,7 @@ fn build_trace_frame(
             view.height,
             view.camera
                 .view_projection(view.width as f32 / view.height as f32),
+            view.camera.view(),
             view.camera.position(),
             view.camera.direction(),
             view.camera.pixels_per_world(),
@@ -820,6 +829,7 @@ fn build_trace_frame(
         view_projection,
         camera_position,
         camera_forward,
+        camera_view,
         pixels_per_world,
         triangles: geometry.triangles.clone(),
         materials: geometry.materials.clone(),

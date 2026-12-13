@@ -1,26 +1,41 @@
-//! 编辑器三轴把手：把本地坐标轴上的位移、旋转与缩放把手转换为世界空间线段。
+//! 编辑器三维把手：把选中实体的本地坐标轴换算成光栅层需要的实体，并提供屏幕空间命中判定。
 //!
 //! 把手尺寸按屏幕像素换算，离开摄像机越远世界尺寸越大，从而在画面上保持近似恒定大小。
-//! 所有把手线段都标记为始终可见，不受几何遮挡。
+//! 位移是球心加三根圆柱与圆锥头，缩放是球心加三根圆柱与立方体头，旋转是三个圆环带。
+//! 把手不进入路径追踪，也不参与隐藏线消除，始终完整画在画面最上层。
 
-use std::f32::consts::TAU;
+use glam::{Mat4, Quat, Vec3};
 
-use cbl_path_tracer::GuideSegment;
-use glam::{Mat4, Vec3, Vec4};
-
-use crate::edit_mode::EditMode;
+use crate::{
+    edit_mode::EditMode,
+    renderer::raster::{MeshKind, RING_INNER_RATIO, RasterPrimitive},
+};
 
 /// 把手轴长对应的物理像素数。
 const GIZMO_PIXELS: f32 = 90.0;
-/// 把手线段在物理像素下的线宽。
-const GIZMO_WIDTH: f32 = 2.0;
 const RING_SEGMENTS: usize = 64;
-const AXIS_X: [f32; 3] = [0.95, 0.30, 0.26];
-const AXIS_Y: [f32; 3] = [0.38, 0.86, 0.30];
-const AXIS_Z: [f32; 3] = [0.30, 0.55, 0.98];
-const AXIS_NEUTRAL: [f32; 3] = [0.82, 0.86, 0.90];
+/// 轴色以 sRGB 目标给出，常量本身已经换算到线性空间，直接写进线性 HDR 场景缓冲。
+/// 目标 sRGB：(0.95, 0.30, 0.26)。
+const AXIS_X: [f32; 3] = [0.8900, 0.0732, 0.0550];
+/// 目标 sRGB：(0.38, 0.86, 0.30)。
+const AXIS_Y: [f32; 3] = [0.1193, 0.7106, 0.0732];
+/// 目标 sRGB：(0.30, 0.55, 0.98)。
+const AXIS_Z: [f32; 3] = [0.0732, 0.2633, 0.9551];
+/// 目标 sRGB：(0.82, 0.86, 0.90)。
+const AXIS_NEUTRAL: [f32; 3] = [0.6383, 0.7106, 0.7874];
+/// 目标 sRGB：(0.88, 0.91, 0.94)。
+const PATCH_FACE_COLOR: [f32; 3] = [0.7484, 0.8073, 0.8689];
+/// 目标 sRGB：(0.05, 0.06, 0.08)。
+const PATCH_OUTLINE_COLOR: [f32; 3] = [0.0039, 0.0049, 0.0072];
+/// 旋转中心面片的外框半边长与内面半边长（相对 1.0 缩放轴长）。
+/// 内面比例与 `QuadFrame` 的内缘一致，避免共面重叠或缝隙。
+const PATCH_OUTLINE_EXTENT: f32 = 0.15;
+const PATCH_FACE_EXTENT: f32 = 0.108;
 
-/// 生成把手与轮廓线段所需的当前视图参数。
+/// 悬停时提高亮度的比例；按色相缩放，避免混入白色降低饱和度。
+const HOVER_LIGHTEN: f32 = 0.45;
+
+/// 生成把手、轮廓线段与世界三向轴所需的当前视图参数。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GuideView {
     pub position: Vec3,
@@ -37,7 +52,7 @@ impl GuideView {
         (point - self.position).dot(self.direction)
     }
 
-    fn world_size(&self, pixels: f32, depth: f32) -> f32 {
+    pub(crate) fn world_size(&self, pixels: f32, depth: f32) -> f32 {
         (pixels * depth.max(0.1) / self.pixels_per_world.max(1.0)).clamp(0.01, 1000.0)
     }
 
@@ -51,7 +66,7 @@ impl GuideView {
 
     /// 世界空间点投影到视口物理像素坐标（左上为原点）。
     pub(crate) fn project(&self, point: Vec3) -> Option<[f32; 2]> {
-        let clip = self.view_projection * Vec4::new(point.x, point.y, point.z, 1.0);
+        let clip = self.view_projection * point.extend(1.0);
         if clip.w <= 0.0 || !clip.is_finite() {
             return None;
         }
@@ -68,118 +83,332 @@ impl GuideView {
     }
 }
 
-/// 在 `out` 末尾追加当前模式的本地三轴把手。
-pub(crate) fn append_gizmo(
-    mode: EditMode,
-    transform: Mat4,
-    view: &GuideView,
-    out: &mut Vec<GuideSegment>,
-) {
+/// 一个模式的把手在世界中的位置、朝向与轴长。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gizmo {
+    pub mode: EditMode,
+    pub origin: Vec3,
+    pub axes: [Vec3; 3],
+    /// 每根轴从原点到末端的长度；缩放模式下随实体缩放变化。
+    pub lengths: [f32; 3],
+    /// 缩放比例为 1.0 时的轴长。
+    pub size: f32,
+}
+
+/// 按当前视图生成选中实体的把手；非把手模式时返回 `None`。
+pub(crate) fn gizmo(mode: EditMode, transform: Mat4, view: &GuideView) -> Option<Gizmo> {
     if !mode.has_gizmo() {
-        return;
+        return None;
     }
-    let (_, rotation, translation) = transform.to_scale_rotation_translation();
-    let axes = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
+    let (scale, rotation, translation) = transform.to_scale_rotation_translation();
     let size = view.world_size(GIZMO_PIXELS, view.depth(translation));
-    match mode {
-        EditMode::Position => append_arrows(translation, &axes, size, out),
-        EditMode::Rotation => append_rings(translation, &axes, size, out),
-        EditMode::Scale => append_scale(translation, &axes, size, out),
+    let lengths = if mode == EditMode::Scale {
+        [
+            size * scale.x.abs(),
+            size * scale.y.abs(),
+            size * scale.z.abs(),
+        ]
+    } else {
+        [size; 3]
+    };
+    Some(Gizmo {
+        mode,
+        origin: translation,
+        axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z],
+        lengths,
+        size,
+    })
+}
+
+/// 指针（视口物理像素坐标）命中的把手轴序号；`hit_radius` 是物理像素容差。
+pub(crate) fn hovered(
+    gizmo: &Gizmo,
+    cursor: [f32; 2],
+    view: &GuideView,
+    hit_radius: f32,
+) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (index, axis) in gizmo.axes.iter().enumerate() {
+        let (distance, threshold) = match gizmo.mode {
+            EditMode::Position => {
+                let Some(start) = view.project(gizmo.origin) else {
+                    continue;
+                };
+                let Some(end) = view.project(gizmo.origin + *axis * gizmo.size) else {
+                    continue;
+                };
+                (distance_to_segment(cursor, start, end), hit_radius)
+            }
+            EditMode::Scale => {
+                let center = scale_center(gizmo, index);
+                let Some(pixel) = view.project(center) else {
+                    continue;
+                };
+                let distance = (cursor[0] - pixel[0]).hypot(cursor[1] - pixel[1]);
+                (
+                    distance,
+                    hit_radius.max(cube_screen_radius(gizmo, center, view)),
+                )
+            }
+            EditMode::Rotation => (ring_distance(gizmo, index, cursor, view), hit_radius),
+            EditMode::Normal | EditMode::Vertex => continue,
+        };
+        if distance <= threshold && best.is_none_or(|(previous, _)| distance < previous) {
+            best = Some((distance, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
+/// 把把手展开成光栅实体；`hovered` 指定的轴整体提亮。
+pub(crate) fn append_shapes(gizmo: &Gizmo, hovered: Option<usize>, out: &mut Vec<RasterPrimitive>) {
+    match gizmo.mode {
+        EditMode::Position => append_arrows(
+            gizmo.origin,
+            &gizmo.axes,
+            ArrowDimensions {
+                length: gizmo.size,
+                sphere_radius: gizmo.size * 0.055,
+                shaft_radius: gizmo.size * 0.016,
+                head_radius: gizmo.size * 0.055,
+                head_length: gizmo.size * 0.18,
+            },
+            hovered,
+            out,
+        ),
+        EditMode::Scale => append_scale(gizmo, hovered, out),
+        EditMode::Rotation => {
+            append_rings(gizmo, gizmo.size * 0.85, hovered, out);
+            append_ring_center_patches(gizmo, out);
+        }
         EditMode::Normal | EditMode::Vertex => {}
     }
 }
 
-fn append_arrows(origin: Vec3, axes: &[Vec3; 3], size: f32, out: &mut Vec<GuideSegment>) {
-    for (axis, color) in axes.iter().zip([AXIS_X, AXIS_Y, AXIS_Z]) {
-        let tip = origin + *axis * size;
-        push(out, origin, tip, color);
-        let base = tip - *axis * size * 0.18;
-        let (u, v) = perpendicular(*axis);
-        let radius = size * 0.07;
-        for offset in [u * radius, -u * radius, v * radius, -v * radius] {
-            push(out, tip, base + offset, color);
+/// 轴向箭头（球心 + 圆柱 + 圆锥头）的尺寸。
+pub(crate) struct ArrowDimensions {
+    /// 从原点到箭尖的长度。
+    pub length: f32,
+    pub sphere_radius: f32,
+    pub shaft_radius: f32,
+    pub head_radius: f32,
+    pub head_length: f32,
+}
+
+/// 在 `out` 末尾追加球心与三根轴向箭头；世界三向轴复用同一组尺寸语义。
+pub(crate) fn append_arrows(
+    origin: Vec3,
+    axes: &[Vec3; 3],
+    dimensions: ArrowDimensions,
+    hovered: Option<usize>,
+    out: &mut Vec<RasterPrimitive>,
+) {
+    out.push(sphere(origin, dimensions.sphere_radius, AXIS_NEUTRAL, 0.0));
+    for (index, axis) in axes.iter().enumerate() {
+        let color = axis_color(index, hovered == Some(index));
+        let highlight = if hovered == Some(index) { 1.0 } else { 0.0 };
+        let start = origin + *axis * dimensions.sphere_radius * 0.75;
+        let tip = origin + *axis * dimensions.length;
+        let base = tip - *axis * dimensions.head_length;
+        out.push(cylinder(
+            start,
+            base,
+            dimensions.shaft_radius,
+            color,
+            highlight,
+        ));
+        out.push(cone(base, tip, dimensions.head_radius, color, highlight));
+    }
+}
+
+fn append_scale(gizmo: &Gizmo, hovered: Option<usize>, out: &mut Vec<RasterPrimitive>) {
+    let sphere_radius = gizmo.size * 0.055;
+    let shaft_radius = gizmo.size * 0.016;
+    let half = gizmo.size * 0.055;
+    out.push(sphere(gizmo.origin, sphere_radius, AXIS_NEUTRAL, 0.0));
+    for (index, axis) in gizmo.axes.iter().enumerate() {
+        let color = axis_color(index, hovered == Some(index));
+        let highlight = if hovered == Some(index) { 1.0 } else { 0.0 };
+        let start = gizmo.origin + *axis * sphere_radius * 0.75;
+        let center = scale_center(gizmo, index);
+        let shaft_end = center - *axis * half;
+        if (shaft_end - start).dot(*axis) > 0.0 {
+            out.push(cylinder(start, shaft_end, shaft_radius, color, highlight));
         }
+        out.push(cube(center, half, rotation_y_to(*axis), color, highlight));
     }
 }
 
-fn append_rings(origin: Vec3, axes: &[Vec3; 3], size: f32, out: &mut Vec<GuideSegment>) {
-    let radius = size * 0.85;
-    for (index, color) in [AXIS_X, AXIS_Y, AXIS_Z].into_iter().enumerate() {
-        let (u, v) = match index {
-            0 => (axes[1], axes[2]),
-            1 => (axes[2], axes[0]),
-            _ => (axes[0], axes[1]),
-        };
-        let mut previous = origin + u * radius;
-        for step in 1..=RING_SEGMENTS {
-            let angle = TAU * step as f32 / RING_SEGMENTS as f32;
-            let point = origin + (u * angle.cos() + v * angle.sin()) * radius;
-            push(out, previous, point, color);
-            previous = point;
-        }
+/// 缩放模式中立方体头的中心；轴长随实体缩放比例变化。
+fn scale_center(gizmo: &Gizmo, index: usize) -> Vec3 {
+    let half = gizmo.size * 0.055;
+    gizmo.origin + gizmo.axes[index] * (gizmo.lengths[index] - half)
+}
+
+/// 立方体头在屏幕上的外接圆半径，保证旋转到对角线朝前时也能完整命中。
+fn cube_screen_radius(gizmo: &Gizmo, center: Vec3, view: &GuideView) -> f32 {
+    let half = gizmo.size * 0.055;
+    let depth = view.depth(center).max(0.1);
+    half * 3.0_f32.sqrt() * view.pixels_per_world.max(1.0) / depth
+}
+
+fn append_rings(
+    gizmo: &Gizmo,
+    radius: f32,
+    hovered: Option<usize>,
+    out: &mut Vec<RasterPrimitive>,
+) {
+    for (index, axis) in gizmo.axes.iter().enumerate() {
+        out.push(RasterPrimitive {
+            mesh: MeshKind::Ring,
+            model: Mat4::from_translation(gizmo.origin)
+                * rotation_z_to(*axis)
+                * Mat4::from_scale(Vec3::splat(radius)),
+            color: axis_color(index, hovered == Some(index)),
+            highlight: if hovered == Some(index) { 1.0 } else { 0.0 },
+        });
     }
 }
 
-fn append_scale(origin: Vec3, axes: &[Vec3; 3], size: f32, out: &mut Vec<GuideSegment>) {
-    let half = size * 0.055;
-    for (axis, color) in axes.iter().zip([AXIS_X, AXIS_Y, AXIS_Z]) {
-        let center = origin + *axis * size;
-        push(out, origin, center - *axis * half, color);
-        let (u, v) = perpendicular(*axis);
-        push_box(out, center, half, [u, v, *axis], color);
+/// 三个圆环各自平面内的中心面片：外侧深色方框与内侧浅色方片。
+///
+/// 这些面片互相垂直且共心，参与正常深度遮挡，因此按前后关系互相遮挡。
+fn append_ring_center_patches(gizmo: &Gizmo, out: &mut Vec<RasterPrimitive>) {
+    let outline = gizmo.size * PATCH_OUTLINE_EXTENT;
+    let face = gizmo.size * PATCH_FACE_EXTENT;
+    for axis in gizmo.axes {
+        let rotation = rotation_z_to(axis);
+        let model = Mat4::from_translation(gizmo.origin) * rotation;
+        out.push(RasterPrimitive {
+            mesh: MeshKind::Quad,
+            model: model * Mat4::from_scale(Vec3::splat(face)),
+            color: PATCH_FACE_COLOR,
+            highlight: 0.0,
+        });
+        out.push(RasterPrimitive {
+            mesh: MeshKind::QuadFrame,
+            model: model * Mat4::from_scale(Vec3::splat(outline)),
+            color: PATCH_OUTLINE_COLOR,
+            highlight: 0.0,
+        });
     }
-    let (u, v) = perpendicular(axes[0]);
-    push_box(out, origin, half * 0.8, [u, v, axes[0]], AXIS_NEUTRAL);
 }
 
-fn push_box(
-    out: &mut Vec<GuideSegment>,
+fn axis_color(index: usize, hovered: bool) -> [f32; 3] {
+    let base = match index {
+        0 => AXIS_X,
+        1 => AXIS_Y,
+        _ => AXIS_Z,
+    };
+    if hovered {
+        let max = base[0].max(base[1]).max(base[2]).max(f32::EPSILON);
+        let scale = (1.0 + HOVER_LIGHTEN).min(1.0 / max);
+        base.map(|channel| channel * scale)
+    } else {
+        base
+    }
+}
+
+fn sphere(center: Vec3, radius: f32, color: [f32; 3], highlight: f32) -> RasterPrimitive {
+    RasterPrimitive {
+        mesh: MeshKind::Sphere,
+        model: Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(radius)),
+        color,
+        highlight,
+    }
+}
+
+fn cylinder(
+    start: Vec3,
+    end: Vec3,
+    radius: f32,
+    color: [f32; 3],
+    highlight: f32,
+) -> RasterPrimitive {
+    let direction = end - start;
+    let half_length = direction.length() * 0.5;
+    RasterPrimitive {
+        mesh: MeshKind::Cylinder,
+        model: Mat4::from_translation((start + end) * 0.5)
+            * rotation_y_to(direction)
+            * Mat4::from_scale(Vec3::new(radius, half_length, radius)),
+        color,
+        highlight,
+    }
+}
+
+fn cone(base: Vec3, tip: Vec3, radius: f32, color: [f32; 3], highlight: f32) -> RasterPrimitive {
+    let direction = tip - base;
+    let half_length = direction.length() * 0.5;
+    RasterPrimitive {
+        mesh: MeshKind::Cone,
+        model: Mat4::from_translation((base + tip) * 0.5)
+            * rotation_y_to(direction)
+            * Mat4::from_scale(Vec3::new(radius, half_length, radius)),
+        color,
+        highlight,
+    }
+}
+
+fn cube(
     center: Vec3,
     half: f32,
-    [u, v, w]: [Vec3; 3],
+    rotation: Mat4,
     color: [f32; 3],
-) {
-    let mut corners = [Vec3::ZERO; 8];
-    for (index, corner) in corners.iter_mut().enumerate() {
-        let sx = if index & 1 == 0 { -1.0 } else { 1.0 };
-        let sy = if index & 2 == 0 { -1.0 } else { 1.0 };
-        let sz = if index & 4 == 0 { -1.0 } else { 1.0 };
-        *corner = center + (u * sx + v * sy + w * sz) * half;
-    }
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (1, 3),
-        (3, 2),
-        (2, 0),
-        (4, 5),
-        (5, 7),
-        (7, 6),
-        (6, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-    for (start, end) in EDGES {
-        push(out, corners[start], corners[end], color);
-    }
-}
-
-fn perpendicular(axis: Vec3) -> (Vec3, Vec3) {
-    let reference = if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let u = axis.cross(reference).normalize_or_zero();
-    let v = axis.cross(u).normalize_or_zero();
-    (u, v)
-}
-
-fn push(out: &mut Vec<GuideSegment>, start: Vec3, end: Vec3, color: [f32; 3]) {
-    out.push(GuideSegment {
-        start,
-        end,
+    highlight: f32,
+) -> RasterPrimitive {
+    RasterPrimitive {
+        mesh: MeshKind::Cube,
+        model: Mat4::from_translation(center) * rotation * Mat4::from_scale(Vec3::splat(half)),
         color,
-        width: GIZMO_WIDTH,
-        always_on_top: true,
-    });
+        highlight,
+    }
+}
+
+fn rotation_y_to(direction: Vec3) -> Mat4 {
+    if direction.length_squared() <= f32::EPSILON {
+        return Mat4::IDENTITY;
+    }
+    Mat4::from_quat(Quat::from_rotation_arc(Vec3::Y, direction.normalize()))
+}
+
+fn rotation_z_to(direction: Vec3) -> Mat4 {
+    if direction.length_squared() <= f32::EPSILON {
+        return Mat4::IDENTITY;
+    }
+    Mat4::from_quat(Quat::from_rotation_arc(Vec3::Z, direction.normalize()))
+}
+
+fn ring_distance(gizmo: &Gizmo, index: usize, cursor: [f32; 2], view: &GuideView) -> f32 {
+    let radius = gizmo.size * 0.85 * (1.0 + RING_INNER_RATIO) * 0.5;
+    let (u, v) = match index {
+        0 => (gizmo.axes[1], gizmo.axes[2]),
+        1 => (gizmo.axes[2], gizmo.axes[0]),
+        _ => (gizmo.axes[0], gizmo.axes[1]),
+    };
+    let point = |angle: f32| gizmo.origin + (u * angle.cos() + v * angle.sin()) * radius;
+    let mut best = f32::INFINITY;
+    let mut previous = view.project(point(0.0));
+    for step in 1..=RING_SEGMENTS {
+        let angle = std::f32::consts::TAU * step as f32 / RING_SEGMENTS as f32;
+        let current = view.project(point(angle));
+        if let (Some(start), Some(end)) = (previous, current) {
+            best = best.min(distance_to_segment(cursor, start, end));
+        }
+        previous = current;
+    }
+    best
+}
+
+fn distance_to_segment(point: [f32; 2], start: [f32; 2], end: [f32; 2]) -> f32 {
+    let span = [end[0] - start[0], end[1] - start[1]];
+    let length_squared = span[0] * span[0] + span[1] * span[1];
+    if length_squared <= 0.0 {
+        return (point[0] - start[0]).hypot(point[1] - start[1]);
+    }
+    let offset = [point[0] - start[0], point[1] - start[1]];
+    let t = ((offset[0] * span[0] + offset[1] * span[1]) / length_squared).clamp(0.0, 1.0);
+    (point[0] - (start[0] + span[0] * t)).hypot(point[1] - (start[1] + span[1] * t))
 }
 
 #[cfg(test)]

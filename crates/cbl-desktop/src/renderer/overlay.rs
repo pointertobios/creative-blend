@@ -1,9 +1,10 @@
-//! 空间引导线覆盖层：把世界空间线段按恒定物理像素宽度叠加在已发布的路径追踪画面上。
+//! 空间引导线覆盖层：把世界空间线段按恒定物理像素宽度画到共享的世界叠加层上。
 //!
 //! 线段在顶点着色器里按像素扩张，片元读取已发布帧 `display` 的 alpha（中心主射线的视深度）
 //! 逐像素做隐藏线消除，因此被几何遮挡的部分不画，贴在表面上的线也不会因深度相当而消失。
 //! 标记为 `always_on_top` 的线段跳过隐藏线消除，始终叠加在最上层。
-//! 覆盖层不进入 BVH、材质、光照与路径追踪的历史累积。
+//! 引导线与光栅层共用多重采样目标，解析后一次性叠到路径追踪画面；覆盖层本身不进入 BVH、
+//! 材质、光照与路径追踪的历史累积。
 
 use std::sync::Arc;
 
@@ -11,17 +12,17 @@ use bytemuck::{Pod, Zeroable};
 use cbl_path_tracer::{GuideFrame, GuideSegment};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferUsages, ColorTargetState,
-    ColorWrites, CommandEncoder, Device, FragmentState, LoadOp, Operations,
-    PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, Queue,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, TextureFormat, TextureView,
-    VertexState, util::DeviceExt,
+    BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferUsages, Color,
+    ColorTargetState, ColorWrites, CommandEncoder, Device, FragmentState, LoadOp, MultisampleState,
+    Operations, PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState,
+    PrimitiveTopology, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
+    TextureFormat, VertexState, util::DeviceExt,
 };
 
 use crate::profile::profile_scope;
 
-use super::premultiplied_alpha_blend;
+use super::{layers::LayeredTarget, premultiplied_alpha_blend};
 
 /// 遮挡判定允许线段比场景表面靠前多少像素的视深度。
 ///
@@ -83,7 +84,7 @@ pub(crate) struct OverlayRenderer {
 }
 
 impl OverlayRenderer {
-    pub fn new(device: &Device, surface_format: TextureFormat) -> Self {
+    pub fn new(device: &Device, surface_format: TextureFormat, samples: u32) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("spatial guides"),
             source: ShaderSource::Wgsl(include_str!("overlay.wgsl").into()),
@@ -144,7 +145,10 @@ impl OverlayRenderer {
                     ..Default::default()
                 },
                 depth_stencil: None,
-                multisample: Default::default(),
+                multisample: MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
                 fragment: Some(FragmentState {
                     module: &shader,
                     entry_point: Some("fs_main"),
@@ -173,15 +177,18 @@ impl OverlayRenderer {
         }
     }
 
-    /// 在已绘制的画面上叠加 `overlay` 的线段。
+    /// 把 `overlay` 的线段画到共享离屏缓冲；返回是否真的画了线段。
+    ///
+    /// `clear_color` 表示本次绘制是否是引导线层与光栅层中的第一次；只有第一次才清空颜色。
     pub fn draw(
         &mut self,
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-        view: &TextureView,
+        target: &LayeredTarget,
+        clear_color: bool,
         overlay: OverlayFrame<'_>,
-    ) {
+    ) -> bool {
         let OverlayFrame {
             guides: frame,
             display,
@@ -190,20 +197,20 @@ impl OverlayRenderer {
             origin,
         } = overlay;
         if frame.segments.is_empty() {
-            return;
+            return false;
         }
         queue.write_buffer(
             &self.uniform,
             0,
             bytemuck::bytes_of(&OverlayUniform {
-                view_projection: frame.view_projection.to_cols_array_2d(),
+                view_projection: frame.camera.view_projection.to_cols_array_2d(),
                 viewport: [
                     width as f32,
                     height as f32,
                     origin[0] as f32,
                     origin[1] as f32,
                 ],
-                depth: [frame.pixels_per_world, DEPTH_BIAS_PIXELS, 0.0, 0.0],
+                depth: [frame.camera.pixels_per_world, DEPTH_BIAS_PIXELS, 0.0, 0.0],
             }),
         );
         let bind_group = self.bind_group(device, frame, display);
@@ -212,11 +219,15 @@ impl OverlayRenderer {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("spatial guides"),
             color_attachments: &[Some(RenderPassColorAttachment {
-                view,
+                view: target.color_view(),
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target: target.resolve_view(),
                 ops: Operations {
-                    load: LoadOp::Load,
+                    load: if clear_color {
+                        LoadOp::Clear(Color::TRANSPARENT)
+                    } else {
+                        LoadOp::Load
+                    },
                     store: StoreOp::Store,
                 },
             })],
@@ -237,6 +248,7 @@ impl OverlayRenderer {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..4, 0..instances);
+        true
     }
 
     fn bind_group(

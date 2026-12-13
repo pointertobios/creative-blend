@@ -106,7 +106,7 @@ fn play_button_uses_flat_geometry_and_blocks_clicks() {
 fn gui_layout_and_hit_testing_follow_the_window_scale_factor() {
     let mut layer = GuiLayer::with_scale_factor(800, 600, 2.0);
     let play_button = layer.ui.bounds(layer.play_button_region).unwrap();
-    let axis = layer.ui.bounds(layer.axis_region).unwrap();
+    let axis = layer.world_axis_rect();
     let play_button_center = [
         2.0 * (play_button.x + play_button.width * 0.5) as f64,
         2.0 * (play_button.y + play_button.height * 0.5) as f64,

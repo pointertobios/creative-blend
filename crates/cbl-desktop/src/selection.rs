@@ -1,8 +1,8 @@
 //! 实体选中与覆盖层线段生成：选中集合、拾取和按实体缓存的边都属于业务逻辑，
 //! 世界任务只接收最终的线段列表。
 //!
-//! 普通模式只显示摄像机可见的轮廓边，并把更粗的轮廓线向物体外侧偏移；顶点模式显示完整网格线，
-//! 位置/旋转/缩放模式在轮廓之上追加始终可见的本地三轴把手。
+//! 普通模式只显示摄像机可见的轮廓边，并把更粗的轮廓线向物体外侧偏移；顶点模式显示完整网格线。
+//! 位置/旋转/缩放模式仍显示轮廓，三维把手由独立的光栅层绘制，不在这里生成线段。
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -14,7 +14,7 @@ use glam::Vec3;
 
 use crate::{
     edit_mode::EditMode,
-    gizmo::{GuideView, append_gizmo},
+    gizmo::GuideView,
     world::{EntityId, EntityMesh, SceneSnapshot},
 };
 
@@ -81,9 +81,14 @@ impl Selection {
         self.selected.contains(&id)
     }
 
+    /// 当前选中的第一个实体；编辑把手只显示在它身上。
+    pub fn selected(&self) -> Option<EntityId> {
+        self.selected.iter().next().copied()
+    }
+
     /// 当前要显示的覆盖层线段；`playing` 为 true（Play 模式）时不显示任何线段。
     ///
-    /// 轮廓与网格线来自按实体缓存的边；把手每帧按当前视图生成，从而保持屏幕尺寸稳定。
+    /// 轮廓与网格线来自按实体缓存的边；编辑把手属于独立的光栅层，不在这里生成。
     pub fn displayed_guides(
         &mut self,
         scene: &SceneSnapshot,
@@ -109,9 +114,6 @@ impl Selection {
                         guides.extend(silhouette(&mesh.edges, &view));
                     }
                 }
-            }
-            if let Some(node) = scene.node(id) {
-                append_gizmo(mode, node.world_transform, &view, &mut guides);
             }
         }
         guides
@@ -676,26 +678,21 @@ mod tests {
     }
 
     #[test]
-    fn gizmo_modes_append_always_on_top_handles() {
+    fn gizmo_modes_keep_the_silhouette_guides() {
         let mut selection = Selection::default();
         selection.click(Some(id(0)));
         let scene = scene(0, vec![cube(0)]);
+        let normal = selection.displayed_guides(&scene, false, EditMode::Normal, view());
 
         for mode in [EditMode::Position, EditMode::Rotation, EditMode::Scale] {
             let guides = selection.displayed_guides(&scene, false, mode, view());
-            assert!(
-                guides.iter().any(|segment| segment.width == OUTLINE_WIDTH),
-                "轮廓仍然显示"
-            );
-            assert!(
-                guides.iter().any(|segment| segment.always_on_top),
-                "把手始终可见"
-            );
+            assert_eq!(guides.len(), normal.len(), "{mode:?}");
+            assert!(guides.iter().all(|segment| segment.width == OUTLINE_WIDTH));
         }
     }
 
     #[test]
-    fn a_group_node_without_a_mesh_still_gets_a_gizmo() {
+    fn a_group_node_stays_selected_without_producing_guide_segments() {
         let mut selection = Selection::default();
         selection.click(Some(id(0)));
         let scene = SceneSnapshot {
@@ -709,12 +706,8 @@ mod tests {
             }]),
         };
         let guides = selection.displayed_guides(&scene, false, EditMode::Position, view());
-        assert!(!guides.is_empty());
-        assert!(guides.iter().all(|segment| segment.always_on_top));
-        assert!(
-            (guides[0].start - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5,
-            "把手位于实体本地原点"
-        );
+        assert!(guides.is_empty());
+        assert_eq!(selection.selected(), Some(id(0)));
     }
 
     #[test]

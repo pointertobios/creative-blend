@@ -1,11 +1,11 @@
-//! 屏幕空间 GUI 层：业务菜单、实体树与三向轴。
+//! 屏幕空间 GUI 层：业务菜单与实体树。
 //!
 //! 控件树、事件传播、焦点、窗口外壳与通用菜单/树控件由 `cbl-uifw` 提供；
-//! 本模块只描述界面里的业务内容：菜单项标签与参数行、实体树的行与摄像机三向轴。
+//! 本模块只描述界面里的业务内容：菜单项标签与参数行、实体树的行。
 //!
 //! 窗口外壳由顶部菜单栏与工具栏、底部状态栏、左右可调宽度的侧栏组成，中间区域是世界视口；
 //! 窗口边缘是缩放热区，外壳内容整体内缩，内容向右下投出硬阴影。
-//! 工具栏左端是播放按钮，中间是编辑模式复选组；三向轴悬浮在视口右上角，视口本身不阻隔事件。
+//! 工具栏左端是播放按钮，中间是编辑模式复选组；视口右上角的世界三向轴由光栅层绘制。
 //!
 //! 菜单栏同时是自绘标题栏：左端依次是摄像机与路径追踪参数菜单，
 //! 空白处由应用拖动窗口，右端依次是最小化、最大化与关闭按钮。
@@ -28,7 +28,6 @@ pub use cbl_uifw::{
 };
 
 mod edit_modes;
-mod orientation_axis;
 mod toolbar;
 
 pub type GuiRegionId = ControlId;
@@ -91,7 +90,7 @@ pub struct GuiLayer {
     menus: MenuBar,
     entity_tree: TreeView,
     edit_modes: CheckGroup,
-    axis_region: GuiRegionId,
+    axis_rect: GuiRect,
     play_button_region: GuiRegionId,
 }
 
@@ -108,9 +107,6 @@ impl GuiLayer {
     pub(crate) fn with_painter(painter: Painter) -> Self {
         let mut ui = profile_scope!("gui.init.ui", { Ui::with_painter(painter) });
         let shell = profile_scope!("gui.init.shell", { Shell::new(&mut ui) });
-        let axis_region = ui
-            .tree_mut()
-            .add_control(shell.viewport_control(), None, false);
         let play_button_region = ui.declare_region(GuiRect::ZERO, true);
         let menus = profile_scope!("gui.init.menus", {
             MenuBar::new(
@@ -134,7 +130,7 @@ impl GuiLayer {
             menus,
             entity_tree,
             edit_modes,
-            axis_region,
+            axis_rect: GuiRect::ZERO,
             play_button_region,
         };
         profile_scope!("gui.init.layout", { layer.update_layout() });
@@ -188,13 +184,10 @@ impl GuiLayer {
             edit_modes::BUTTON_GAP,
         );
         self.ui.tree_mut().set_bounds(
-            self.axis_region,
-            Some(orientation_axis::axis_rect(layout.viewport)),
-        );
-        self.ui.tree_mut().set_bounds(
             self.play_button_region,
             Some(toolbar::play_button_rect(layout.toolbar)),
         );
+        self.axis_rect = crate::world_axis::rect(layout.viewport);
     }
 
     /// 当前逻辑尺寸下的外壳布局。
@@ -231,6 +224,21 @@ impl GuiLayer {
     /// 世界视口的物理像素矩形 `[x, y, width, height]`，宽高至少为 1。
     pub(crate) fn viewport_physical(&self) -> [u32; 4] {
         physical_rect(self.viewport_rect(), self.ui.scale_factor())
+    }
+
+    /// 世界三向轴在视口右上角的逻辑矩形。
+    #[cfg(test)]
+    pub(crate) fn world_axis_rect(&self) -> GuiRect {
+        self.axis_rect
+    }
+
+    /// 世界三向轴的物理像素矩形 `[x, y, width, height]`，宽高至少为 1。
+    pub(crate) fn world_axis_physical(&self) -> [u32; 4] {
+        physical_rect(self.axis_rect, self.ui.scale_factor())
+    }
+
+    pub(crate) fn scale_factor(&self) -> f64 {
+        self.ui.scale_factor()
     }
 
     /// 外壳内容（窗口调整区以内）的物理像素矩形 `[x, y, width, height]`，宽高至少为 1。

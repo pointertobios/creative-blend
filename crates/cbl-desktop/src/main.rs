@@ -10,6 +10,7 @@ mod profile;
 mod renderer;
 mod selection;
 mod world;
+mod world_axis;
 
 use std::error::Error;
 

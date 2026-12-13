@@ -284,13 +284,6 @@ impl Camera {
         self.play_velocity = Vec3::ZERO;
     }
 
-    /// 是否还有未完成的前后移动。
-    pub fn is_animating(&self) -> bool {
-        self.position != self.target_position
-            || self.fovb != self.target_fovb
-            || self.play_velocity != Vec3::ZERO
-    }
-
     /// 用于换算平移与前进速度的参考距离：目标位置到原点的距离。
     fn focus_depth(&self) -> f32 {
         self.target_position.length().max(MIN_FOCUS_DEPTH)
@@ -351,14 +344,12 @@ mod tests {
         let before = camera.position;
         camera.move_forward(1.0);
         assert_eq!(camera.position, before);
-        assert!(camera.is_animating());
 
         camera.update(0.01);
         assert!(camera.position.distance(before) > 0.0);
         assert!(camera.position.distance(before) < 0.1 * 4.0);
 
         camera.update(10.0);
-        assert!(!camera.is_animating());
         let displacement = camera.position - before;
         assert!(displacement.normalize().dot(camera.direction()) > 0.999);
     }
@@ -415,7 +406,6 @@ mod tests {
         assert!(camera.play_velocity.normalize().abs_diff_eq(Vec3::X, 1e-6));
         camera.update_play_movement(1.0, Vec3::ZERO);
         assert_eq!(camera.play_velocity, Vec3::ZERO);
-        assert!(!camera.is_animating());
     }
 
     #[test]
@@ -426,12 +416,10 @@ mod tests {
         let target_fovb = camera.target_fovb;
 
         assert_eq!(camera.fovb, initial_fovb);
-        assert!(camera.is_animating());
         camera.update(0.01);
         assert!((camera.fovb - (initial_fovb + FOVB_SPEED * 0.01)).abs() < 1e-6);
         camera.update(1.0);
         assert_eq!(camera.fovb, target_fovb);
-        assert!(!camera.is_animating());
     }
 
     #[test]
@@ -513,7 +501,6 @@ mod tests {
         let right = camera.direction().cross(Vec3::Y).normalize();
         assert!(displacement.dot(camera.direction()).abs() < 1e-5);
         assert!(displacement.dot(right) < 0.0);
-        assert!(!camera.is_animating());
     }
 
     #[test]

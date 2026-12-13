@@ -21,7 +21,7 @@ use crate::{
     balance::{self, Step},
     bvh::{NodeKind, Sbvh},
     gpu_timer::GpuProfiler,
-    guides::{GuideFrame, GuideSegment},
+    guides::{FrameCamera, GuideFrame, GuideSegment},
     profile::{message, profile_scope, profile_span},
     scene::{SceneTextures, SunLight, TraceMaterial, TraceTextureInfo, TraceTriangle},
 };
@@ -147,6 +147,8 @@ pub struct TraceFrame {
     pub view_projection: Mat4,
     pub camera_position: Vec3,
     pub camera_forward: Vec3,
+    /// 与 `view_projection` 同一时刻的摄像机视图矩阵。
+    pub camera_view: Mat4,
     /// 摄像机前方单位深度处每世界单位的物理像素数。
     pub pixels_per_world: f32,
     pub triangles: Arc<[TraceTriangle]>,
@@ -187,9 +189,12 @@ struct TraceKey {
     tone_map_peak: f32,
 }
 
-/// 已发布的一帧：呈现缓冲与同帧的引导线快照。
+/// 已发布的一帧：呈现缓冲与同帧的相机、引导线快照。
+#[derive(Clone)]
 pub struct LatestFrame {
     pub pixels: Arc<Buffer>,
+    /// 与该帧画面同一相机的快照；光栅层用它放置三维把手与世界三向轴。
+    pub camera: Option<Arc<FrameCamera>>,
     /// 与该帧画面同一相机的引导线快照；`None` 表示本帧不画覆盖层。
     pub guides: Option<Arc<GuideFrame>>,
     pub width: u32,
@@ -742,8 +747,13 @@ impl PathTracer {
         self.open_frame(
             GuideFrame {
                 segments: frame.guides.clone(),
-                view_projection: frame.view_projection,
-                pixels_per_world: frame.pixels_per_world,
+                camera: FrameCamera {
+                    view_projection: frame.view_projection,
+                    view: frame.camera_view,
+                    position: frame.camera_position,
+                    direction: frame.camera_forward,
+                    pixels_per_world: frame.pixels_per_world,
+                },
             },
             &assignments,
             &active,
@@ -1002,6 +1012,7 @@ impl PathTracer {
         let (width, height) = (publish.width, publish.height);
         let published_display = publish.display.clone();
         let guides = self.guide_frames.published(frame_index);
+        let camera = guides.as_ref().map(|frame| Arc::new(frame.camera));
 
         let device = self.workers[self.presenting].device.clone();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1037,6 +1048,7 @@ impl PathTracer {
 
         *latest_frame.write().unwrap() = Some(LatestFrame {
             pixels: published_display,
+            camera,
             guides,
             width,
             height,
@@ -1968,7 +1980,7 @@ mod tests {
         WorkerFrame, chunks_for, completed_frame, split_rows,
     };
     use crate::{
-        guides::{GuideFrame, GuideSegment},
+        guides::{FrameCamera, GuideFrame, GuideSegment},
         scene::gaussian_normalization,
     };
 
@@ -2194,8 +2206,13 @@ mod tests {
                 width: 2.0,
                 always_on_top: false,
             }]),
-            view_projection: Mat4::IDENTITY,
-            pixels_per_world: 100.0,
+            camera: FrameCamera {
+                view_projection: Mat4::IDENTITY,
+                view: Mat4::IDENTITY,
+                position: Vec3::new(marker, 0.0, 0.0),
+                direction: Vec3::NEG_Z,
+                pixels_per_world: 100.0,
+            },
         })
     }
 
@@ -2210,9 +2227,12 @@ mod tests {
         frames.submit(1, guide_frame(1.0));
         assert_eq!(frames.published(0).unwrap().segments[0].start.x, 0.0);
         assert_eq!(frames.published(1).unwrap().segments[0].start.x, 1.0);
+        assert_eq!(frames.published(0).unwrap().camera.position.x, 0.0);
+        assert_eq!(frames.published(1).unwrap().camera.position.x, 1.0);
 
         frames.submit(2, guide_frame(2.0));
         assert_eq!(frames.published(2).unwrap().segments[0].start.x, 2.0);
+        assert_eq!(frames.published(2).unwrap().camera.position.x, 2.0);
 
         frames.clear();
         assert!(frames.published(0).is_none());

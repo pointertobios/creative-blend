@@ -11,7 +11,10 @@
 //! - Play 模式禁用整个 GUI：界面继续绘制但统一降低不透明度，且不接收指针与键盘输入；Esc 退出。
 //! - 世界画在视口中：顶部是菜单栏与工具栏，底部是状态栏，左右是可通过手柄拖拽调整宽度的侧栏。
 //! - 工具栏中间的编辑模式复选组切换叠加层：普通显示轮廓，顶点显示完整网格线，
-//!   位置/旋转/缩放在本地区域显示始终可见的三轴把手；把手暂不响应编辑交互。
+//!   位置/旋转/缩放在选中实体上显示三维把手；把手由独立的光栅层绘制，暂不响应编辑交互。
+//! - 世界画面分三层：底层是路径追踪结果，中间是空间引导线，最上层是与路径追踪完全独立的光栅层；
+//!   光栅层承载编辑把手与右侧的三维世界三向轴，使用与当前世界帧相同的相机快照，
+//!   指针移入把手轴或轴体时对应部分提亮。
 //! - 左侧栏是实体树：点击行选中对应实体，点击行首箭头折叠或展开子树；
 //!   选中实体（含在视口中拾取）时自动展开它的整条父实体链，行高亮与视口拾取保持同步。
 //! - 首启场景由实体创建命令组成；球体的父实体由快照里的 `Cube` 解析，成为立方体的子物体。
@@ -61,21 +64,26 @@ use wgpu::CurrentSurfaceTexture;
 use crate::{
     camera::Camera,
     edit_mode::EditMode,
-    gizmo::GuideView,
+    gizmo::{self, GuideView},
     gui::{
         EntityTreeRow, GuiInputEvent, GuiLayer, GuiMenu, MenuEvent, SidebarSide,
         WINDOW_RESIZE_BORDER, WindowControl, WindowControlState,
     },
     gui_state::{GpuBalanceState, GuiState, GuiStateSection, GuiStateStore, WindowGeometry},
     profile::{self, profile_scope, profile_span},
-    renderer::{GpuPrewarm, Presenter, UserEvent, Viewport},
+    renderer::{
+        GpuPrewarm, Presenter, UserEvent, Viewport,
+        raster::{RasterFrame, RasterPass},
+    },
     selection::{Selection, pick_entity},
     world::{
         EntityId, MeshModel, Model, MovementDirection, NormalSource, Reflection, ReflectionSource,
         SceneSnapshot, SharedScene, SharedView, Surface, Transform, ViewState, WorldCommand,
         WorldTaskSetup, spawn_world_task,
     },
+    world_axis,
 };
+use cbl_path_tracer::FrameCamera;
 
 const WINDOW_TITLE: &str = "creative-blend";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
@@ -158,6 +166,13 @@ struct GuiMode {
     pressed_window_control: Option<WindowControl>,
 }
 
+/// 光栅层当前被指针悬停的把手轴：`None` 表示没有悬停。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RasterHover {
+    gizmo: Option<usize>,
+    axis: Option<usize>,
+}
+
 /// 等待父实体出现后再创建的子实体；`sent` 表示命令已发出、等待快照确认。
 struct PendingEntity {
     parent_name: &'static str,
@@ -194,6 +209,8 @@ pub struct App {
     edit_mode: EditMode,
     /// 最近一次提交给世界的覆盖层线段，用于避免相机静止时重复发送。
     sent_guides: Option<Vec<GuideSegment>>,
+    /// 光栅层当前悬停的把手轴，用于只在悬停状态变化时重绘。
+    raster_hover: RasterHover,
     world_commands: Option<UnboundedSender<WorldCommand>>,
     /// 整个程序共用的 tokio runtime：世界任务、后台阻塞工作与事件循环派发的任务都在它上面运行。
     runtime: Runtime,
@@ -339,6 +356,7 @@ impl App {
             selection: Selection::default(),
             edit_mode: EditMode::default(),
             sent_guides: None,
+            raster_hover: RasterHover::default(),
             world_commands: None,
             runtime,
             gpu_prewarm: Some(gpu_prewarm),
@@ -506,7 +524,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .and_then(|receiver| receiver.recv().ok().flatten())
         });
         let (presenter, gpu) = profile_scope!("renderer.init", {
-            Presenter::new(window.clone(), self.latest_frame.clone(), prewarm, &handle)
+            Presenter::new(window.clone(), prewarm, &handle)
         });
         self.presenter = Some(presenter);
         self.apply_viewport();
@@ -707,13 +725,10 @@ impl ApplicationHandler<UserEvent> for App {
                             });
                             let settings =
                                 profile_scope!("app.settings", { self.path_tracing_settings() });
-                            let fps = profile_scope!("app.latest_frame_read", {
-                                self.latest_frame
-                                    .read()
-                                    .unwrap()
-                                    .as_ref()
-                                    .map(|frame| frame.fps)
+                            let world_frame = profile_scope!("app.latest_frame_read", {
+                                self.latest_frame.read().unwrap().as_ref().cloned()
                             });
+                            let fps = world_frame.as_ref().map(|frame| frame.fps);
                             profile_scope!("app.window_state", {
                                 self.maximized = self
                                     .window
@@ -753,9 +768,21 @@ impl ApplicationHandler<UserEvent> for App {
                                     );
                                 });
                             }
+                            let raster_hover = profile_scope!("app.raster_hover", {
+                                self.raster_hover_for(world_frame.as_ref())
+                            });
+                            self.raster_hover = raster_hover;
+                            let raster_frame = profile_scope!("app.raster_frame", {
+                                self.raster_frame(world_frame.as_ref(), raster_hover)
+                            });
                             if let Some(presenter) = &mut self.presenter {
                                 profile_scope!("present", {
-                                    presenter.render(self.gui.as_ref(), frame);
+                                    presenter.render(
+                                        self.gui.as_ref(),
+                                        &raster_frame,
+                                        world_frame.as_ref(),
+                                        frame,
+                                    );
                                 });
                             }
                         });
@@ -987,12 +1014,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor.replace(position);
+                let raster_hover = self.compute_raster_hover();
+                let raster_changed = self.raster_hover != raster_hover;
+                self.raster_hover = raster_hover;
                 if self.play_mode {
                     return;
                 }
-                let hover_changed = self.window_control_under_cursor()
-                    != previous
-                        .and_then(|previous| self.window_control_at([previous.x, previous.y]));
+                let hover_changed = raster_changed
+                    || self.window_control_under_cursor()
+                        != previous
+                            .and_then(|previous| self.window_control_at([previous.x, previous.y]));
                 if hover_changed {
                     self.request_redraw();
                 }
@@ -1061,6 +1092,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
+                self.raster_hover = RasterHover::default();
                 if let Some(gui) = &mut self.gui {
                     gui.clear_pointer();
                 }
@@ -1401,25 +1433,14 @@ impl App {
         true
     }
 
-    /// 按当前编辑模式、选中实体与相机重新生成覆盖层；内容未变时不重复发送。
+    /// 按当前编辑模式与选中实体重新生成覆盖层；内容未变时不重复发送。
     fn refresh_guides(&mut self) {
         let scene = self.scene.read().unwrap().clone();
         let viewport = self
             .gui
             .as_ref()
             .map_or([0, 0, 1, 1], GuiLayer::viewport_physical);
-        let view = {
-            let view = self.view.read().unwrap();
-            let camera = &view.camera;
-            let aspect = viewport[2] as f32 / viewport[3] as f32;
-            GuideView {
-                position: camera.position(),
-                direction: camera.direction(),
-                pixels_per_world: camera.pixels_per_world(),
-                view_projection: camera.view_projection(aspect),
-                viewport: [viewport[2] as f32, viewport[3] as f32],
-            }
-        };
+        let view = self.guide_view(viewport);
         let segments =
             self.selection
                 .displayed_guides(&scene, self.play_mode, self.edit_mode, view);
@@ -1428,6 +1449,120 @@ impl App {
         }
         self.sent_guides = Some(segments.clone());
         self.send_world_command(WorldCommand::SetGuides { segments });
+    }
+
+    /// 用物理像素视口构建当前的视图参数。
+    fn guide_view(&self, viewport: [u32; 4]) -> GuideView {
+        let view = self.view.read().unwrap();
+        let camera = &view.camera;
+        let aspect = viewport[2] as f32 / viewport[3].max(1) as f32;
+        GuideView {
+            position: camera.position(),
+            direction: camera.direction(),
+            pixels_per_world: camera.pixels_per_world(),
+            view_projection: camera.view_projection(aspect),
+            viewport: [viewport[2] as f32, viewport[3] as f32],
+        }
+    }
+
+    /// 选中实体的世界变换；没有选中实体或实体已消失时为 `None`。
+    fn selected_transform(&self) -> Option<glam::Mat4> {
+        let id = self.selection.selected()?;
+        let scene = self.scene.read().unwrap();
+        scene.node(id).map(|node| node.world_transform)
+    }
+
+    /// 指针当前悬停的把手轴，使用最近发布的世界帧。
+    fn compute_raster_hover(&self) -> RasterHover {
+        let latest = self.latest_frame.read().unwrap();
+        self.raster_hover_for(latest.as_ref())
+    }
+
+    /// 指针在世界帧上的悬停把手轴；Play 模式、指针不在视口内或没有可用世界帧时为 `None`。
+    fn raster_hover_for(&self, world_frame: Option<&LatestFrame>) -> RasterHover {
+        let (Some(gui), Some(cursor)) = (self.gui.as_ref(), self.cursor) else {
+            return RasterHover::default();
+        };
+        if self.play_mode {
+            return RasterHover::default();
+        }
+        let viewport = gui.viewport_physical();
+        let Some((view, _)) = world_frame.and_then(|frame| frame_guide_view(frame, viewport))
+        else {
+            return RasterHover::default();
+        };
+        let cursor = [cursor.x as f32, cursor.y as f32];
+        let in_viewport = cursor[0] >= viewport[0] as f32
+            && cursor[1] >= viewport[1] as f32
+            && cursor[0] < (viewport[0] + viewport[2]) as f32
+            && cursor[1] < (viewport[1] + viewport[3]) as f32;
+        let hit_radius = 8.0 * gui.scale_factor() as f32;
+        let local = [
+            cursor[0] - viewport[0] as f32,
+            cursor[1] - viewport[1] as f32,
+        ];
+        let gizmo = if in_viewport {
+            self.selected_transform().and_then(|transform| {
+                let gizmo = gizmo::gizmo(self.edit_mode, transform, &view)?;
+                gizmo::hovered(&gizmo, local, &view, hit_radius)
+            })
+        } else {
+            None
+        };
+        let axis_rect = gui.world_axis_physical();
+        let axis_in_region = cursor[0] >= axis_rect[0] as f32
+            && cursor[1] >= axis_rect[1] as f32
+            && cursor[0] < (axis_rect[0] + axis_rect[2]) as f32
+            && cursor[1] < (axis_rect[1] + axis_rect[3]) as f32;
+        let axis = if axis_in_region {
+            let axis_origin = world_axis::origin(&view, viewport, axis_rect);
+            world_axis::hovered(&view, axis_origin, local, hit_radius)
+        } else {
+            None
+        };
+        RasterHover { gizmo, axis }
+    }
+
+    /// 构建与世界帧同步的光栅层内容：世界把手与右上角三向轴。
+    fn raster_frame(&self, world_frame: Option<&LatestFrame>, hover: RasterHover) -> RasterFrame {
+        let mut raster = RasterFrame::default();
+        let Some(gui) = self.gui.as_ref() else {
+            return raster;
+        };
+        if self.play_mode {
+            return raster;
+        }
+        let viewport = gui.viewport_physical();
+        let Some((guide, camera_view)) =
+            world_frame.and_then(|frame| frame_guide_view(frame, viewport))
+        else {
+            return raster;
+        };
+        if let Some(transform) = self.selected_transform()
+            && let Some(gizmo) = gizmo::gizmo(self.edit_mode, transform, &guide)
+        {
+            let mut primitives = Vec::new();
+            gizmo::append_shapes(&gizmo, hover.gizmo, &mut primitives);
+            raster.world = Some(RasterPass {
+                view_projection: guide.view_projection,
+                view: camera_view,
+                viewport,
+                scissor: viewport,
+                primitives,
+            });
+        }
+        let axis_rect = gui.world_axis_physical();
+        let axis_origin = world_axis::origin(&guide, viewport, axis_rect);
+        let mut primitives = Vec::new();
+        world_axis::append_shapes(axis_origin, hover.axis, &mut primitives);
+        raster.axis = Some(RasterPass {
+            view_projection: guide.view_projection,
+            view: camera_view,
+            viewport,
+            scissor: axis_rect,
+            primitives,
+        });
+        raster
     }
 
     fn world_input_context(&self, pointer_delta: Option<[f32; 2]>) -> WinitInputContext {
@@ -2319,6 +2454,34 @@ fn stored_window_geometry(position: Option<[i32; 2]>, size: [u32; 2]) -> Option<
     })
 }
 
+/// 用已发布世界帧的相机快照构建视图；帧分辨率与当前视口不一致时返回 `None`。
+///
+/// 光栅层必须与路径追踪画面使用同一份相机，否则相机移动时光栅实体相对世界画面滑动。
+fn frame_guide_view(frame: &LatestFrame, viewport: [u32; 4]) -> Option<(GuideView, glam::Mat4)> {
+    let camera = frame.camera.as_ref()?;
+    camera_guide_view(camera, [frame.width, frame.height], viewport)
+}
+
+fn camera_guide_view(
+    camera: &FrameCamera,
+    frame_size: [u32; 2],
+    viewport: [u32; 4],
+) -> Option<(GuideView, glam::Mat4)> {
+    if frame_size[0] != viewport[2] || frame_size[1] != viewport[3] {
+        return None;
+    }
+    Some((
+        GuideView {
+            position: camera.position,
+            direction: camera.direction,
+            pixels_per_world: camera.pixels_per_world,
+            view_projection: camera.view_projection,
+            viewport: [viewport[2] as f32, viewport[3] as f32],
+        },
+        camera.view,
+    ))
+}
+
 /// 一帧 GUI 需要的世界与编辑状态；实体树的行借用场景快照中的名称。
 struct GuiFrame<'a> {
     camera: &'a Camera,
@@ -2346,9 +2509,6 @@ fn draw_gui(gui: &mut GuiLayer, frame: GuiFrame<'_>) {
             pressed: mode.pressed_window_control,
         });
         gui.draw_entity_tree(&entity_rows);
-    });
-    profile_scope!("gui.orientation_axis", {
-        gui.draw_orientation_axis(camera);
     });
     profile_scope!("gui.play_button", {
         gui.draw_play_button();
@@ -2528,7 +2688,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_selects_outline_grid_or_gizmo_segments() {
+    fn edit_mode_selects_outline_or_grid_segments() {
         let (world_commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut app = test_app(None);
         app.world_commands = Some(world_commands);
@@ -2572,9 +2732,28 @@ mod tests {
         app.refresh_guides();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(WorldCommand::SetGuides { segments })
-                if segments.iter().any(|segment| segment.always_on_top)
+            Ok(WorldCommand::SetGuides { segments }) if segments.len() == 4
         ));
+    }
+
+    #[test]
+    fn raster_camera_comes_from_the_published_world_frame() {
+        let camera = FrameCamera {
+            view_projection: glam::Mat4::from_scale(glam::Vec3::splat(2.0)),
+            view: glam::Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0)),
+            position: glam::Vec3::new(4.0, 5.0, 6.0),
+            direction: glam::Vec3::NEG_Z,
+            pixels_per_world: 42.0,
+        };
+        let (view, view_matrix) =
+            camera_guide_view(&camera, [800, 600], [0, 0, 800, 600]).expect("尺寸一致");
+        assert_eq!(view.view_projection, camera.view_projection);
+        assert_eq!(view.viewport, [800.0, 600.0]);
+        assert_eq!(view.position, camera.position);
+        assert_eq!(view.direction, camera.direction);
+        assert_eq!(view.pixels_per_world, camera.pixels_per_world);
+        assert_eq!(view_matrix, camera.view);
+        assert!(camera_guide_view(&camera, [800, 600], [0, 0, 1024, 600]).is_none());
     }
 
     #[test]
@@ -2618,6 +2797,7 @@ mod tests {
             selection: Selection::default(),
             edit_mode: EditMode::default(),
             sent_guides: None,
+            raster_hover: RasterHover::default(),
             world_commands: Some(world_commands),
             runtime: Builder::new_current_thread()
                 .enable_all()
