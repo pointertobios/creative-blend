@@ -550,6 +550,8 @@ pub(crate) struct WorldTaskSetup {
     pub remembered_balance: Option<GpuBalanceState>,
     /// 本次标定完成后写回分工，由业务层持久化。
     pub balance_result: Arc<Mutex<Option<GpuBalanceState>>>,
+    /// 色调映射的目标峰值，相对 SDR 白；每帧交给路径追踪逐样本映射。
+    pub tone_map_peak: f32,
 }
 
 /// 在 tokio runtime 上启动世界主循环，返回其任务句柄。
@@ -583,6 +585,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         initial_commands,
         remembered_balance,
         balance_result,
+        tone_map_peak,
     } = setup;
     let mut world = World::default();
     let mut play = PlayMovement::default();
@@ -600,6 +603,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             device,
             queue,
             compute,
+            ..
         } = gpu;
         let mut gpu_workers = vec![(info.name.clone(), device, queue, true)];
         for ComputeGpu {
@@ -630,7 +634,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         let trace_settings = profile_scope!("world.settings_read", { *settings.read().unwrap() });
         let present_interval = *present_interval.read().unwrap();
         let frame = profile_scope!("world.build_frame", {
-            build_trace_frame(&mut world, &view, &scene, trace_settings)
+            build_trace_frame(&mut world, &view, &scene, trace_settings, tone_map_peak)
         });
         let join = frame.map(|frame| {
             let tracer = tracer.clone();
@@ -785,6 +789,7 @@ fn build_trace_frame(
     view: &SharedView,
     scene: &SharedScene,
     settings: PathTracingSettings,
+    tone_map_peak: f32,
 ) -> Option<TraceFrame> {
     let (width, height, view_projection, camera_position, camera_forward, pixels_per_world) = {
         let view = profile_scope!("world.view_read", { view.read().unwrap() });
@@ -822,6 +827,7 @@ fn build_trace_frame(
         bvh: geometry.bvh.clone(),
         light,
         settings,
+        tone_map_peak,
         guides,
     })
 }
@@ -1175,7 +1181,7 @@ mod tests {
                 segments: vec![segment],
             },
         );
-        let frame = build_trace_frame(&mut world, &view, &scene, settings).unwrap();
+        let frame = build_trace_frame(&mut world, &view, &scene, settings, 1.0).unwrap();
         assert_eq!(frame.guides.as_ref(), [segment]);
         assert_eq!(frame.world_revision, revision);
         assert_eq!(
@@ -1192,7 +1198,7 @@ mod tests {
                 segments: Vec::new(),
             },
         );
-        let frame = build_trace_frame(&mut world, &view, &scene, settings).unwrap();
+        let frame = build_trace_frame(&mut world, &view, &scene, settings, 1.0).unwrap();
         assert!(frame.guides.is_empty());
     }
 
@@ -1212,7 +1218,7 @@ mod tests {
             )
             .unwrap();
 
-        build_trace_frame(&mut world, &view, &scene, settings).unwrap();
+        build_trace_frame(&mut world, &view, &scene, settings, 1.0).unwrap();
 
         let snapshot = scene.read().unwrap().clone();
         assert_eq!(snapshot.revision, world.revision);

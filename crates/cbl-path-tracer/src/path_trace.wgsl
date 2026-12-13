@@ -8,6 +8,7 @@ struct Camera {
     /// `x` 反射次数、`y` 每像素采样数、`z` 相机是否移动、
     /// `w` 本帧是否运行了几何阶段（其中心命中可被 `trace` 复用）。
     path_settings: vec4<u32>,
+    /// `x` 历史累积的样本上限、`y` 与 `z` 是交叉淡入的起点与跨度，`w` 是色调映射的峰值。
     path_parameters: vec4<f32>,
     /// `x` 本次调度的起始像素行，`y` 本次调度的行数；`z` 本设备负责的起始像素行，`w` 行数。
     /// 几何阶段按整段调度，`trace` 按块调度。
@@ -117,10 +118,12 @@ struct ReflectionSample {
 @group(0) @binding(11) var<storage, read> texture_pixels: array<u32>;
 /// 逐 texel 的 `(factor, norm)` 对，按 texel 索引交错排列，因此直接按 `vec2` 读取。
 @group(0) @binding(12) var<storage, read> texture_weights: array<vec2<f32>>;
-/// 每像素上一帧锚点的几何法线 `xyz` 与材质索引 `w`，用于重投影历史校验。
+/// 每像素上一帧锚点的几何法线 `xyz` 与材质索引 `w`，用于重投影历史校验；
+/// 天空像素的 `xyz` 是主射线方向，`w` 是 [`SKY_MATERIAL`]。
 @group(0) @binding(13) var<storage, read> previous_guides: array<vec4<f32>>;
-/// 每像素历史锚点的几何法线 `xyz` 与材质索引 `w`：上一帧由 `trace` 写入，
-/// 本帧先由 `geometry` 写入中心命中供 `trace` 复用，再被 `trace` 覆盖为最终锚点。
+/// 每像素历史锚点的几何法线 `xyz` 与材质索引 `w`，天空像素改存主射线方向：
+/// 上一帧由 `trace` 写入，本帧先由 `geometry` 写入中心命中供 `trace` 复用，
+/// 再被 `trace` 覆盖为最终锚点。
 @group(0) @binding(14) var<storage, read_write> next_guides: array<vec4<f32>>;
 /// 无条件等权累积的精确结果：`rgb` 为运行均值，`w` 为已累积样本数。仅相机静止时累积。
 @group(0) @binding(15) var<storage, read_write> exact_accumulation: array<vec4<f32>>;
@@ -130,10 +133,6 @@ struct ReflectionSample {
 
 const PI = 3.141592653589793;
 const TAU = 6.283185307179586;
-/// 单条路径辐射的上限，取显示的线性白点：`present` 把存储值直接交给 sRGB 表面，
-/// 超过 1 的部分本来就被裁掉。太阳圆盘的辐射亮度比被照亮的表面高四个数量级，
-/// 逐样本截断之后再累加，累加值才与覆盖率成正比。
-const MAX_SAMPLE_RADIANCE = 1.0;
 const LEAF_MARKER = 4294967295u;
 /// 二叉遍历栈容量。树深上限是该常量本身（`world/bvh.rs` 的 `MAX_DEPTH`，48），
 /// 内节点最深在第 47 层；每条路径最多挂 47 个待访问兄弟，再计入当前访问的节点与刚压入的
@@ -143,6 +142,10 @@ const FAR_DISTANCE = 1.0e30;
 /// 重投影历史校验的法线点积阈值：低于它（夹角过大或背面）视为不同表面。
 /// 取较小正值以容忍曲面相邻三角形的法线差，同时拒绝背面与背景锚点。
 const HISTORY_NORMAL_THRESHOLD = 0.1;
+/// 天空历史在材质槽里的标记：这类像素的 `next_guides.xyz` 改存主射线方向。
+const SKY_MATERIAL: f32 = -1.0;
+/// 天空历史的方向点积阈值：低于它说明重投影落到了不同的天空区域。
+const SKY_HISTORY_THRESHOLD: f32 = 0.9999;
 
 const NORMAL_VERTEX_SMOOTH = 1u;
 const NORMAL_MAP = 3u;
@@ -924,6 +927,53 @@ fn trace_reflections(
     return radiance;
 }
 
+/// AgX 的基色压缩与还原矩阵（sRGB/Rec.709 基色）。
+///
+/// 压缩后的色域让高光在压暗时按人眼的方式去饱和，而不是变成同样的白。
+const AGX_INSET: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(0.856627153315983, 0.137318972929847, 0.11189821299995),
+    vec3<f32>(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+    vec3<f32>(0.0482516061458583, 0.101439036467562, 0.811302368396859),
+);
+const AGX_OUTSET: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+    vec3<f32>(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+    vec3<f32>(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405),
+);
+/// AgX 曲线覆盖的曝光范围（log2）：约 1.8e-4 到 16.3。
+const AGX_MIN_EV: f32 = -12.47393;
+const AGX_MAX_EV: f32 = 4.026069;
+
+/// Blender AgX 基色对比曲线的多项式拟合。
+fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232;
+}
+
+/// AgX 色调映射：把 `[0, ∞)` 的线性辐射压进 `[0, peak]`。
+///
+/// 逐样本应用后再累加，部分覆盖的边缘因此按覆盖率线性过渡：每个命中太阳的样本先压成
+/// 显示值，边缘像素再对这些显示值求平均。若先平均辐射再压缩，超出曲线饱和点的光源会让
+/// 很小的覆盖率就接近纯白，边缘退化成「有没有样本命中」的硬边。
+fn tonemap(linear: vec3<f32>, peak: f32) -> vec3<f32> {
+    var value = AGX_INSET * max(linear / peak, vec3<f32>(0.0));
+    value = max(value, vec3<f32>(1.0e-10));
+    value = clamp(
+        (log2(value) - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    value = agx_contrast(value);
+    value = AGX_OUTSET * value;
+    // 还原矩阵的输出是 sRGB 编码的显示值，转会线性显示空间后再缩放回目标峰值。
+    value = pow(max(value, vec3<f32>(0.0)), vec3<f32>(2.2));
+    return min(value, vec3<f32>(1.0)) * peak;
+}
+
 /// 追踪每个像素的中心主射线，把命中距离写入 `next_positions.x`（未命中为 -1），
 /// 并把未翻转的几何法线与材质写入 `next_guides`，供 `trace` 直接复用为历史锚点。
 /// 仅在场景重建或相机移动时调度。
@@ -1032,9 +1082,9 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 camera.path_settings.x,
             );
         }
-        // 不截断的话，只要一个样本落在太阳盘内（或镜面、高光反射到太阳），该像素就会直接
-        // 过载成纯白，太阳盘边缘与被反射出的太阳都退化成「有没有样本命中」的分立轮廓。
-        sample_radiance += min(radiance, vec3<f32>(MAX_SAMPLE_RADIANCE));
+        // 逐样本色调映射后再累加：太阳这类远超曲线饱和点的光源不会因为 1% 覆盖率就接近
+        // 纯白，边缘保持按覆盖率的线性过渡。代价是累加值已经是显示域，曝光/曲线改动需要重来。
+        sample_radiance += tonemap(radiance, camera.path_parameters.w);
     }
 
     // 中心主射线的命中作为历史锚点：几何阶段跑过时直接复用它的结果（同一射线、同一场景），
@@ -1069,7 +1119,8 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 
     // 统一为“带长度上限的样本计数累积”：无论相机是否移动，历史计数都由 history cap 封顶，
-    // 旧样本按几何级数衰减。静止时取同像素历史，移动时取重投影且校验通过的历史。
+    // 旧样本按几何级数衰减。静止时取同像素历史，移动时取重投影且校验通过的历史；
+    // 天空按方向重投影，没有几何锚点也能累积。
     var history_color = vec3<f32>(0.0);
     var history_count = 0.0;
     if frame > 0u {
@@ -1098,6 +1149,28 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         }
                     }
                 }
+            } else {
+                // 天空没有几何锚点，按主射线方向重投影：平移不改变方向，旋转时方向跟着转，
+                // 因此历史像素由上一帧的视投影决定，而不是当前位置。
+                let clip = camera.previous_view_projection * vec4<f32>(center_direction, 0.0);
+                if clip.w > 0.0 {
+                    let uv =
+                        vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+                    if all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
+                        let history_pixel = vec2<u32>(uv * vec2<f32>(f32(width), f32(height)));
+                        let history_index = history_pixel.y * width + history_pixel.x;
+                        let history_guide = previous_guides[history_index];
+                        let same_sky = history_guide.w == SKY_MATERIAL
+                            && history_pixel.y >= camera.row_bounds.z
+                            && history_pixel.y < camera.row_bounds.z + camera.row_bounds.w
+                            && dot(history_guide.xyz, center_direction) >= SKY_HISTORY_THRESHOLD;
+                        if same_sky {
+                            history_count =
+                                min(previous_positions[history_index].w, camera.path_parameters.x);
+                            history_color = previous_pixels[history_index].rgb;
+                        }
+                    }
+                }
             }
         } else {
             // 相机静止：屏幕像素固定，直接复用同像素历史；同样受 cap 限制使旧样本衰减。
@@ -1112,9 +1185,11 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
         select(vec3<f32>(0.0), anchor_position, anchor_valid),
         total_samples,
     );
-    next_guides[pixel_index] = vec4<f32>(
-        select(vec3<f32>(0.0), anchor_normal, anchor_valid),
-        select(0.0, anchor_material, anchor_valid),
+    // 天空像素没有几何锚点，改存主射线方向，下一帧按方向重投影。
+    next_guides[pixel_index] = select(
+        vec4<f32>(center_direction, SKY_MATERIAL),
+        vec4<f32>(anchor_normal, anchor_material),
+        anchor_valid,
     );
 
     // 无条件等权累积：相机静止时保留全部样本，方差随样本数降到 0 而真正收敛；

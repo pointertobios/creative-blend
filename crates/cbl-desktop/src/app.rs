@@ -519,6 +519,7 @@ impl ApplicationHandler<UserEvent> for App {
         let initial_commands = profile_scope!("app.initial_commands", {
             initial_world_commands().to_vec()
         });
+        let tone_map_peak = gpu.tone_map_peak;
         let world_task = profile_scope!("app.spawn_world_task", {
             spawn_world_task(
                 &handle,
@@ -532,6 +533,7 @@ impl ApplicationHandler<UserEvent> for App {
                     initial_commands,
                     remembered_balance: self.gui_state.gpu_balance.clone(),
                     balance_result: self.gpu_balance_result.clone(),
+                    tone_map_peak,
                 },
                 world_command_receiver,
             )

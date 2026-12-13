@@ -1,4 +1,7 @@
 //! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
+//!
+//! 路径追踪、覆盖层与界面都画到一张线性 HDR 场景缓冲，最后由输出管线编码成表面色彩空间
+//! 要求的信号：HDR10（PQ）、scRGB 或 SDR，按硬件能力选择。
 
 mod overlay;
 
@@ -8,14 +11,18 @@ use std::sync::{Arc, RwLock};
 
 use tokio::runtime::Handle;
 use wgpu::{
-    Backend, Backends, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingType, BlendState,
-    Buffer, BufferBindingType, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
-    CompositeAlphaMode, CurrentSurfaceTexture, Device, DeviceDescriptor, Features, FragmentState,
-    Instance, LoadOp, Operations, PipelineCompilationOptions, PipelineLayoutDescriptor,
-    PowerPreference, PresentMode, PrimitiveState, Queue, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, Surface, SurfaceConfiguration,
-    SurfaceTexture, VertexState, util::DeviceExt,
+    Backend, Backends, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingResource,
+    BindingType, BlendState, Buffer, BufferBindingType, Color, ColorTargetState, ColorWrites,
+    CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Device, DeviceDescriptor,
+    DisplayHdrInfo, Extent3d, Features, FragmentState, Instance, LoadOp, Operations,
+    PipelineCompilationOptions, PipelineLayoutDescriptor, PowerPreference, PresentMode,
+    PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
+    ShaderStages, StoreOp, Surface, SurfaceCapabilities, SurfaceColorSpace, SurfaceColorSpaces,
+    SurfaceConfiguration, SurfaceTexture, Texture, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureFormatFeatureFlags, TextureFormatFeatures, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
+    util::DeviceExt,
 };
 use winit::window::Window;
 
@@ -34,7 +41,7 @@ pub(crate) enum UserEvent {
 }
 
 /// 呈现阶段的 GPU 测量区间，名称即 Tracy 中的 GPU zone 名。
-const GPU_REGIONS: &[&str] = &["gpu.present", "gpu.overlay", "gpu.gui"];
+const GPU_REGIONS: &[&str] = &["gpu.present", "gpu.overlay", "gpu.gui", "gpu.output"];
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -92,6 +99,8 @@ pub(crate) struct PresentedGpu {
     pub queue: Arc<Queue>,
     /// 其余 GPU 的计算设备；后台线程创建完成后一次性发来。
     pub compute: std::sync::mpsc::Receiver<Vec<ComputeGpu>>,
+    /// 色调映射的目标峰值，相对 SDR 白；路径追踪按它逐样本映射。
+    pub tone_map_peak: f32,
 }
 
 /// 一块参与采样的非呈现 GPU 及其计算设备。
@@ -162,6 +171,12 @@ pub struct Presenter {
     pipeline: RenderPipeline,
     backdrop_pipeline: RenderPipeline,
     bind_group_layout: BindGroupLayout,
+    /// 线性 HDR 场景缓冲的格式，随适配器能力确定。
+    scene_format: TextureFormat,
+    /// 所有内容先画到这张线性 HDR 缓冲，再由输出管线编码成表面色彩空间的信号。
+    scene: SceneTarget,
+    output_layout: BindGroupLayout,
+    output_pipeline: RenderPipeline,
     screen_buffer: Buffer,
     gui_renderer: GuiRenderer,
     overlay_renderer: OverlayRenderer,
@@ -243,18 +258,18 @@ impl Presenter {
         let presenting_info = adapter.get_info();
         let backend = presenting_info.backend;
 
+        let scene_format =
+            scene_buffer_format(adapter.get_texture_format_features(TextureFormat::Rgba16Float));
         let config = profile_scope!("renderer.init.surface_config", {
             let caps = surface.get_capabilities(&adapter);
-            let format = caps
-                .formats
-                .iter()
-                .find(|format| format.has_srgb_suffix())
-                .copied()
-                .unwrap_or(caps.formats[0]);
+            let (format, color_space) =
+                presentation_target(&caps, scene_format == TextureFormat::Rgba16Float)
+                    .expect("窗口表面不支持任何纹理格式");
             let mut config = surface
                 .get_default_config(&adapter, size.width.max(1), size.height.max(1))
                 .expect("窗口表面不支持任何纹理格式");
             config.format = format;
+            config.color_space = color_space;
             // 调整区要透出桌面与窗口阴影，表面必须使用能保留 alpha 的合成方式。
             config.alpha_mode = if caps
                 .alpha_modes
@@ -274,6 +289,13 @@ impl Presenter {
             surface.configure(&device, &config);
             config
         });
+        let display = surface.display_hdr_info(&adapter);
+        let peak = tone_map_peak(config.color_space, &display);
+        log::info!(
+            "surface: {:?} / {:?}, tone map peak: {peak}, display HDR: {display:?}",
+            config.format,
+            config.color_space,
+        );
 
         let (bind_group_layout, pipeline) = profile_scope!("renderer.init.present_pipeline", {
             let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -328,7 +350,7 @@ impl Presenter {
                     entry_point: Some("fs_main"),
                     compilation_options: PipelineCompilationOptions::default(),
                     targets: &[Some(ColorTargetState {
-                        format: config.format,
+                        format: scene_format,
                         blend: Some(BlendState::REPLACE),
                         write_mask: ColorWrites::ALL,
                     })],
@@ -361,7 +383,7 @@ impl Presenter {
                     entry_point: Some("fs_main"),
                     compilation_options: PipelineCompilationOptions::default(),
                     targets: &[Some(ColorTargetState {
-                        format: config.format,
+                        format: scene_format,
                         blend: Some(BlendState::REPLACE),
                         write_mask: ColorWrites::ALL,
                     })],
@@ -378,10 +400,73 @@ impl Presenter {
             })
         });
         let gui_renderer = profile_scope!("renderer.init.gui", {
-            GuiRenderer::new(&device, config.format, config.width, config.height)
+            GuiRenderer::new(&device, scene_format, config.width, config.height)
         });
         let overlay_renderer = profile_scope!("renderer.init.overlay", {
-            OverlayRenderer::new(&device, config.format)
+            OverlayRenderer::new(&device, scene_format)
+        });
+        let output_layout = profile_scope!("renderer.init.output_layout", {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("surface output"),
+                entries: &[BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: false },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            })
+        });
+        let scene = profile_scope!("renderer.init.scene", {
+            SceneTarget::new(
+                &device,
+                &output_layout,
+                scene_format,
+                config.width,
+                config.height,
+            )
+        });
+        let output_pipeline = profile_scope!("renderer.init.output_pipeline", {
+            let shader = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("surface output"),
+                source: ShaderSource::Wgsl(include_str!("renderer/output.wgsl").into()),
+            });
+            let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("surface output"),
+                bind_group_layouts: &[Some(&output_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("surface output"),
+                layout: Some(&pipeline_layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some(output_entry_point(config.color_space)),
+                    compilation_options: PipelineCompilationOptions {
+                        constants: &[("SDR_WHITE_NITS", f64::from(SDR_WHITE_NITS))],
+                        ..Default::default()
+                    },
+                    targets: &[Some(ColorTargetState {
+                        format: config.format,
+                        blend: Some(BlendState::REPLACE),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         });
         let gpu_profiler = GpuProfiler::disabled();
         let profiler_pending = {
@@ -410,6 +495,10 @@ impl Presenter {
                 pipeline,
                 backdrop_pipeline,
                 bind_group_layout,
+                scene_format,
+                scene,
+                output_layout,
+                output_pipeline,
                 screen_buffer,
                 gui_renderer,
                 overlay_renderer,
@@ -424,6 +513,7 @@ impl Presenter {
                 device,
                 queue,
                 compute,
+                tone_map_peak: peak,
             },
         )
     }
@@ -441,6 +531,13 @@ impl Presenter {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
+            self.scene = SceneTarget::new(
+                &self.device,
+                &self.output_layout,
+                self.scene_format,
+                width,
+                height,
+            );
             self.gui_renderer.resize(&self.device, width, height);
             self.set_viewport(Viewport::from_size(width, height));
             self.content = Viewport::from_size(width, height);
@@ -492,7 +589,7 @@ impl Presenter {
             self.gpu_profiler = profiler;
             self.profiler_pending = None;
         }
-        let view = profile_scope!("renderer.create_view", {
+        let surface_view = profile_scope!("renderer.create_view", {
             frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
@@ -532,7 +629,7 @@ impl Presenter {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("content backdrop and latest path tracing result"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.scene.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
@@ -586,7 +683,7 @@ impl Presenter {
                     &self.device,
                     &self.queue,
                     &mut encoder,
-                    &view,
+                    &self.scene.view,
                     OverlayFrame {
                         guides,
                         display: &frame.pixels,
@@ -602,10 +699,33 @@ impl Presenter {
             self.gpu_profiler.begin_region(&mut encoder, 2);
             profile_scope!("renderer.gui_pass", {
                 self.gui_renderer
-                    .draw(&self.device, &mut encoder, &view, gui_vertices);
+                    .draw(&self.device, &mut encoder, &self.scene.view, gui_vertices);
             });
             self.gpu_profiler.end_region(&mut encoder, 2);
         }
+        self.gpu_profiler.begin_region(&mut encoder, 3);
+        profile_scope!("renderer.output_pass", {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("surface output"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &surface_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.output_pipeline);
+            pass.set_bind_group(0, &self.scene.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        });
+        self.gpu_profiler.end_region(&mut encoder, 3);
         profile_scope!("renderer.gpu_queries", {
             self.gpu_profiler.finish(&mut encoder);
         });
@@ -650,6 +770,142 @@ impl Presenter {
             .push((frame.pixels.clone(), bind_group.clone()));
         bind_group
     }
+}
+
+/// 呈现前的线性 HDR 画面缓冲。
+///
+/// 路径追踪、覆盖层与界面都画到这张缓冲上，混合发生在保留完整范围的线性空间；最后由输出
+/// 管线一次性编码成表面色彩空间要求的信号，各管线不再各自做色彩空间转换。
+struct SceneTarget {
+    _texture: Texture,
+    view: TextureView,
+    bind_group: BindGroup,
+}
+
+impl SceneTarget {
+    fn new(
+        device: &Device,
+        layout: &BindGroupLayout,
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("linear HDR scene"),
+            size: Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("linear HDR scene"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&view),
+            }],
+        });
+        Self {
+            _texture: texture,
+            view,
+            bind_group,
+        }
+    }
+}
+
+/// 场景缓冲的格式：优先保留完整动态范围的 16 位浮点，不能作为混合目标时退回 8 位。
+fn scene_buffer_format(rgba16f: TextureFormatFeatures) -> TextureFormat {
+    let usages = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    if rgba16f.allowed_usages.contains(usages)
+        && rgba16f.flags.contains(TextureFormatFeatureFlags::BLENDABLE)
+    {
+        TextureFormat::Rgba16Float
+    } else {
+        TextureFormat::Rgba8Unorm
+    }
+}
+
+/// 表面呈现用的纹理格式与色彩空间，按画面质量从高到低选择。
+///
+/// 首选 HDR10：`Rgb10a2Unorm` + `Bt2100Pq`，10 位、BT.2020 色域、PQ 绝对亮度。其次 scRGB：
+/// `Rgba16Float` + `ExtendedSrgbLinear`，sRGB 基色的线性扩展范围。都不支持时退回 sRGB 格式的
+/// SDR 输出。`hdr_range` 为 `false`（场景缓冲存不下超过 `1.0` 的值）时 HDR 色彩空间没有意义，
+/// 直接走 SDR。表面与适配器不兼容（没有任何可用格式）时返回 `None`。
+fn presentation_target(
+    caps: &SurfaceCapabilities,
+    hdr_range: bool,
+) -> Option<(TextureFormat, SurfaceColorSpace)> {
+    if hdr_range && let Some(format) = pq_format(caps) {
+        return Some((format, SurfaceColorSpace::Bt2100Pq));
+    }
+    if hdr_range
+        && caps
+            .color_spaces(TextureFormat::Rgba16Float)
+            .contains(SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+    {
+        return Some((
+            TextureFormat::Rgba16Float,
+            SurfaceColorSpace::ExtendedSrgbLinear,
+        ));
+    }
+    caps.formats
+        .iter()
+        .find(|format| format.has_srgb_suffix())
+        .or_else(|| caps.formats.first())
+        .map(|&format| (format, SurfaceColorSpace::Auto))
+}
+
+/// 能承载 PQ 的表面格式：10 位整型是标准载体，优先选它，其余按驱动报告的顺序。
+fn pq_format(caps: &SurfaceCapabilities) -> Option<TextureFormat> {
+    let pq = SurfaceColorSpaces::BT2100_PQ;
+    if caps.color_spaces(TextureFormat::Rgb10a2Unorm).contains(pq) {
+        return Some(TextureFormat::Rgb10a2Unorm);
+    }
+    caps.format_capabilities
+        .iter()
+        .find(|format| format.color_spaces.contains(pq))
+        .map(|format| format.format)
+}
+
+/// 输出着色器里把线性场景缓冲编码成目标色彩空间的入口。
+fn output_entry_point(color_space: SurfaceColorSpace) -> &'static str {
+    match color_space {
+        SurfaceColorSpace::Bt2100Pq => "fs_pq",
+        _ => "fs_linear",
+    }
+}
+
+/// BT.2408 的图形参考白亮度，nits；线性辐射 `1.0` 按它换算成绝对亮度。
+const SDR_WHITE_NITS: f32 = 203.0;
+
+/// 拿不到显示余量时，HDR 输出按 4 倍 SDR 白的目标峰值做色调映射。
+const DEFAULT_HDR_PEAK: f32 = 4.0;
+/// 色调映射峰值的上限，避免异常余量把画面压得过暗。
+const MAX_TONE_MAP_PEAK: f32 = 16.0;
+
+/// 色调映射的目标峰值，相对 SDR 白。
+///
+/// 优先用系统报告的显示余量；拿不到时 SDR 输出按 `1.0`，HDR 输出按 [`DEFAULT_HDR_PEAK`]，
+/// 否则 HDR 信号只能压到 SDR 白。峰值在初始化时确定，之后不随系统 HDR 开关变化。
+fn tone_map_peak(color_space: SurfaceColorSpace, display: &DisplayHdrInfo) -> f32 {
+    let fallback = if color_space.is_hdr() {
+        DEFAULT_HDR_PEAK
+    } else {
+        1.0
+    };
+    display
+        .tone_map_headroom()
+        .unwrap_or(fallback)
+        .clamp(1.0, MAX_TONE_MAP_PEAK)
 }
 
 fn screen_uniform(viewport: &Viewport) -> ScreenUniform {
@@ -829,8 +1085,15 @@ fn create_worker_device(adapter: &wgpu::Adapter, handle: &Handle) -> Option<(Dev
 
 #[cfg(test)]
 mod tests {
-    use super::{Viewport, backend_rank, screen_uniform, validate_wgsl};
-    use wgpu::Backend;
+    use super::{
+        Viewport, backend_rank, presentation_target, scene_buffer_format, screen_uniform,
+        tone_map_peak, validate_wgsl,
+    };
+    use wgpu::{
+        Backend, CompositeAlphaMode, DisplayHdrInfo, DisplayHeadroom, PresentMode,
+        SurfaceCapabilities, SurfaceColorSpace, SurfaceColorSpaces, SurfaceFormatCapabilities,
+        TextureFormat, TextureFormatFeatureFlags, TextureFormatFeatures, TextureUsages,
+    };
 
     #[test]
     fn path_tracing_presentation_shader_is_valid() {
@@ -840,6 +1103,11 @@ mod tests {
     #[test]
     fn backdrop_shader_is_valid() {
         validate_wgsl(include_str!("renderer/backdrop.wgsl"));
+    }
+
+    #[test]
+    fn output_shader_is_valid() {
+        validate_wgsl(include_str!("renderer/output.wgsl"));
     }
 
     #[test]
@@ -855,9 +1123,125 @@ mod tests {
     }
 
     #[test]
+    fn tone_map_peak_prefers_display_headroom() {
+        let display = DisplayHdrInfo {
+            headroom: Some(DisplayHeadroom {
+                current: Some(2.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(tone_map_peak(SurfaceColorSpace::Bt2100Pq, &display), 2.5);
+        assert_eq!(
+            tone_map_peak(SurfaceColorSpace::Bt2100Pq, &DisplayHdrInfo::default()),
+            4.0
+        );
+        assert_eq!(
+            tone_map_peak(SurfaceColorSpace::Srgb, &DisplayHdrInfo::default()),
+            1.0
+        );
+    }
+
+    #[test]
     fn backend_rank_prefers_compute_capable_backends() {
         assert!(backend_rank(Backend::Vulkan) > backend_rank(Backend::Dx12));
         assert!(backend_rank(Backend::Dx12) > backend_rank(Backend::Metal));
         assert!(backend_rank(Backend::Metal) > backend_rank(Backend::Gl));
+    }
+
+    fn capabilities(entries: &[(TextureFormat, SurfaceColorSpaces)]) -> SurfaceCapabilities {
+        SurfaceCapabilities {
+            formats: entries.iter().map(|(format, _)| *format).collect(),
+            format_capabilities: entries
+                .iter()
+                .map(|&(format, color_spaces)| SurfaceFormatCapabilities {
+                    format,
+                    color_spaces,
+                })
+                .collect(),
+            present_modes: vec![PresentMode::Fifo],
+            alpha_modes: vec![CompositeAlphaMode::Opaque],
+            usages: TextureUsages::RENDER_ATTACHMENT,
+        }
+    }
+
+    #[test]
+    fn presentation_target_prefers_hdr10() {
+        let caps = capabilities(&[
+            (
+                TextureFormat::Rgba16Float,
+                SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            ),
+            (
+                TextureFormat::Rgb10a2Unorm,
+                SurfaceColorSpaces::SRGB | SurfaceColorSpaces::BT2100_PQ,
+            ),
+        ]);
+
+        assert_eq!(
+            presentation_target(&caps, true),
+            Some((TextureFormat::Rgb10a2Unorm, SurfaceColorSpace::Bt2100Pq))
+        );
+    }
+
+    #[test]
+    fn presentation_target_uses_scrgb_without_pq() {
+        let caps = capabilities(&[
+            (
+                TextureFormat::Rgba16Float,
+                SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            ),
+            (TextureFormat::Bgra8UnormSrgb, SurfaceColorSpaces::SRGB),
+        ]);
+
+        assert_eq!(
+            presentation_target(&caps, true),
+            Some((
+                TextureFormat::Rgba16Float,
+                SurfaceColorSpace::ExtendedSrgbLinear
+            ))
+        );
+    }
+
+    #[test]
+    fn presentation_target_falls_back_to_srgb_surface() {
+        let caps = capabilities(&[
+            (TextureFormat::Bgra8Unorm, SurfaceColorSpaces::SRGB),
+            (TextureFormat::Bgra8UnormSrgb, SurfaceColorSpaces::SRGB),
+        ]);
+
+        assert_eq!(
+            presentation_target(&caps, true),
+            Some((TextureFormat::Bgra8UnormSrgb, SurfaceColorSpace::Auto))
+        );
+        assert_eq!(presentation_target(&capabilities(&[]), true), None);
+    }
+
+    #[test]
+    fn presentation_target_stays_sdr_without_hdr_scene_range() {
+        let caps = capabilities(&[(
+            TextureFormat::Rgb10a2Unorm,
+            SurfaceColorSpaces::SRGB | SurfaceColorSpaces::BT2100_PQ,
+        )]);
+
+        assert_eq!(
+            presentation_target(&caps, false),
+            Some((TextureFormat::Rgb10a2Unorm, SurfaceColorSpace::Auto))
+        );
+    }
+
+    #[test]
+    fn scene_buffer_keeps_hdr_range_only_when_blendable() {
+        let supported = TextureFormatFeatures {
+            allowed_usages: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            flags: TextureFormatFeatureFlags::BLENDABLE,
+        };
+        assert_eq!(scene_buffer_format(supported), TextureFormat::Rgba16Float);
+
+        let unblendable = TextureFormatFeatures {
+            allowed_usages: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            flags: TextureFormatFeatureFlags::empty(),
+        };
+        assert_eq!(scene_buffer_format(unblendable), TextureFormat::Rgba8Unorm);
     }
 }

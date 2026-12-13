@@ -114,6 +114,7 @@ struct TraceInput {
     history_cap: u32,
     converge_blend_start: u32,
     converge_blend_span: u32,
+    tone_map_peak: f32,
 }
 
 impl TraceInput {
@@ -154,6 +155,8 @@ pub struct TraceFrame {
     pub bvh: Arc<Sbvh>,
     pub light: SunLight,
     pub settings: PathTracingSettings,
+    /// 色调映射的目标峰值，相对 SDR 白；每个样本先映射再累加。
+    pub tone_map_peak: f32,
     /// 本帧要叠加的空间引导线；空切片表示不画覆盖层。不参与光学模拟与历史累积。
     pub guides: Arc<[GuideSegment]>,
 }
@@ -181,6 +184,7 @@ struct TraceKey {
     history_cap: u32,
     converge_blend_start: u32,
     converge_blend_span: u32,
+    tone_map_peak: f32,
 }
 
 /// 已发布的一帧：呈现缓冲与同帧的引导线快照。
@@ -469,6 +473,7 @@ struct CameraUniform {
     forward: [f32; 4],
     viewport_frame: [u32; 4],
     path_settings: [u32; 4],
+    /// `x` 历史累积的样本上限、`y` 与 `z` 是交叉淡入的起点与跨度，`w` 是色调映射的峰值。
     path_parameters: [f32; 4],
     /// `x`/`y` 本次调度的起始行与行数，`z`/`w` 本设备负责的起始行与行数。
     row_bounds: [u32; 4],
@@ -612,6 +617,7 @@ impl PathTracer {
             history_cap,
             converge_blend_start,
             converge_blend_span,
+            tone_map_peak: frame.tone_map_peak,
         };
         self.current_scene = SceneSignature {
             view_projection: key.view_projection.to_cols_array_2d(),
@@ -644,6 +650,7 @@ impl PathTracer {
                 history_cap,
                 converge_blend_start,
                 converge_blend_span,
+                tone_map_peak: frame.tone_map_peak,
             };
             // 场景结构变化会让正在分块的帧失效：它的绑定组指向即将被替换的缓冲。
             let scene_changed = self
@@ -1405,7 +1412,7 @@ impl GpuWorker {
                 input.history_cap as f32,
                 input.converge_blend_start as f32,
                 input.converge_blend_span as f32,
-                0.0,
+                input.tone_map_peak,
             ],
             row_bounds: [chunk.rows.start, count, worker_rows.start, worker_count],
         };
@@ -1829,7 +1836,7 @@ fn create_trace_buffers(
                 input.history_cap as f32,
                 input.converge_blend_start as f32,
                 input.converge_blend_span as f32,
-                0.0,
+                input.tone_map_peak,
             ],
             row_bounds: [0, input.height, 0, input.height],
         }),
