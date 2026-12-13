@@ -14,7 +14,7 @@ use cbl_path_tracer::{
     REFLECTION_MODE_SPECULAR, Sbvh, SceneTextures, SunLight, TraceFrame, TraceMaterial, TraceStep,
     TraceTriangle, gaussian_normalization,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
@@ -200,6 +200,88 @@ impl World {
             }
         }
         Ok(id)
+    }
+
+    /// 实体父级累积到世界空间的变换；根实体的父变换为单位矩阵。
+    ///
+    /// 实体不存在时返回 `None`。
+    fn parent_world_transform(&self, target: EntityId) -> Option<Mat4> {
+        let mut pending = Vec::new();
+        let mut root = self.first_root;
+        while let Some(id) = root {
+            pending.push((id, Mat4::IDENTITY));
+            root = self.entities[id.index()].next_sibling;
+        }
+        while let Some((id, parent_transform)) = pending.pop() {
+            if id == target {
+                return Some(parent_transform);
+            }
+            let world_transform = parent_transform * self.entities[id.index()].transform.matrix();
+            let mut child = self.entities[id.index()].first_child;
+            while let Some(child_id) = child {
+                pending.push((child_id, world_transform));
+                child = self.entities[child_id.index()].next_sibling;
+            }
+        }
+        None
+    }
+
+    /// 沿世界空间方向平移实体；位移会换算到父实体的本地空间。
+    fn translate_entity(&mut self, id: EntityId, delta: Vec3) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
+        let Some(parent) = self.parent_world_transform(id) else {
+            return false;
+        };
+        let local_delta = parent.inverse().transform_vector3(delta);
+        if !local_delta.is_finite() {
+            return false;
+        }
+        let Some(entity) = self.entities.get_mut(id.index()) else {
+            return false;
+        };
+        entity.transform.translation =
+            (Vec3::from_array(entity.transform.translation) + local_delta).to_array();
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// 绕经过实体原点的世界空间轴旋转实体，保留本地缩放与平移。
+    fn rotate_entity(&mut self, id: EntityId, axis: Vec3, angle: f32) -> bool {
+        let axis = axis.normalize_or_zero();
+        if axis == Vec3::ZERO || !angle.is_finite() {
+            return false;
+        }
+        let Some(parent) = self.parent_world_transform(id) else {
+            return false;
+        };
+        let (_, parent_rotation, _) = parent.to_scale_rotation_translation();
+        let local_axis = parent_rotation.inverse() * axis;
+        let Some(entity) = self.entities.get_mut(id.index()) else {
+            return false;
+        };
+        let delta = Quat::from_axis_angle(local_axis.normalize_or_zero(), angle);
+        entity.transform.rotation = (delta * Quat::from_array(entity.transform.rotation))
+            .normalize()
+            .to_array();
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// 沿实体本地轴按 `factor` 缩放；缩放比例的绝对值被限制在固定范围内。
+    fn scale_entity(&mut self, id: EntityId, axis: usize, factor: f32) -> bool {
+        if axis >= 3 || !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let Some(entity) = self.entities.get_mut(id.index()) else {
+            return false;
+        };
+        let scale = &mut entity.transform.scale[axis];
+        let magnitude = (scale.abs() * factor).clamp(MIN_ENTITY_SCALE, MAX_ENTITY_SCALE);
+        *scale = magnitude.copysign(*scale);
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     /// 按先序把实体树展开成节点列表，子实体排在父实体之后。
@@ -479,6 +561,23 @@ pub(crate) enum WorldCommand {
     RotateCamera {
         delta: [f32; 2],
     },
+    /// 沿世界空间方向平移实体；`delta` 是世界空间的位移。
+    TranslateEntity {
+        id: EntityId,
+        delta: Vec3,
+    },
+    /// 绕经过实体原点的世界空间轴旋转实体；`angle` 单位为弧度，方向按右手定则。
+    RotateEntity {
+        id: EntityId,
+        axis: Vec3,
+        angle: f32,
+    },
+    /// 沿实体本地轴缩放；`factor` 与当前该轴缩放比例相乘。
+    ScaleEntity {
+        id: EntityId,
+        axis: usize,
+        factor: f32,
+    },
     PanCamera {
         delta: [f32; 2],
         viewport_height: f32,
@@ -523,6 +622,10 @@ impl Default for ViewState {
 }
 
 pub(crate) type SharedView = Arc<RwLock<ViewState>>;
+
+/// 实体缩放比例的绝对值上下限，避免把手或几何退化到不可拾取。
+const MIN_ENTITY_SCALE: f32 = 1.0e-3;
+const MAX_ENTITY_SCALE: f32 = 1.0e6;
 
 /// 单个世界 tick 的最大时长，避免长时间停顿后相机一次走完剩余路程。
 const MAX_WORLD_TICK: Duration = Duration::from_millis(50);
@@ -712,6 +815,9 @@ fn apply_command(
     let _command_scope = match &command {
         WorldCommand::CreateEntity { .. } => profile_span!("cmd.CreateEntity"),
         WorldCommand::RotateCamera { .. } => profile_span!("cmd.RotateCamera"),
+        WorldCommand::TranslateEntity { .. } => profile_span!("cmd.TranslateEntity"),
+        WorldCommand::RotateEntity { .. } => profile_span!("cmd.RotateEntity"),
+        WorldCommand::ScaleEntity { .. } => profile_span!("cmd.ScaleEntity"),
         WorldCommand::PanCamera { .. } => profile_span!("cmd.PanCamera"),
         WorldCommand::MoveCameraForward { .. } => profile_span!("cmd.MoveCameraForward"),
         WorldCommand::AdjustVerticalFov { .. } => profile_span!("cmd.AdjustVerticalFov"),
@@ -738,6 +844,15 @@ fn apply_command(
         }
         WorldCommand::RotateCamera { delta: [dx, dy] } => {
             view.write().unwrap().camera.rotate(dx, dy);
+        }
+        WorldCommand::TranslateEntity { id, delta } => {
+            world.translate_entity(id, delta);
+        }
+        WorldCommand::RotateEntity { id, axis, angle } => {
+            world.rotate_entity(id, axis, angle);
+        }
+        WorldCommand::ScaleEntity { id, axis, factor } => {
+            world.scale_entity(id, axis, factor);
         }
         WorldCommand::PanCamera {
             delta: [dx, dy],
@@ -1163,6 +1278,160 @@ mod tests {
         assert_eq!(
             world.entities[EntityId::from_index(0).index()].first_child,
             Some(EntityId::from_index(1))
+        );
+    }
+
+    #[test]
+    fn translate_entity_applies_world_space_deltas_through_the_parent_rotation() {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        let parent = world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    rotation: glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array(),
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        let child = world
+            .add_entity(
+                Some(parent),
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    translation: [1.0, 0.0, 0.0],
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        let before = world.scene_nodes()[1]
+            .world_transform
+            .transform_point3(glam::Vec3::ZERO);
+        assert!((before - glam::Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+        let revision = world.revision;
+
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::TranslateEntity {
+                id: child,
+                delta: glam::Vec3::X,
+            },
+        );
+
+        let after = world.scene_nodes()[1]
+            .world_transform
+            .transform_point3(glam::Vec3::ZERO);
+        assert!((after - (before + glam::Vec3::X)).length() < 1e-5);
+        assert_eq!(world.revision, revision + 1);
+    }
+
+    #[test]
+    fn rotate_entity_rotates_around_a_world_axis() {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        let parent_rotation = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let parent = world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform {
+                    rotation: parent_rotation.to_array(),
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        let child = world
+            .add_entity(
+                Some(parent),
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform::default(),
+            )
+            .unwrap();
+
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::RotateEntity {
+                id: child,
+                axis: glam::Vec3::X,
+                angle: std::f32::consts::FRAC_PI_2,
+            },
+        );
+
+        let (_, world_rotation, translation) = world.scene_nodes()[1]
+            .world_transform
+            .to_scale_rotation_translation();
+        let expected = glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * parent_rotation;
+        assert!((world_rotation * glam::Vec3::Y - expected * glam::Vec3::Y).length() < 1e-5);
+        assert!(translation.length() < 1e-5);
+    }
+
+    #[test]
+    fn scale_entity_multiplies_local_axis_scale_and_ignores_invalid_factors() {
+        let mut world = World::default();
+        let view = shared_view();
+        let mut play = PlayMovement::default();
+        let mut play_mode = false;
+        let id = world
+            .add_entity(
+                None,
+                Model::Mesh(MeshModel::unit_cube()),
+                Transform::default(),
+            )
+            .unwrap();
+
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::ScaleEntity {
+                id,
+                axis: 0,
+                factor: 2.0,
+            },
+        );
+        assert_eq!(world.entities[id.index()].transform.scale, [2.0, 1.0, 1.0]);
+
+        let revision = world.revision;
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::ScaleEntity {
+                id,
+                axis: 0,
+                factor: 0.0,
+            },
+        );
+        assert_eq!(world.entities[id.index()].transform.scale, [2.0, 1.0, 1.0]);
+        assert_eq!(world.revision, revision, "无效倍率不改变世界");
+
+        apply_command(
+            &mut world,
+            &view,
+            &mut play,
+            &mut play_mode,
+            WorldCommand::ScaleEntity {
+                id,
+                axis: 0,
+                factor: 1.0e-9,
+            },
+        );
+        assert_eq!(
+            world.entities[id.index()].transform.scale[0],
+            MIN_ENTITY_SCALE
         );
     }
 

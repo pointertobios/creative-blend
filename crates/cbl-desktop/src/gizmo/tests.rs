@@ -223,3 +223,78 @@ fn shapes_are_finite_before_the_view_is_configured() {
             .all(|value| value.is_finite())
     }));
 }
+
+#[test]
+fn dragging_a_position_handle_translates_along_its_axis() {
+    let view = view(5.0);
+    let gizmo = gizmo(EditMode::Position, Mat4::IDENTITY, &view).unwrap();
+    let start = view
+        .project(gizmo.origin + gizmo.axes[0] * (gizmo.size * 0.6))
+        .unwrap();
+    let mut drag = GizmoDrag::start(&gizmo, 0, &view, start).expect("指针落在轴线上");
+
+    let moved = [start[0] + 20.0, start[1]];
+    let Some(GizmoDelta::Translate { delta }) = drag.update(&view, moved) else {
+        panic!("沿轴拖动应产生平移");
+    };
+    assert!(delta.x > 0.0);
+    assert!(delta.y.abs() < 1e-6 && delta.z.abs() < 1e-6);
+}
+
+#[test]
+fn rotating_a_ring_reports_the_swept_angle() {
+    let view = view(5.0);
+    let gizmo = gizmo(EditMode::Rotation, Mat4::IDENTITY, &view).unwrap();
+    let radius = gizmo.size * 0.85 * (1.0 + RING_INNER_RATIO) * 0.5;
+    let point = |angle: f32| {
+        gizmo.origin + (gizmo.axes[0] * angle.cos() + gizmo.axes[1] * angle.sin()) * radius
+    };
+    let start = view.project(point(0.0)).unwrap();
+    let mut drag = GizmoDrag::start(&gizmo, 2, &view, start).expect("指针落在圆环上");
+
+    let moved = view.project(point(std::f32::consts::FRAC_PI_4)).unwrap();
+    let Some(GizmoDelta::Rotate { axis, angle }) = drag.update(&view, moved) else {
+        panic!("绕环拖动应产生旋转");
+    };
+    assert!((axis - gizmo.axes[2]).length() < 1e-5);
+    assert!((angle - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+}
+
+#[test]
+fn dragging_a_scale_handle_scales_by_the_axis_parameter_ratio() {
+    let view = view(5.0);
+    let gizmo = gizmo(EditMode::Scale, Mat4::IDENTITY, &view).unwrap();
+    let half = gizmo.size * 0.055;
+    let start = view
+        .project(gizmo.origin + gizmo.axes[0] * (gizmo.lengths[0] - half))
+        .unwrap();
+    let mut drag = GizmoDrag::start(&gizmo, 0, &view, start).expect("指针落在缩放头上");
+
+    let moved = [start[0] + 20.0, start[1]];
+    let Some(GizmoDelta::Scale { axis, factor }) = drag.update(&view, moved) else {
+        panic!("沿轴拖动应产生缩放");
+    };
+    assert_eq!(axis, 0);
+    assert!(factor > 1.0);
+}
+
+#[test]
+fn drag_start_rejects_modes_without_handles() {
+    for mode in [EditMode::Normal, EditMode::Vertex] {
+        let view = view(5.0);
+        let transform = Mat4::IDENTITY;
+        assert!(gizmo(mode, transform, &view).is_none());
+    }
+}
+
+#[test]
+fn rays_require_a_valid_viewport_and_projection() {
+    let valid = view(5.0);
+    let (origin, direction) = valid.ray([400.0, 400.0]).expect("视口中心有射线");
+    assert!((origin - valid.position).length() < 1e-6);
+    assert!((direction - Vec3::NEG_Z).length() < 1e-5);
+
+    let mut invalid = valid;
+    invalid.viewport = [0.0, 0.0];
+    assert!(invalid.ray([0.0, 0.0]).is_none());
+}

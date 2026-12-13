@@ -1,10 +1,11 @@
-//! 编辑器三维把手：把选中实体的本地坐标轴换算成光栅层需要的实体，并提供屏幕空间命中判定。
+//! 编辑器三维把手：把选中实体的本地坐标轴换算成光栅层需要的实体，提供屏幕空间命中判定，
+//! 并把指针拖动换算成世界空间的平移、旋转与缩放增量。
 //!
 //! 把手尺寸按屏幕像素换算，离开摄像机越远世界尺寸越大，从而在画面上保持近似恒定大小。
 //! 位移是球心加三根圆柱与圆锥头，缩放是球心加三根圆柱与立方体头，旋转是三个圆环带。
 //! 把手不进入路径追踪，也不参与隐藏线消除，始终完整画在画面最上层。
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::{
     edit_mode::EditMode,
@@ -81,6 +82,25 @@ impl GuideView {
     pub(crate) fn world_per_pixel(&self, depth: f32) -> f32 {
         depth.max(0.1) / self.pixels_per_world.max(1.0)
     }
+
+    /// 视口物理像素坐标发出的世界射线，返回起点与单位方向。
+    ///
+    /// 视口尺寸无效或投影矩阵不可逆时返回 `None`。
+    pub(crate) fn ray(&self, pixel: [f32; 2]) -> Option<(Vec3, Vec3)> {
+        if self.viewport[0] <= 0.0 || self.viewport[1] <= 0.0 {
+            return None;
+        }
+        let ndc = Vec2::new(
+            pixel[0] / self.viewport[0] * 2.0 - 1.0,
+            1.0 - pixel[1] / self.viewport[1] * 2.0,
+        );
+        let far = self.view_projection.inverse() * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
+        if far.w <= 0.0 || !far.is_finite() {
+            return None;
+        }
+        let direction = (far.truncate() / far.w - self.position).normalize_or_zero();
+        (direction != Vec3::ZERO).then_some((self.position, direction))
+    }
 }
 
 /// 一个模式的把手在世界中的位置、朝向与轴长。
@@ -118,6 +138,157 @@ pub(crate) fn gizmo(mode: EditMode, transform: Mat4, view: &GuideView) -> Option
         lengths,
         size,
     })
+}
+
+/// 拖动一次把手产生的世界操作。
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GizmoDelta {
+    Translate { delta: Vec3 },
+    Rotate { axis: Vec3, angle: f32 },
+    Scale { axis: usize, factor: f32 },
+}
+
+/// 一次把手拖动的起点状态；每次更新返回相对上次指针位置的增量。
+///
+/// 平移与缩放沿按下时的世界轴解算参数，旋转在与该轴垂直的平面内解算角度，
+/// 因此拖拽途中把手自身移动或转动不会改变已经开始的解算基准。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GizmoDrag {
+    mode: EditMode,
+    axis: usize,
+    origin: Vec3,
+    axis_dir: Vec3,
+    basis: [Vec3; 2],
+    /// 平移/缩放为上一次的轴向参数，旋转为上一次的绕轴角度。
+    last: f32,
+}
+
+/// 缩放拖动时单次事件允许的倍率范围，避免指针掠过原点时产生巨大跳变。
+const SCALE_FACTOR_MIN: f32 = 0.01;
+const SCALE_FACTOR_MAX: f32 = 100.0;
+
+impl GizmoDrag {
+    /// 在 `axis` 把手上开始拖动；指针无法在该把手的解算区域定位时返回 `None`。
+    pub(crate) fn start(
+        gizmo: &Gizmo,
+        axis: usize,
+        view: &GuideView,
+        cursor: [f32; 2],
+    ) -> Option<Self> {
+        let axis_dir = *gizmo.axes.get(axis)?;
+        let basis = ring_basis(gizmo, axis);
+        let last = match gizmo.mode {
+            EditMode::Position => axis_parameter(view, cursor, gizmo.origin, axis_dir)?,
+            EditMode::Scale => {
+                let parameter = axis_parameter(view, cursor, gizmo.origin, axis_dir)?;
+                if parameter <= 0.0 {
+                    return None;
+                }
+                parameter
+            }
+            EditMode::Rotation => ring_angle(view, cursor, gizmo.origin, axis_dir, basis)?,
+            EditMode::Normal | EditMode::Vertex => return None,
+        };
+        Some(Self {
+            mode: gizmo.mode,
+            axis,
+            origin: gizmo.origin,
+            axis_dir,
+            basis,
+            last,
+        })
+    }
+
+    pub(crate) fn axis(&self) -> usize {
+        self.axis
+    }
+
+    /// 把指针的新位置换算成相对上次的增量；解算失败时保持原状态。
+    pub(crate) fn update(&mut self, view: &GuideView, cursor: [f32; 2]) -> Option<GizmoDelta> {
+        match self.mode {
+            EditMode::Position => {
+                let parameter = axis_parameter(view, cursor, self.origin, self.axis_dir)?;
+                let delta = self.axis_dir * (parameter - self.last);
+                self.last = parameter;
+                Some(GizmoDelta::Translate { delta })
+            }
+            EditMode::Scale => {
+                let parameter = axis_parameter(view, cursor, self.origin, self.axis_dir)?;
+                if parameter <= 0.0 {
+                    return None;
+                }
+                let factor = (parameter / self.last).clamp(SCALE_FACTOR_MIN, SCALE_FACTOR_MAX);
+                self.last = parameter;
+                Some(GizmoDelta::Scale {
+                    axis: self.axis,
+                    factor,
+                })
+            }
+            EditMode::Rotation => {
+                let angle = ring_angle(view, cursor, self.origin, self.axis_dir, self.basis)?;
+                let delta = wrap_angle(angle - self.last);
+                self.last = angle;
+                Some(GizmoDelta::Rotate {
+                    axis: self.axis_dir,
+                    angle: delta,
+                })
+            }
+            EditMode::Normal | EditMode::Vertex => None,
+        }
+    }
+}
+
+/// 指针在轴 `origin + axis * t` 上的最近点参数。
+fn axis_parameter(view: &GuideView, cursor: [f32; 2], origin: Vec3, axis: Vec3) -> Option<f32> {
+    let (ray_origin, ray_direction) = view.ray(cursor)?;
+    let offset = ray_origin - origin;
+    let alignment = ray_direction.dot(axis);
+    let denominator = 1.0 - alignment * alignment;
+    if denominator <= 1.0e-4 {
+        return None;
+    }
+    let parameter = (axis.dot(offset) - alignment * ray_direction.dot(offset)) / denominator;
+    parameter.is_finite().then_some(parameter)
+}
+
+/// 指针射线与圆环平面交点到原点的偏移在圆环基内的极角。
+fn ring_angle(
+    view: &GuideView,
+    cursor: [f32; 2],
+    origin: Vec3,
+    axis: Vec3,
+    basis: [Vec3; 2],
+) -> Option<f32> {
+    let hit = ray_plane(view, cursor, origin, axis)?;
+    let offset = hit - origin;
+    let [u, v] = basis;
+    Some(offset.dot(v).atan2(offset.dot(u)))
+}
+
+fn ray_plane(view: &GuideView, cursor: [f32; 2], origin: Vec3, normal: Vec3) -> Option<Vec3> {
+    let (ray_origin, ray_direction) = view.ray(cursor)?;
+    let denominator = ray_direction.dot(normal);
+    if denominator.abs() <= 1.0e-4 {
+        return None;
+    }
+    let distance = (origin - ray_origin).dot(normal) / denominator;
+    if !distance.is_finite() || distance <= 0.0 {
+        return None;
+    }
+    Some(ray_origin + ray_direction * distance)
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// 圆环所在平面内的右手方向基，使极角增加对应绕 `axis` 的正向旋转。
+fn ring_basis(gizmo: &Gizmo, index: usize) -> [Vec3; 2] {
+    match index {
+        0 => [gizmo.axes[1], gizmo.axes[2]],
+        1 => [gizmo.axes[2], gizmo.axes[0]],
+        _ => [gizmo.axes[0], gizmo.axes[1]],
+    }
 }
 
 /// 指针（视口物理像素坐标）命中的把手轴序号；`hit_radius` 是物理像素容差。
@@ -381,11 +552,7 @@ fn rotation_z_to(direction: Vec3) -> Mat4 {
 
 fn ring_distance(gizmo: &Gizmo, index: usize, cursor: [f32; 2], view: &GuideView) -> f32 {
     let radius = gizmo.size * 0.85 * (1.0 + RING_INNER_RATIO) * 0.5;
-    let (u, v) = match index {
-        0 => (gizmo.axes[1], gizmo.axes[2]),
-        1 => (gizmo.axes[2], gizmo.axes[0]),
-        _ => (gizmo.axes[0], gizmo.axes[1]),
-    };
+    let [u, v] = ring_basis(gizmo, index);
     let point = |angle: f32| gizmo.origin + (u * angle.cos() + v * angle.sin()) * radius;
     let mut best = f32::INFINITY;
     let mut previous = view.project(point(0.0));

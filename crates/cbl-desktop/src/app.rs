@@ -11,7 +11,8 @@
 //! - Play 模式禁用整个 GUI：界面继续绘制但统一降低不透明度，且不接收指针与键盘输入；Esc 退出。
 //! - 世界画在视口中：顶部是菜单栏与工具栏，底部是状态栏，左右是可通过手柄拖拽调整宽度的侧栏。
 //! - 工具栏中间的编辑模式复选组切换叠加层：普通显示轮廓，顶点显示完整网格线，
-//!   位置/旋转/缩放在选中实体上显示三维把手；把手由独立的光栅层绘制，暂不响应编辑交互。
+//!   位置/旋转/缩放在选中实体上显示三维把手；按住把手轴拖动会把平移、旋转或缩放增量
+//!   作为世界命令发给世界任务，实体几何与场景快照随之更新。
 //! - 世界画面分三层：底层是路径追踪结果，中间是空间引导线，最上层是与路径追踪完全独立的光栅层；
 //!   光栅层承载编辑把手与右侧的三维世界三向轴，使用与当前世界帧相同的相机快照，
 //!   指针移入把手轴或轴体时对应部分提亮。
@@ -157,6 +158,32 @@ enum WindowDragPress {
     },
 }
 
+/// 正在拖动的把手轴与它作用的实体。
+#[derive(Clone, Copy, Debug)]
+struct GizmoDragState {
+    entity: EntityId,
+    drag: gizmo::GizmoDrag,
+}
+
+/// 把手交互：按下后先等待指针位移，位移出现才进入拖动。
+#[derive(Clone, Copy, Debug)]
+enum GizmoInteraction {
+    Pressed {
+        state: GizmoDragState,
+        cursor: [f32; 2],
+    },
+    Dragging(GizmoDragState),
+}
+
+impl GizmoInteraction {
+    fn state(self) -> GizmoDragState {
+        match self {
+            GizmoInteraction::Pressed { state, .. } => state,
+            GizmoInteraction::Dragging(state) => state,
+        }
+    }
+}
+
 /// 一帧 GUI 的显示模式：Play 模式隐藏编辑菜单，最大化时窗口按钮显示还原图标，
 /// 窗口按钮的悬停与按下状态决定其底色。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,6 +238,8 @@ pub struct App {
     sent_guides: Option<Vec<GuideSegment>>,
     /// 光栅层当前悬停的把手轴，用于只在悬停状态变化时重绘。
     raster_hover: RasterHover,
+    /// 正在交互的把手；按下只记录起点，指针位移后才驱动世界实体。
+    gizmo_interaction: Option<GizmoInteraction>,
     world_commands: Option<UnboundedSender<WorldCommand>>,
     /// 整个程序共用的 tokio runtime：世界任务、后台阻塞工作与事件循环派发的任务都在它上面运行。
     runtime: Runtime,
@@ -357,6 +386,7 @@ impl App {
             edit_mode: EditMode::default(),
             sent_guides: None,
             raster_hover: RasterHover::default(),
+            gizmo_interaction: None,
             world_commands: None,
             runtime,
             gpu_prewarm: Some(gpu_prewarm),
@@ -811,6 +841,14 @@ impl ApplicationHandler<UserEvent> for App {
                 let position = self
                     .cursor
                     .map_or([-1.0, -1.0], |position| [position.x, position.y]);
+                if button == MouseButton::Left
+                    && state == ElementState::Released
+                    && self.gizmo_interaction.take().is_some()
+                {
+                    self.raster_hover = self.compute_raster_hover();
+                    self.update_drag_cursor();
+                    self.request_redraw();
+                }
                 if button == MouseButton::Left && !self.play_mode && self.cursor.is_some() {
                     match state {
                         ElementState::Pressed => {
@@ -1007,7 +1045,10 @@ impl ApplicationHandler<UserEvent> for App {
                         self.update_drag_cursor();
                     }
                 }
-                if !self.play_mode && button == MouseButton::Left && state == ElementState::Pressed
+                if !self.play_mode
+                    && button == MouseButton::Left
+                    && state == ElementState::Pressed
+                    && !self.press_gizmo_handle()
                 {
                     self.select_at_cursor();
                 }
@@ -1018,6 +1059,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let raster_changed = self.raster_hover != raster_hover;
                 self.raster_hover = raster_hover;
                 if self.play_mode {
+                    return;
+                }
+                if self.advance_gizmo_interaction([position.x as f32, position.y as f32]) {
                     return;
                 }
                 let hover_changed = raster_changed
@@ -1135,6 +1179,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.world_drag_button = None;
                 self.world_drag_started = false;
+                self.gizmo_interaction = None;
                 self.cancel_sidebar_drag();
                 self.window_press = None;
                 self.window_drag_active = false;
@@ -1263,6 +1308,8 @@ impl App {
             return;
         }
         self.edit_mode = mode;
+        self.gizmo_interaction = None;
+        self.update_drag_cursor();
         self.refresh_guides();
         self.request_redraw();
     }
@@ -1272,6 +1319,7 @@ impl App {
         self.cursor = None;
         self.world_drag_button = None;
         self.world_drag_started = false;
+        self.gizmo_interaction = None;
         self.play_button_pressed = false;
         self.menu_pressed = [false; GuiMenu::ALL.len()];
         self.cancel_sidebar_drag();
@@ -1288,6 +1336,109 @@ impl App {
         self.capture_play_mouse();
         self.refresh_guides();
         self.request_redraw();
+    }
+
+    /// 在指针位置准备拖动当前悬停的把手轴；没有可拖动的把手时返回 `false`。
+    ///
+    /// 按下只记录起点，不产生世界命令也不进入拖动样式；按键保持期间出现指针位移后
+    /// 才由 [`App::advance_gizmo_interaction`] 转为拖动。
+    fn press_gizmo_handle(&mut self) -> bool {
+        let Some(axis) = self.raster_hover.gizmo else {
+            return false;
+        };
+        let Some(entity) = self.selection.selected() else {
+            return false;
+        };
+        let (Some(cursor), Some(gui)) = (self.cursor, self.gui.as_ref()) else {
+            return false;
+        };
+        let viewport = gui.viewport_physical();
+        let local = [
+            cursor.x as f32 - viewport[0] as f32,
+            cursor.y as f32 - viewport[1] as f32,
+        ];
+        let view = self.guide_view(viewport);
+        let Some(transform) = self.selected_transform() else {
+            return false;
+        };
+        let Some(handle) = gizmo::gizmo(self.edit_mode, transform, &view) else {
+            return false;
+        };
+        let Some(drag) = gizmo::GizmoDrag::start(&handle, axis, &view, local) else {
+            return false;
+        };
+        self.gizmo_interaction = Some(GizmoInteraction::Pressed {
+            state: GizmoDragState { entity, drag },
+            cursor: [cursor.x as f32, cursor.y as f32],
+        });
+        true
+    }
+
+    /// 推进把手交互；按下后第一次指针位移才进入拖动并发送世界命令。
+    ///
+    /// 返回 `true` 表示这次指针移动已被把手消费，不再驱动相机或其它指针交互。
+    fn advance_gizmo_interaction(&mut self, cursor: [f32; 2]) -> bool {
+        match self.gizmo_interaction {
+            None => false,
+            Some(GizmoInteraction::Pressed {
+                state,
+                cursor: pressed,
+            }) => {
+                if pressed == cursor {
+                    return false;
+                }
+                self.gizmo_interaction = Some(GizmoInteraction::Dragging(state));
+                self.update_gizmo_drag(cursor);
+                self.update_drag_cursor();
+                self.request_redraw();
+                true
+            }
+            Some(GizmoInteraction::Dragging(_)) => {
+                self.update_gizmo_drag(cursor);
+                self.request_redraw();
+                true
+            }
+        }
+    }
+
+    /// 把指针移动换算成所选实体的变换增量并发给世界任务。
+    fn update_gizmo_drag(&mut self, cursor: [f32; 2]) {
+        let Some(mut state) = self.gizmo_interaction.map(GizmoInteraction::state) else {
+            return;
+        };
+        let Some(gui) = self.gui.as_ref() else {
+            return;
+        };
+        let viewport = gui.viewport_physical();
+        let local = [
+            cursor[0] - viewport[0] as f32,
+            cursor[1] - viewport[1] as f32,
+        ];
+        let view = self.guide_view(viewport);
+        let Some(delta) = state.drag.update(&view, local) else {
+            return;
+        };
+        self.gizmo_interaction = Some(GizmoInteraction::Dragging(state));
+        let command = match delta {
+            gizmo::GizmoDelta::Translate { delta } if delta == glam::Vec3::ZERO => return,
+            gizmo::GizmoDelta::Rotate { angle: 0.0, .. } => return,
+            gizmo::GizmoDelta::Scale { factor: 1.0, .. } => return,
+            gizmo::GizmoDelta::Translate { delta } => WorldCommand::TranslateEntity {
+                id: state.entity,
+                delta,
+            },
+            gizmo::GizmoDelta::Rotate { axis, angle } => WorldCommand::RotateEntity {
+                id: state.entity,
+                axis,
+                angle,
+            },
+            gizmo::GizmoDelta::Scale { axis, factor } => WorldCommand::ScaleEntity {
+                id: state.entity,
+                axis,
+                factor,
+            },
+        };
+        self.send_world_command(command);
     }
 
     /// 用光标射线在世界里拾取实体；点到空处清空选中。目前最多选中一个实体。
@@ -1485,6 +1636,12 @@ impl App {
         };
         if self.play_mode {
             return RasterHover::default();
+        }
+        if let Some(interaction) = &self.gizmo_interaction {
+            return RasterHover {
+                gizmo: Some(interaction.state().drag.axis()),
+                axis: None,
+            };
         }
         let viewport = gui.viewport_physical();
         let Some((view, _)) = world_frame.and_then(|frame| frame_guide_view(frame, viewport))
@@ -1985,6 +2142,9 @@ impl App {
 
     /// 当前指针应显示的光标：拖动窗口或侧栏手柄时显示对应的调整光标。
     fn pointer_icon(&self) -> CursorIcon {
+        if matches!(self.gizmo_interaction, Some(GizmoInteraction::Dragging(_))) {
+            return CursorIcon::Grabbing;
+        }
         if self.sidebar_drag.is_some() {
             return CursorIcon::ColResize;
         }
@@ -2798,6 +2958,7 @@ mod tests {
             edit_mode: EditMode::default(),
             sent_guides: None,
             raster_hover: RasterHover::default(),
+            gizmo_interaction: None,
             world_commands: Some(world_commands),
             runtime: Builder::new_current_thread()
                 .enable_all()
@@ -3242,6 +3403,74 @@ mod tests {
                 })
                 .collect(),
         })
+    }
+
+    #[test]
+    fn dragging_a_hovered_handle_sends_entity_transform_commands() {
+        let mut app = test_app(Some(GuiLayer::new(1280, 800)));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        app.world_commands = Some(sender);
+        let id = EntityId::from_index(0);
+        *app.scene.write().unwrap() = scene_with_nodes(&[("Cube", 0)]);
+        app.selection.click(Some(id));
+        app.edit_mode = EditMode::Position;
+
+        let viewport = app.gui.as_ref().unwrap().viewport_physical();
+        let view = app.guide_view(viewport);
+        let handle = gizmo::gizmo(app.edit_mode, glam::Mat4::IDENTITY, &view).unwrap();
+        let local = view
+            .project(handle.origin + handle.axes[0] * (handle.size * 0.6))
+            .unwrap();
+        let start = [local[0] + viewport[0] as f32, local[1] + viewport[1] as f32];
+        app.cursor = Some(PhysicalPosition::new(start[0] as f64, start[1] as f64));
+        app.raster_hover = RasterHover {
+            gizmo: Some(0),
+            axis: None,
+        };
+
+        assert!(app.press_gizmo_handle());
+        assert!(matches!(
+            app.gizmo_interaction,
+            Some(GizmoInteraction::Pressed { .. })
+        ));
+        assert_eq!(
+            app.pointer_icon(),
+            CursorIcon::Default,
+            "按下本身不进入拖动样式"
+        );
+        assert!(receiver.try_recv().is_err(), "按下本身不发送世界命令");
+
+        assert!(
+            !app.advance_gizmo_interaction(start),
+            "没有位移时保持按下状态"
+        );
+        assert!(matches!(
+            app.gizmo_interaction,
+            Some(GizmoInteraction::Pressed { .. })
+        ));
+
+        assert!(app.advance_gizmo_interaction([start[0] + 24.0, start[1]]));
+        assert_eq!(app.pointer_icon(), CursorIcon::Grabbing);
+        match receiver.try_recv() {
+            Ok(WorldCommand::TranslateEntity { id: got, delta }) => {
+                assert_eq!(got, id);
+                assert!(delta.x > 0.0);
+                assert!(delta.y.abs() < 1e-6 && delta.z.abs() < 1e-6);
+            }
+            other => panic!("expected a translation command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pressing_without_a_hovered_handle_does_not_start_a_gizmo_drag() {
+        let mut app = test_app(Some(GuiLayer::new(1280, 800)));
+        *app.scene.write().unwrap() = scene_with_nodes(&[("Cube", 0)]);
+        app.selection.click(Some(EntityId::from_index(0)));
+        app.edit_mode = EditMode::Position;
+        app.cursor = Some(PhysicalPosition::new(400.0, 400.0));
+
+        assert!(!app.press_gizmo_handle());
+        assert!(app.gizmo_interaction.is_none());
     }
 
     #[test]
