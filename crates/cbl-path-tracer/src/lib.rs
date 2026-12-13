@@ -36,8 +36,8 @@ pub use path_tracer::{
     MIN_SAMPLES, PathTracer, PathTracingSettings, TraceFrame, TraceStep,
 };
 pub use scene::{
-    DirectionalLight, NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
+    NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
     NORMAL_MODE_VERTEX_SMOOTH, REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN,
-    REFLECTION_MODE_MAP, REFLECTION_MODE_SPECULAR, SceneTextures, TraceMaterial, TraceTextureInfo,
-    TraceTriangle, gaussian_normalization,
+    REFLECTION_MODE_MAP, REFLECTION_MODE_SPECULAR, SceneTextures, SunLight, TraceMaterial,
+    TraceTextureInfo, TraceTriangle, gaussian_normalization,
 };

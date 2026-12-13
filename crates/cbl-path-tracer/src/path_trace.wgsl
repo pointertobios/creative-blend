@@ -10,13 +10,18 @@ struct Camera {
     path_settings: vec4<u32>,
     path_parameters: vec4<f32>,
     /// `x` 本次调度的起始像素行，`y` 本次调度的行数；`z` 本设备负责的起始像素行，`w` 行数。
-    /// 几何阶段与边缘遮罩按整段调度，`trace` 按块调度。
+    /// 几何阶段按整段调度，`trace` 按块调度。
     row_bounds: vec4<u32>,
 };
 
 struct Light {
+    /// 太阳圆盘中心方向（单位向量）。
     direction: vec4<f32>,
+    /// 太阳圆盘内的辐射亮度。
     radiance: vec4<f32>,
+    /// `x` 为 `1 - cos(α)`，`y` 为圆盘边缘的弦长 `2 sin(α/2)`，
+    /// `z` 为圆盘立体角 `2π(1 - cos α)`。
+    sun: vec4<f32>,
     /// `x` 是 S-BVH 节点数量，`y` 是三角形数量。
     counts: vec4<u32>,
 };
@@ -47,7 +52,7 @@ struct Material {
     reflectance: vec4<f32>,
     /// 高斯宽度 `x = σθ`、`y = σφ`（弧度，中心为镜面出射方向）。
     gaussian: vec4<f32>,
-    /// 高斯采样权重系数。
+    /// `x` 是高斯采样的权重系数 `Nθ / Kθ`，`y` 是归一化常数 `Nθ · Nφ`。
     weight_scale: vec4<f32>,
 };
 
@@ -79,8 +84,10 @@ struct SurfaceHit {
     reflectance: vec3<f32>,
     /// 显式高斯的宽度 σθ、σφ。
     gaussian: vec4<f32>,
-    /// 显式高斯的采样权重系数。
+    /// 显式高斯的采样权重系数 `Nθ / Kθ`。
     factor: f32,
+    /// 显式高斯的归一化常数 `Nθ · Nφ`。
+    norm: f32,
     /// 参数图各通道宽度：`(σθ0, σφ0, σθ1, σφ1)`。
     map_sigma_a: vec4<f32>,
     /// 参数图各通道宽度：`(σθ2, σφ2, 0, 0)`。
@@ -101,31 +108,32 @@ struct ReflectionSample {
 @group(0) @binding(2) var<storage, read_write> next_pixels: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 @group(0) @binding(4) var<uniform> light: Light;
-/// 每像素的几何边缘强度（0 为平坦，1 为轮廓或折边），供 `present` 的边缘感知滤波使用。
-@group(0) @binding(5) var<storage, read_write> spatial_frequency: array<f32>;
-@group(0) @binding(6) var<storage, read> previous_positions: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> next_positions: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read> nodes: array<Node>;
-@group(0) @binding(9) var<storage, read> references: array<u32>;
-@group(0) @binding(10) var<storage, read> materials: array<Material>;
-@group(0) @binding(11) var<storage, read> texture_infos: array<TextureInfo>;
-@group(0) @binding(12) var<storage, read> texture_pixels: array<u32>;
+@group(0) @binding(5) var<storage, read> previous_positions: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> next_positions: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> nodes: array<Node>;
+@group(0) @binding(8) var<storage, read> references: array<u32>;
+@group(0) @binding(9) var<storage, read> materials: array<Material>;
+@group(0) @binding(10) var<storage, read> texture_infos: array<TextureInfo>;
+@group(0) @binding(11) var<storage, read> texture_pixels: array<u32>;
 /// 逐 texel 的 `(factor, norm)` 对，按 texel 索引交错排列，因此直接按 `vec2` 读取。
-@group(0) @binding(13) var<storage, read> texture_weights: array<vec2<f32>>;
+@group(0) @binding(12) var<storage, read> texture_weights: array<vec2<f32>>;
 /// 每像素上一帧锚点的几何法线 `xyz` 与材质索引 `w`，用于重投影历史校验。
-@group(0) @binding(14) var<storage, read> previous_guides: array<vec4<f32>>;
+@group(0) @binding(13) var<storage, read> previous_guides: array<vec4<f32>>;
 /// 每像素历史锚点的几何法线 `xyz` 与材质索引 `w`：上一帧由 `trace` 写入，
-/// 本帧先由 `geometry` 写入中心命中供 `trace` 复用，再被 `trace` 覆盖为最终锚点；
-/// 随后的 `spatial` 读取覆盖后的几何法线生成边缘遮罩。
-@group(0) @binding(15) var<storage, read_write> next_guides: array<vec4<f32>>;
+/// 本帧先由 `geometry` 写入中心命中供 `trace` 复用，再被 `trace` 覆盖为最终锚点。
+@group(0) @binding(14) var<storage, read_write> next_guides: array<vec4<f32>>;
 /// 无条件等权累积的精确结果：`rgb` 为运行均值，`w` 为已累积样本数。仅相机静止时累积。
-@group(0) @binding(16) var<storage, read_write> exact_accumulation: array<vec4<f32>>;
+@group(0) @binding(15) var<storage, read_write> exact_accumulation: array<vec4<f32>>;
 /// 呈现缓冲：`rgb` 为 EMA 与精确累积交叉淡入后的辐射，`a` 为中心主射线的视深度
 /// （未命中为 -1），供覆盖层做隐藏线消除。`present` 只输出 `rgb`，alpha 固定为 1。
-@group(0) @binding(17) var<storage, read_write> display_pixels: array<vec4<f32>>;
+@group(0) @binding(16) var<storage, read_write> display_pixels: array<vec4<f32>>;
 
 const PI = 3.141592653589793;
-const LIGHT_CUTOFF_COS = 0.7071067811865476;
+const TAU = 6.283185307179586;
+/// 单条路径辐射的上限，取显示的线性白点：`present` 把存储值直接交给 sRGB 表面，
+/// 超过 1 的部分本来就被裁掉。太阳圆盘的辐射亮度比被照亮的表面高四个数量级，
+/// 逐样本截断之后再累加，累加值才与覆盖率成正比。
+const MAX_SAMPLE_RADIANCE = 1.0;
 const LEAF_MARKER = 4294967295u;
 /// 二叉遍历栈容量。树深上限是该常量本身（`world/bvh.rs` 的 `MAX_DEPTH`，48），
 /// 内节点最深在第 47 层；每条路径最多挂 47 个待访问兄弟，再计入当前访问的节点与刚压入的
@@ -444,64 +452,6 @@ fn geometric_normal(triangle: Triangle) -> vec3<f32> {
     return safe_normalize(cross(triangle.edge1.xyz, triangle.edge2.xyz));
 }
 
-/// 一个像素的中心命中：`distance` 是中心射线的命中距离，`normal` 是朝向视点的几何法线。
-struct CenterHit {
-    found: bool,
-    distance: f32,
-    normal: vec3<f32>,
-}
-
-/// 从本帧写好的锚点还原中心命中；`display_pixels` 的 alpha 为 -1 表示中心射线未命中。
-fn center_hit_at(pixel_index: u32) -> CenterHit {
-    if display_pixels[pixel_index].a < 0.0 {
-        return CenterHit(false, 0.0, vec3<f32>(0.0));
-    }
-    let offset = next_positions[pixel_index].xyz - camera.position.xyz;
-    var normal = next_guides[pixel_index].xyz;
-    if dot(normal, offset) > 0.0 {
-        normal = -normal;
-    }
-    return CenterHit(true, length(offset), normal);
-}
-
-/// 读取中心像素与 4 邻的中心命中，生成降噪用的几何边缘遮罩。
-/// 数据来自本帧 `trace` 写入的锚点与视深度，因此每帧都要重新生成。
-fn geometry_spatial_frequency(pixel: vec2<u32>, pixel_index: u32) -> f32 {
-    let width = camera.viewport_frame.x;
-    let center = center_hit_at(pixel_index);
-    let offsets = array<vec2<i32>, 4>(
-        vec2<i32>(-1, 0),
-        vec2<i32>(1, 0),
-        vec2<i32>(0, -1),
-        vec2<i32>(0, 1),
-    );
-    let row_start = i32(camera.row_bounds.z);
-    let minimum_pixel = vec2<i32>(0, row_start);
-    let maximum_pixel = vec2<i32>(
-        i32(camera.viewport_frame.x) - 1,
-        row_start + i32(camera.row_bounds.w) - 1,
-    );
-    var frequency = 0.0;
-    for (var index = 0u; index < 4u; index += 1u) {
-        let neighbor_pixel = vec2<u32>(clamp(
-            vec2<i32>(pixel) + offsets[index],
-            minimum_pixel,
-            maximum_pixel,
-        ));
-        let neighbor = center_hit_at(neighbor_pixel.y * width + neighbor_pixel.x);
-        if center.found != neighbor.found {
-            return 1.0;
-        }
-        if center.found {
-            let normal_difference = 1.0 - clamp(dot(center.normal, neighbor.normal), 0.0, 1.0);
-            let depth_difference = abs(center.distance - neighbor.distance)
-                / max(max(center.distance, neighbor.distance), 1.0);
-            frequency = max(frequency, max(normal_difference, depth_difference * 8.0));
-        }
-    }
-    return clamp(frequency, 0.0, 1.0);
-}
-
 fn is_occluded(origin: vec3<f32>, direction: vec3<f32>) -> bool {
     if light.counts.x == 0u {
         return false;
@@ -650,6 +600,7 @@ fn resolve_surface(hit: Candidate, direction: vec3<f32>) -> SurfaceHit {
         reflectance,
         gaussian,
         factor,
+        material.weight_scale.y,
         map_sigma_a,
         map_sigma_b,
         map_factor,
@@ -816,33 +767,118 @@ fn sample_mapped_reflection(
     return ReflectionSample(direction, select(vec3<f32>(0.0), max(weight, vec3<f32>(0.0)), visible));
 }
 
-/// `light.direction` 已在 CPU 端归一化，这里不再重复归一化。
-fn angular_radiance(direction: vec3<f32>) -> f32 {
-    return smoothstep(LIGHT_CUTOFF_COS, 1.0, dot(direction, light.direction.xyz));
+/// 太阳圆盘是一个以 `light.direction` 为中心、角半径 α 的均匀白色圆盘，圆盘之外是黑天空。
+/// `light.direction` 与 `light.sun` 已在 CPU 端算好，这里不再做三角运算。
+fn is_inside_sun(direction: vec3<f32>) -> bool {
+    // 比较弦长而非点积：角半径很小时 `dot` 在 1 附近的分辨率不足，弦长的相对精度高得多。
+    return length(direction - light.direction.xyz) <= light.sun.y;
 }
 
-fn direct_light(direction: vec3<f32>) -> vec3<f32> {
-    return light.radiance.rgb * angular_radiance(direction);
+/// 无穷远的太阳：方向落在圆盘内就是圆盘的辐射亮度，其余方向是黑天空。
+fn sun_radiance(direction: vec3<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0), light.radiance.rgb, is_inside_sun(direction));
 }
 
-/// 在最后一个表面按反射函数采样一个方向并直接连接光源。
-fn sample_light(
+/// 在圆盘内按立体角均匀取一个方向：`sample.x` 线性缩放余弦，`sample.y` 是方位角。
+fn sun_direction(sample: vec2<f32>) -> vec3<f32> {
+    let center = light.direction.xyz;
+    // 均匀采样的是 `1 - cosθ`；正弦用 `(1-cosθ)(1+cosθ)` 求，避免 `1 - cos²θ` 在极点附近
+    // 相消到 0，那会把整个样本压到极点、丢掉方位。
+    let offset = sample.x * light.sun.x;
+    let cosine = 1.0 - offset;
+    let sine = sqrt(offset * (2.0 - offset));
+    let angle = TAU * sample.y;
+    let basis = arbitrary_basis(center);
+    return normalize(
+        basis[0] * (sine * cos(angle)) + basis[1] * (sine * sin(angle)) + center * cosine,
+    );
+}
+
+/// 材质在给定入射方向上的反射分布值 `f`（逐通道，单位 1/sr）。
+///
+/// 镜面反射是狄拉克分布，没有有限的分布值，由 `sun_contribution` 直接判定镜像方向。
+fn reflection_density(surface: SurfaceHit, incoming: vec3<f32>, incident: vec3<f32>) -> vec3<f32> {
+    if surface.reflection_mode == REFLECTION_DIFFUSE {
+        return surface.reflectance * (1.0 / PI);
+    }
+
+    let mirror = normalize(incoming - 2.0 * dot(incoming, surface.normal) * surface.normal);
+    let frame = mirror_frame(surface, mirror);
+    let local = vec3<f32>(
+        dot(frame[0], incident),
+        dot(frame[1], incident),
+        dot(frame[2], incident),
+    );
+    let theta = acos(clamp(local.z, -1.0, 1.0));
+    let theta_squared = theta * theta;
+    let phi = atan2(local.y, local.x);
+    let wrapped = min(abs(phi), TAU - abs(phi));
+    let phi_squared = wrapped * wrapped;
+
+    if surface.reflection_mode == REFLECTION_MAP {
+        let sigma_theta = vec3<f32>(
+            surface.map_sigma_a.x,
+            surface.map_sigma_a.z,
+            surface.map_sigma_b.x,
+        );
+        let sigma_phi = vec3<f32>(
+            surface.map_sigma_a.y,
+            surface.map_sigma_a.w,
+            surface.map_sigma_b.y,
+        );
+        var density = vec3<f32>(0.0);
+        for (var channel = 0u; channel < 3u; channel += 1u) {
+            density[channel] = surface.map_factor[channel]
+                * gaussian_density(
+                    theta_squared,
+                    phi_squared,
+                    vec2<f32>(sigma_theta[channel], sigma_phi[channel]),
+                )
+                / max(surface.map_norm[channel], 1.0e-12);
+        }
+        return surface.reflectance * density;
+    }
+
+    return surface.reflectance * surface.factor
+        * gaussian_density(
+            theta_squared,
+            phi_squared,
+            vec2<f32>(surface.gaussian.x, surface.gaussian.y),
+        )
+        / max(surface.norm, 1.0e-12);
+}
+
+/// 每个表面收到的太阳辐射：在圆盘内按立体角取一个方向，用材质的反射分布加权，
+/// 即 `∫ f · L · cosθ dω` 的单样本估计。被实体遮挡时该样本不贡献，多次主射线采样会把它
+/// 摊平成阴影边缘。镜面反射只能整体判定：镜像方向落在盘内就收到整块圆盘的光。
+fn sun_contribution(
     surface: SurfaceHit,
     position: vec3<f32>,
     incoming: vec3<f32>,
     sequence: SampleSequence,
     dimension: u32,
 ) -> vec3<f32> {
-    let sample = sample_reflection(surface, incoming, sequence, dimension);
-    let radiance = angular_radiance(sample.direction);
-    if radiance <= 0.0 || is_occluded(position + surface.normal * 0.0001, sample.direction) {
+    let origin = position + surface.normal * 0.0001;
+    if surface.reflection_mode == REFLECTION_SPECULAR {
+        let mirror = normalize(incoming - 2.0 * dot(incoming, surface.normal) * surface.normal);
+        if !is_inside_sun(mirror) || is_occluded(origin, mirror) {
+            return vec3<f32>(0.0);
+        }
+        return light.radiance.rgb * surface.reflectance;
+    }
+
+    let incident = sun_direction(low_discrepancy_sample2d(sequence, dimension));
+    let cosine = dot(surface.normal, incident);
+    if cosine <= 0.0 || is_occluded(origin, incident) {
         return vec3<f32>(0.0);
     }
-    return sample.weight * light.radiance.rgb * radiance;
+    return light.radiance.rgb * light.sun.z * cosine
+        * reflection_density(surface, incoming, incident);
 }
 
-/// 从首个可见表面出发计算一条路径：`reflections` > 1 时先做
-/// `reflections` - 1 次反射，最后一个表面直接连接光源。
+/// 从首个可见表面出发计算一条路径：每个表面都按反射分布对太阳圆盘积分一次（下一个事件
+/// 估计），再按反射分布采样一个方向继续路径。反射后没有命中实体就结束路径：天空只有太阳，
+/// 而该表面的太阳已经在它自己的积分里计过，不再额外累加。
 fn trace_reflections(
     hit: Candidate,
     position: vec3<f32>,
@@ -856,32 +892,36 @@ fn trace_reflections(
     var sample_dimension = 1u;
     var remaining = max(reflections, 1u);
     var throughput = vec3<f32>(1.0);
+    var radiance = vec3<f32>(0.0);
     loop {
         let surface = resolve_surface(current_hit, current_incoming);
+        // 每个表面占两个维度：太阳方向与反射方向不能共用同一组随机数。
+        let dimension = sample_dimension * 2u;
+        radiance += throughput
+            * sun_contribution(
+                surface,
+                current_position,
+                current_incoming,
+                sequence,
+                dimension,
+            );
         if remaining <= 1u {
-            return throughput
-                * sample_light(
-                    surface,
-                    current_position,
-                    current_incoming,
-                    sequence,
-                    sample_dimension,
-                );
+            return radiance;
         }
-        let sample = sample_reflection(surface, current_incoming, sequence, sample_dimension);
-        throughput *= sample.weight;
+        let sample = sample_reflection(surface, current_incoming, sequence, dimension + 1u);
         let ray_origin = current_position + surface.normal * 0.0001;
         let next_hit = trace_primary_ray(ray_origin, sample.direction);
         if !next_hit.found {
-            return throughput * direct_light(sample.direction);
+            return radiance;
         }
+        throughput *= sample.weight;
         current_position = ray_origin + sample.direction * next_hit.distance;
         current_incoming = sample.direction;
         current_hit = next_hit;
         sample_dimension += 1u;
         remaining -= 1u;
     }
-    return throughput;
+    return radiance;
 }
 
 /// 追踪每个像素的中心主射线，把命中距离写入 `next_positions.x`（未命中为 -1），
@@ -917,19 +957,6 @@ fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
         0.0,
     );
     next_guides[pixel_index] = guide;
-}
-
-/// 由本帧写好的锚点与中心视深度生成降噪用的几何边缘遮罩，每帧调度。
-@compute @workgroup_size(8, 8)
-fn spatial(@builtin(global_invocation_id) invocation: vec3<u32>) {
-    let width = camera.viewport_frame.x;
-    if invocation.x >= width || invocation.y >= camera.row_bounds.w {
-        return;
-    }
-    let y = camera.row_bounds.z + invocation.y;
-    let pixel_index = y * width + invocation.x;
-    spatial_frequency[pixel_index] =
-        geometry_spatial_frequency(vec2<u32>(invocation.x, y), pixel_index);
 }
 
 @compute @workgroup_size(8, 8)
@@ -986,6 +1013,9 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let far_point = camera.inverse_view_projection * vec4<f32>(ndc, 1.0, 1.0);
         let ray_direction = normalize(far_point.xyz / far_point.w - camera.position.xyz);
         let hit = trace_primary_ray(camera.position.xyz, ray_direction);
+        // 主射线没有命中实体时看到的是天空：方向落在圆盘内就是太阳本身，其余为黑。
+        // 被实体挡住的样本在此之前已经命中几何，因此阴影自然成立。
+        var radiance = sun_radiance(ray_direction);
         if hit.found {
             let hit_position = camera.position.xyz + ray_direction * hit.distance;
             if sample_hit_count == 0u {
@@ -994,7 +1024,7 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 first_hit_material = f32(triangles[hit.index].material.x);
             }
             sample_hit_count += 1u;
-            sample_radiance += trace_reflections(
+            radiance = trace_reflections(
                 hit,
                 hit_position,
                 ray_direction,
@@ -1002,6 +1032,9 @@ fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 camera.path_settings.x,
             );
         }
+        // 不截断的话，只要一个样本落在太阳盘内（或镜面、高光反射到太阳），该像素就会直接
+        // 过载成纯白，太阳盘边缘与被反射出的太阳都退化成「有没有样本命中」的分立轮廓。
+        sample_radiance += min(radiance, vec3<f32>(MAX_SAMPLE_RADIANCE));
     }
 
     // 中心主射线的命中作为历史锚点：几何阶段跑过时直接复用它的结果（同一射线、同一场景），

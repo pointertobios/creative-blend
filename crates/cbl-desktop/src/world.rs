@@ -8,10 +8,10 @@ use std::{
 };
 
 use cbl_path_tracer::{
-    Aabb, DirectionalLight, GuideSegment, LatestFrame, NO_TEXTURE, NORMAL_MODE_FLAT,
-    NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT, NORMAL_MODE_VERTEX_SMOOTH, PathTracer,
-    PathTracingSettings, REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP,
-    REFLECTION_MODE_SPECULAR, Sbvh, SceneTextures, TraceFrame, TraceMaterial, TraceStep,
+    Aabb, GuideSegment, LatestFrame, NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP,
+    NORMAL_MODE_VERTEX_FLAT, NORMAL_MODE_VERTEX_SMOOTH, PathTracer, PathTracingSettings,
+    REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN, REFLECTION_MODE_MAP,
+    REFLECTION_MODE_SPECULAR, Sbvh, SceneTextures, SunLight, TraceFrame, TraceMaterial, TraceStep,
     TraceTriangle, gaussian_normalization,
 };
 use glam::{Mat4, Vec3};
@@ -102,7 +102,7 @@ pub(crate) struct Entity {
 struct World {
     entities: Vec<Entity>,
     first_root: Option<EntityId>,
-    light: DirectionalLight,
+    light: SunLight,
     revision: u64,
     /// 覆盖层线段：世界空间数据，不参与几何构建，也不影响世界修订号。
     #[serde(skip)]
@@ -441,17 +441,14 @@ fn trace_material(reflection: &Reflection, normal_mode: u32, normal_texture: u32
             reflectance: values,
         } => {
             let sigma_theta = sigma[0].max(1.0e-3);
+            let sigma_phi = sigma[1].max(1.0e-3);
+            let (factor, norm) = gaussian_normalization(sigma_theta, sigma_phi);
             TraceMaterial {
                 normals,
                 reflection: [REFLECTION_MODE_GAUSSIAN, NO_TEXTURE, 0, 0],
                 reflectance: reflectance(values),
-                gaussian: [sigma_theta, sigma[1].max(1.0e-3), 0.0, 0.0],
-                weight_scale: [
-                    gaussian_normalization(sigma_theta, sigma[1].max(1.0e-3)).0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ],
+                gaussian: [sigma_theta, sigma_phi, 0.0, 0.0],
+                weight_scale: [factor, norm, 0.0, 0.0],
             }
         }
     }

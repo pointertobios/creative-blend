@@ -23,7 +23,7 @@ use crate::{
     gpu_timer::GpuProfiler,
     guides::{GuideFrame, GuideSegment},
     profile::{message, profile_scope, profile_span},
-    scene::{DirectionalLight, SceneTextures, TraceMaterial, TraceTextureInfo, TraceTriangle},
+    scene::{SceneTextures, SunLight, TraceMaterial, TraceTextureInfo, TraceTriangle},
 };
 
 const WORKGROUP_SIZE: u32 = 8;
@@ -55,7 +55,7 @@ const PACING_REPORT_PERIOD: u32 = 64;
 /// 单块耗时估计保留多少帧的样本：取其中最小值，样本太多会让估计对场景变化反应迟钝。
 const FRAME_TIME_SAMPLES: usize = 8;
 
-/// 每条采样路径允许的最小反射次数；1 次即主射线命中后直接采样光源。
+/// 每条采样路径允许的最小反射次数；1 次即主射线命中后直接按反射分布积分太阳光。
 pub const MIN_REFLECTIONS: u32 = 1;
 /// 每条采样路径允许的最大反射次数。
 pub const MAX_REFLECTIONS: u32 = 32;
@@ -108,7 +108,7 @@ struct TraceInput {
     materials: Arc<[TraceMaterial]>,
     textures: Arc<SceneTextures>,
     bvh: Arc<Sbvh>,
-    light: DirectionalLight,
+    light: SunLight,
     reflections: u32,
     samples: u32,
     history_cap: u32,
@@ -117,7 +117,7 @@ struct TraceInput {
 }
 
 impl TraceInput {
-    /// 决定历史累积能否复用的场景标识：只有分辨率、几何、光源或反射次数变化时才重建。
+    /// 决定历史累积能否复用的场景标识：只有分辨率、几何、太阳或反射次数变化时才重建。
     fn scene_key(&self) -> SceneKey {
         SceneKey {
             width: self.width,
@@ -134,11 +134,11 @@ struct SceneKey {
     width: u32,
     height: u32,
     world_revision: u64,
-    light: DirectionalLight,
+    light: SunLight,
     reflections: u32,
 }
 
-/// 一个 tick 交给路径追踪的不可变场景快照：分辨率、相机、几何、S-BVH、光源与参数。
+/// 一个 tick 交给路径追踪的不可变场景快照：分辨率、相机、几何、S-BVH、太阳与参数。
 pub struct TraceFrame {
     pub width: u32,
     pub height: u32,
@@ -152,7 +152,7 @@ pub struct TraceFrame {
     pub materials: Arc<[TraceMaterial]>,
     pub textures: Arc<SceneTextures>,
     pub bvh: Arc<Sbvh>,
-    pub light: DirectionalLight,
+    pub light: SunLight,
     pub settings: PathTracingSettings,
     /// 本帧要叠加的空间引导线；空切片表示不画覆盖层。不参与光学模拟与历史累积。
     pub guides: Arc<[GuideSegment]>,
@@ -175,7 +175,7 @@ struct TraceKey {
     height: u32,
     world_revision: u64,
     view_projection: Mat4,
-    light: DirectionalLight,
+    light: SunLight,
     reflections: u32,
     samples: u32,
     history_cap: u32,
@@ -183,10 +183,9 @@ struct TraceKey {
     converge_blend_span: u32,
 }
 
-/// 已发布的一帧：呈现缓冲、空间频率缓冲与同帧的引导线快照。
+/// 已发布的一帧：呈现缓冲与同帧的引导线快照。
 pub struct LatestFrame {
     pub pixels: Arc<Buffer>,
-    pub spatial_frequency: Arc<Buffer>,
     /// 与该帧画面同一相机的引导线快照；`None` 表示本帧不画覆盖层。
     pub guides: Option<Arc<GuideFrame>>,
     pub width: u32,
@@ -250,7 +249,6 @@ impl InflightSubmissions {
 /// 单个 GPU 设备上的路径追踪计算管线与绑定布局。
 struct GpuPipelines {
     geometry: ComputePipeline,
-    spatial: ComputePipeline,
     trace: ComputePipeline,
     layout: BindGroupLayout,
 }
@@ -271,19 +269,18 @@ impl GpuPipelines {
                 storage_entry(2, false),
                 storage_entry(3, true),
                 uniform_entry(4),
-                storage_entry(5, false),
-                storage_entry(6, true),
-                storage_entry(7, false),
+                storage_entry(5, true),
+                storage_entry(6, false),
+                storage_entry(7, true),
                 storage_entry(8, true),
                 storage_entry(9, true),
                 storage_entry(10, true),
                 storage_entry(11, true),
                 storage_entry(12, true),
                 storage_entry(13, true),
-                storage_entry(14, true),
+                storage_entry(14, false),
                 storage_entry(15, false),
                 storage_entry(16, false),
-                storage_entry(17, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -303,7 +300,6 @@ impl GpuPipelines {
         };
         Self {
             geometry: create_pipeline("path tracing geometry", "geometry"),
-            spatial: create_pipeline("path tracing spatial frequency", "spatial"),
             trace: create_pipeline("path tracing", "trace"),
             layout,
         }
@@ -481,8 +477,13 @@ struct CameraUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct LightUniform {
+    /// 太阳圆盘的中心方向（单位向量）。
     direction: [f32; 4],
+    /// 太阳圆盘内的辐射亮度。
     radiance: [f32; 4],
+    /// `x` 为 `1 - cos(α)`，`y` 为圆盘边缘的弦长 `2 sin(α/2)`，
+    /// `z` 为圆盘立体角 `2π(1 - cos α)`。都在 64 位精度下算好，避免 `1 - cos` 的抵消误差。
+    sun: [f32; 4],
     /// `x` 为 S-BVH 节点数量，`y` 为三角形数量，其余未使用。
     counts: [u32; 4],
 }
@@ -521,7 +522,6 @@ struct TraceBuffers {
     camera: Buffer,
     /// 按帧序号奇偶分开的合成目标：相邻两帧同时写同一块缓冲会撕裂，也无法整帧拷贝。
     display: [Arc<Buffer>; 2],
-    spatial_frequency: [Arc<Buffer>; 2],
     bind_groups: [[BindGroup; 2]; 2],
     scene_key: SceneKey,
     width: u32,
@@ -530,7 +530,6 @@ struct TraceBuffers {
 /// 一整帧全部算完后拷贝到这里的呈现缓冲；呈现线程只读它，新一帧的写入不会与呈现交错。
 struct PublishBuffers {
     display: Arc<Buffer>,
-    spatial_frequency: Arc<Buffer>,
     width: u32,
     height: u32,
 }
@@ -543,15 +542,8 @@ fn create_publish_buffers(device: &Device, width: u32, height: u32) -> PublishBu
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let spatial_frequency = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("path tracing published frequency"),
-        size: pixel_count * 4,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
     PublishBuffers {
         display: Arc::new(display),
-        spatial_frequency: Arc::new(spatial_frequency),
         width,
         height,
     }
@@ -707,7 +699,6 @@ impl PathTracer {
             PresentTarget {
                 queue: worker.queue.clone(),
                 display: buffers.display.clone(),
-                frequency: buffers.spatial_frequency.clone(),
             }
         };
 
@@ -799,14 +790,12 @@ impl PathTracer {
                     1
                 };
                 let ranges = split_rows(&rows, count);
-                let last = ranges.len() - 1;
                 let chunks: Vec<Chunk> = ranges
                     .into_iter()
                     .enumerate()
                     .map(|(index, rows)| Chunk {
                         rows,
                         geometry: index == 0 && geometry_needed,
-                        spatial: index == last,
                     })
                     .collect();
                 // 不参与本帧的设备直接视为提交完毕，否则永远等不到它的块。
@@ -1005,7 +994,6 @@ impl PathTracer {
         self.published_frame = Some(frame_index);
         let (width, height) = (publish.width, publish.height);
         let published_display = publish.display.clone();
-        let published_frequency = publish.spatial_frequency.clone();
         let guides = self.guide_frames.published(frame_index);
 
         let device = self.workers[self.presenting].device.clone();
@@ -1019,13 +1007,6 @@ impl PathTracer {
             &published_display,
             0,
             u64::from(width) * u64::from(height) * 16,
-        );
-        encoder.copy_buffer_to_buffer(
-            present.frequency(frame_index),
-            0,
-            &published_frequency,
-            0,
-            u64::from(width) * u64::from(height) * 4,
         );
         present.queue.submit([encoder.finish()]);
 
@@ -1049,7 +1030,6 @@ impl PathTracer {
 
         *latest_frame.write().unwrap() = Some(LatestFrame {
             pixels: published_display,
-            spatial_frequency: published_frequency,
             guides,
             width,
             height,
@@ -1117,11 +1097,8 @@ struct WorkerFrame {
 struct Upload {
     frame_index: u32,
     rows: Range<u32>,
-    /// 像素行在前、空间频率在后，共用一次映射。
     staging: Buffer,
     size: u64,
-    /// 回读缓冲里像素段占的字节数。
-    display_bytes: usize,
     mapped: Arc<AtomicBool>,
 }
 
@@ -1142,7 +1119,7 @@ struct OpenWorker {
     active: bool,
     /// 本帧允许同时在飞的块数，按显示刷新周期与实测单块耗时算出。
     depth: usize,
-    /// 本设备负责的整段像素行；几何阶段、遮罩阶段与结果回读都按整段处理。
+    /// 本设备负责的整段像素行；几何阶段与结果回读都按整段处理。
     rows: Range<u32>,
     chunks: Vec<Chunk>,
     next: usize,
@@ -1151,13 +1128,11 @@ struct OpenWorker {
     submitted_at: Option<Instant>,
 }
 
-/// 一帧中的一块：本次 `trace` 的行范围，以及是否附带整段几何阶段或遮罩阶段。
+/// 一帧中的一块：本次 `trace` 的行范围，以及是否附带整段几何阶段。
 struct Chunk {
     rows: Range<u32>,
     /// 帧首块在相机移动或第 0 帧时跑整段几何阶段，后续块可以直接复用其中心命中。
     geometry: bool,
-    /// 帧尾块的 `trace` 都已提交，此时才生成整段边缘遮罩。
-    spatial: bool,
 }
 
 impl OpenFrame {
@@ -1273,16 +1248,11 @@ fn split_rows(rows: &Range<u32>, chunks: u32) -> Vec<Range<u32>> {
 struct PresentTarget {
     queue: Arc<Queue>,
     display: [Arc<Buffer>; 2],
-    frequency: [Arc<Buffer>; 2],
 }
 
 impl PresentTarget {
     fn display(&self, frame_index: u32) -> &Arc<Buffer> {
         &self.display[frame_index as usize % 2]
-    }
-
-    fn frequency(&self, frame_index: u32) -> &Arc<Buffer> {
-        &self.frequency[frame_index as usize % 2]
     }
 }
 
@@ -1380,11 +1350,8 @@ impl GpuWorker {
     }
 
     /// 编码并提交一块：`chunk` 是本次 `trace` 的行范围，`worker_rows` 是本设备负责的整段
-    /// 范围。几何阶段与末尾的遮罩阶段都按整段调度：遮罩要读相邻行，按块裁剪会在块边界留下接缝。
-    ///
-    /// `geometry` 表示这块是否附带整段几何阶段（只在帧首块且本帧需要时），`spatial` 表示是否
-    /// 附带整段遮罩阶段（只在帧尾块，此时整帧的 `trace` 都已提交）。成功时把 `done` 挂到提交
-    /// 完成回调上；返回 `false` 表示本设备无法提交。
+    /// 范围。几何阶段按整段调度：中心命中要供后续块复用，按块裁剪会多算。成功时把 `done`
+    /// 挂到提交完成回调上；返回 `false` 表示本设备无法提交。
     #[allow(
         clippy::let_unit_value,
         reason = "profile_span! 在未启用 profile 时展开为 ()"
@@ -1469,16 +1436,6 @@ impl GpuWorker {
             pass.set_pipeline(&self.pipelines.trace);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups_x, count.div_ceil(WORKGROUP_SIZE), 1);
-        }
-        // 边缘遮罩取自本帧的锚点与视深度，必须在整帧的 `trace` 之后。
-        if chunk.spatial && worker_count > 0 {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("path tracing spatial frequency"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.spatial);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups_x, worker_count.div_ceil(WORKGROUP_SIZE), 1);
         }
         self.profiler.end_region(&mut encoder, 1);
         self.profiler.finish(&mut encoder);
@@ -1592,10 +1549,7 @@ impl GpuWorker {
         };
         let count = u32::try_from(rows.len()).unwrap_or(0);
         let width = u64::from(buffers.width);
-        let row_pixels = u64::from(count) * width;
-        let display_bytes = row_pixels * 16;
-        let frequency_bytes = row_pixels * 4;
-        let size = display_bytes + frequency_bytes;
+        let size = u64::from(count) * width * 16;
         if size == 0 {
             return false;
         }
@@ -1619,14 +1573,7 @@ impl GpuWorker {
             u64::from(rows.start) * width * 16,
             &staging,
             0,
-            display_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &buffers.spatial_frequency[parity],
-            u64::from(rows.start) * width * 4,
-            &staging,
-            display_bytes,
-            frequency_bytes,
+            size,
         );
         let submission = self.queue.submit([encoder.finish()]);
         if submission.is_none() {
@@ -1646,7 +1593,6 @@ impl GpuWorker {
             rows: rows.clone(),
             staging,
             size,
-            display_bytes: usize::try_from(display_bytes).unwrap_or(0),
             mapped,
         });
         true
@@ -1669,24 +1615,17 @@ impl GpuWorker {
             rows,
             staging,
             size,
-            display_bytes,
             ..
         } = upload;
         if let Some(buffers) = self.buffers.as_ref() {
             let width = u64::from(buffers.width);
             let display_offset = u64::from(rows.start) * width * 16;
-            let frequency_offset = u64::from(rows.start) * width * 4;
             match staging.slice(..size).get_mapped_range() {
                 Ok(mapped) => {
                     present.queue.write_buffer(
                         present.display(frame_index),
                         display_offset,
-                        &mapped[..display_bytes],
-                    );
-                    present.queue.write_buffer(
-                        present.frequency(frame_index),
-                        frequency_offset,
-                        &mapped[display_bytes..],
+                        &mapped,
                     );
                     drop(mapped);
                 }
@@ -1789,21 +1728,6 @@ fn create_trace_buffers(
                 "path tracing display B"
             }),
             size: pixel_buffer_size,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        }))
-    });
-    let frequency_buffer_size = pixel_count
-        .checked_mul(std::mem::size_of::<f32>())
-        .expect("几何空间频率缓冲区大小溢出");
-    let spatial_frequency: [Arc<Buffer>; 2] = std::array::from_fn(|index| {
-        Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(if index == 0 {
-                "geometry spatial frequency A"
-            } else {
-                "geometry spatial frequency B"
-            }),
-            size: u64::try_from(frequency_buffer_size).expect("几何空间频率缓冲区大小溢出"),
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         }))
@@ -1911,14 +1835,21 @@ fn create_trace_buffers(
         }),
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
-    let light_direction = Vec3::from_array(input.light.direction).normalize();
+    let angular_radius = f64::from(input.light.angular_radius());
+    let one_minus_cosine = 1.0 - angular_radius.cos();
     let light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("global directional light"),
+        label: Some("global sun"),
         contents: bytemuck::bytes_of(&LightUniform {
-            direction: light_direction.extend(0.0).to_array(),
+            direction: input.light.center().extend(0.0).to_array(),
             radiance: Vec3::from_array(input.light.radiance)
                 .extend(0.0)
                 .to_array(),
+            sun: [
+                one_minus_cosine as f32,
+                (2.0 * (angular_radius * 0.5).sin()) as f32,
+                (std::f64::consts::TAU * one_minus_cosine) as f32,
+                0.0,
+            ],
             counts: [
                 node_count,
                 u32::try_from(input.triangles.len()).expect("三角形数量超过 u32::MAX"),
@@ -1957,54 +1888,50 @@ fn create_trace_buffers(
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: spatial_frequency[parity].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
                         resource: positions[read_index].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 7,
+                        binding: 6,
                         resource: positions[write_index].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 8,
+                        binding: 7,
                         resource: node_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 9,
+                        binding: 8,
                         resource: reference_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 10,
+                        binding: 9,
                         resource: material_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 11,
+                        binding: 10,
                         resource: texture_info_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 12,
+                        binding: 11,
                         resource: texture_pixel_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 13,
+                        binding: 12,
                         resource: texture_weight_buffer.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 14,
+                        binding: 13,
                         resource: guides[read_index].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 15,
+                        binding: 14,
                         resource: guides[write_index].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 16,
+                        binding: 15,
                         resource: exact.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 17,
+                        binding: 16,
                         resource: display[parity].as_entire_binding(),
                     },
                 ],
@@ -2014,7 +1941,6 @@ fn create_trace_buffers(
     TraceBuffers {
         camera,
         display,
-        spatial_frequency,
         bind_groups,
         scene_key: input.scene_key(),
         width: input.width,
@@ -2362,6 +2288,123 @@ mod tests {
                 (energy - reflectance).abs() < 1e-2,
                 "参数图通道能量 {energy} 偏离 {reflectance}"
             );
+        }
+    }
+
+    /// 围绕 `center` 正交的一组坐标轴：`(切线、副切线)`。
+    fn disk_basis(center: Vec3) -> (Vec3, Vec3) {
+        let helper = if center.y.abs() < 0.999 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let tangent = center.cross(helper).normalize();
+        (tangent, center.cross(tangent))
+    }
+
+    /// 与 `path_trace.wgsl` 的 `sun_direction` 一致：在角半径 `alpha`、中心 `center` 的盘内
+    /// 按立体角均匀取一个方向，`sample` 的两个分量都在 `[0, 1)`。
+    fn sun_disk_direction(center: Vec3, one_minus_cosine: f32, sample: [f32; 2]) -> Vec3 {
+        let offset = sample[0] * one_minus_cosine;
+        let cosine = 1.0 - offset;
+        let sine = (offset * (2.0 - offset)).sqrt();
+        let (tangent, bitangent) = disk_basis(center);
+        let angle = std::f32::consts::TAU * sample[1];
+        (center * cosine + tangent * (sine * angle.cos()) + bitangent * (sine * angle.sin()))
+            .normalize()
+    }
+
+    /// 与 `path_trace.wgsl` 的 `reflection_density` 一致的高斯反射分布值：镜像方向为 `+Z`，
+    /// 极角从 `+Z` 量起、方位角在 `XY` 平面内量起。
+    fn gaussian_reflection_density(
+        sigma: [f32; 2],
+        normalization: (f32, f32),
+        incident: Vec3,
+    ) -> f32 {
+        let (factor, norm) = normalization;
+        let gaussian = |value: f32, sigma: f32| (-value * value / (2.0 * sigma * sigma)).exp();
+        let theta = incident.z.clamp(-1.0, 1.0).acos();
+        let phi = incident.y.atan2(incident.x).abs();
+        let wrapped = phi.min(std::f32::consts::TAU - phi);
+        gaussian(theta, sigma[0]) * gaussian(wrapped, sigma[1]) * factor / norm
+    }
+
+    /// 直接在角半径 `alpha` 的盘上积分 `∫ f · cosθ dω`，作为单样本估计的对照。
+    fn sun_disk_integral(
+        sigma: [f32; 2],
+        normalization: (f32, f32),
+        center: Vec3,
+        alpha: f32,
+    ) -> f32 {
+        const RADIAL_STEPS: usize = 256;
+        const ANGULAR_STEPS: usize = 512;
+        let (tangent, bitangent) = disk_basis(center);
+        let radial_step = alpha / RADIAL_STEPS as f32;
+        let angular_step = std::f32::consts::TAU / ANGULAR_STEPS as f32;
+        let mut total = 0.0;
+        for radial in 0..RADIAL_STEPS {
+            let distance = (radial as f32 + 0.5) * radial_step;
+            let (sin_distance, cos_distance) = distance.sin_cos();
+            for angular in 0..ANGULAR_STEPS {
+                let angle = (angular as f32 + 0.5) * angular_step;
+                let incident = (center * cos_distance
+                    + tangent * (sin_distance * angle.cos())
+                    + bitangent * (sin_distance * angle.sin()))
+                .normalize();
+                total += gaussian_reflection_density(sigma, normalization, incident)
+                    * incident.z.max(0.0)
+                    * sin_distance;
+            }
+        }
+        total * radial_step * angular_step
+    }
+
+    /// 与 `path_trace.wgsl` 的 `sun_contribution` 一致的单样本估计在盘上的均值。
+    fn sun_disk_estimate(
+        sigma: [f32; 2],
+        normalization: (f32, f32),
+        center: Vec3,
+        one_minus_cosine: f32,
+    ) -> f32 {
+        const RADIAL_STEPS: usize = 192;
+        const ANGULAR_STEPS: usize = 384;
+        let solid_angle = std::f32::consts::TAU * one_minus_cosine;
+        let mut total = 0.0;
+        for radial in 0..RADIAL_STEPS {
+            for angular in 0..ANGULAR_STEPS {
+                let sample = [
+                    (radial as f32 + 0.5) / RADIAL_STEPS as f32,
+                    (angular as f32 + 0.5) / ANGULAR_STEPS as f32,
+                ];
+                let incident = sun_disk_direction(center, one_minus_cosine, sample);
+                total += gaussian_reflection_density(sigma, normalization, incident)
+                    * incident.z.max(0.0);
+            }
+        }
+        total * solid_angle / (RADIAL_STEPS * ANGULAR_STEPS) as f32
+    }
+
+    #[test]
+    fn sun_disk_samples_integrate_the_reflection_distribution() {
+        for sigma in [[0.05, 0.05], [0.1, 0.25], [0.4, 0.3]] {
+            let normalization = gaussian_normalization(sigma[0], sigma[1]);
+            for alpha in [0.005_f32, 0.05] {
+                let one_minus_cosine = (1.0 - f64::from(alpha).cos()) as f32;
+                // 盘心分别落在波瓣中心、波瓣边缘与波瓣之外，都按较宽的那一方取值。
+                let scale = alpha.max(sigma[0]);
+                for offset in [0.0_f32, 0.5, 1.5] {
+                    let center = Vec3::new((offset * scale).sin(), 0.0, (offset * scale).cos());
+                    let expected = sun_disk_integral(sigma, normalization, center, alpha);
+                    let estimated =
+                        sun_disk_estimate(sigma, normalization, center, one_minus_cosine);
+                    assert!(expected > 0.0);
+                    assert!(
+                        (estimated - expected).abs() < 0.02 * expected,
+                        "σ {sigma:?}、角半径 {alpha}、偏移 {offset} 的太阳盘积分 \
+                         {estimated} 偏离 {expected}"
+                    );
+                }
+            }
         }
     }
 }

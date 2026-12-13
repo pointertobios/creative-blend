@@ -1,4 +1,4 @@
-//! GPU 侧的路径追踪场景描述：三角形、材质、贴图与方向光。
+//! GPU 侧的路径追踪场景描述：三角形、材质、贴图与太阳。
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
@@ -19,32 +19,42 @@ pub const REFLECTION_MODE_GAUSSIAN: u32 = 1;
 pub const REFLECTION_MODE_SPECULAR: u32 = 2;
 pub const REFLECTION_MODE_MAP: u32 = 3;
 
-/// 全局方向光：`direction` 指向光源，只有与它夹角不超过 45° 的方向收到光，
-/// 锥边缘做 smoothstep 淡出。`radiance` 是锥内正对光源方向时的辐射亮度。
+/// 位于无穷远的全局太阳：以 `direction` 为中心、`angular_radius` 为角半径的均匀白色圆盘，
+/// 圆盘之外是黑天空。
+///
+/// 圆盘内各方向的辐射亮度为 `radiance`；无遮挡、法线与圆盘中心成 θ 的朗伯表面输出
+/// `reflectance · radiance · sin²(angular_radius) · cosθ` 的出射辐射亮度，因此角半径越小，
+/// 维持同样亮度需要的辐射亮度越大。角半径决定阴影半影的宽度与圆盘在画面、镜面反射中的大小。
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-pub struct DirectionalLight {
+pub struct SunLight {
+    /// 圆盘中心方向；无需归一化，零向量按 `+Y` 处理。
     pub direction: [f32; 3],
+    /// 圆盘角半径（弧度）；负值按 0 处理，此时圆盘退化为零立体角，太阳既不发光也不可见。
+    pub angular_radius: f32,
+    /// 圆盘内的辐射亮度。
     pub radiance: [f32; 3],
 }
 
-impl Default for DirectionalLight {
+impl Default for SunLight {
     fn default() -> Self {
         Self {
             direction: [0.6, 1.0, 0.4],
-            radiance: [2.0; 3],
+            // 与真实太阳的角半径相当；配合下面的辐射亮度，正对太阳的白色朗伯表面约输出 0.75。
+            angular_radius: 0.005,
+            radiance: [3.0e4; 3],
         }
     }
 }
 
-impl DirectionalLight {
-    #[cfg(test)]
-    fn radiance_from(self, sample_direction: Vec3) -> Vec3 {
-        let direction = Vec3::from_array(self.direction).normalize();
-        let cutoff_cos = std::f32::consts::FRAC_1_SQRT_2;
-        let falloff =
-            ((sample_direction.dot(direction) - cutoff_cos) / (1.0 - cutoff_cos)).clamp(0.0, 1.0);
-        let falloff = falloff * falloff * (3.0 - 2.0 * falloff);
-        Vec3::from_array(self.radiance) * falloff
+impl SunLight {
+    /// 圆盘的中心方向（单位向量）。
+    pub fn center(self) -> Vec3 {
+        Vec3::from_array(self.direction).normalize_or(Vec3::Y)
+    }
+
+    /// 圆盘角半径，负值按 0 处理。
+    pub fn angular_radius(self) -> f32 {
+        self.angular_radius.max(0.0)
     }
 }
 
@@ -106,7 +116,8 @@ pub struct TraceMaterial {
     pub reflectance: [f32; 4],
     /// 高斯中心 θ、φ 与宽度 σθ、σφ（弧度）。
     pub gaussian: [f32; 4],
-    /// 高斯采样的权重系数，参数贴图由贴图逐 texel 提供。
+    /// 高斯采样的权重系数：`x` 为 `Nθ / Kθ`，`y` 为归一化常数 `Nθ · Nφ`；
+    /// 参数贴图由贴图逐 texel 提供。
     pub weight_scale: [f32; 4],
 }
 
@@ -238,24 +249,20 @@ pub fn gaussian_normalization(sigma_theta: f32, sigma_phi: f32) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::DirectionalLight;
+    use super::SunLight;
     use glam::Vec3;
 
     #[test]
-    fn directional_light_fades_to_zero_at_45_degrees() {
-        let light = DirectionalLight::default();
-        let direction = Vec3::from_array(light.direction).normalize();
-        let tangent = direction.cross(Vec3::Y).normalize();
-        let direction_at_cutoff = (direction + tangent).normalize();
-        let direction_inside_cone = direction * (std::f32::consts::FRAC_PI_8).cos()
-            + tangent * (std::f32::consts::FRAC_PI_8).sin();
+    fn sun_center_falls_back_to_up_for_a_zero_direction() {
+        let light = SunLight {
+            direction: [0.0, 0.0, 0.0],
+            ..SunLight::default()
+        };
 
+        assert_eq!(light.center(), Vec3::Y);
         assert_eq!(
-            light.radiance_from(direction),
-            Vec3::from_array(light.radiance)
+            SunLight::default().center(),
+            Vec3::new(0.6, 1.0, 0.4).normalize()
         );
-        assert!(light.radiance_from(direction_inside_cone).max_element() > 0.0);
-        assert!(light.radiance_from(direction_at_cutoff).max_element() < 1e-6);
-        assert_eq!(light.radiance_from(-direction), Vec3::ZERO);
     }
 }

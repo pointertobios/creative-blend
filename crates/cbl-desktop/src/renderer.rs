@@ -169,8 +169,8 @@ pub struct Presenter {
     /// 后台线程正在创建的 GPU 计时器；就绪后在下一次绘制时替换。
     profiler_pending: Option<std::sync::mpsc::Receiver<GpuProfiler>>,
     latest_frame: Arc<RwLock<Option<LatestFrame>>>,
-    /// 呈现绑定组按像素/频率缓冲缓存；两套历史缓冲交替使用，因此保留少量条目。
-    present_cache: Vec<(Arc<Buffer>, Arc<Buffer>, BindGroup)>,
+    /// 呈现绑定组按像素缓冲缓存；两套历史缓冲交替使用，因此保留少量条目。
+    present_cache: Vec<(Arc<Buffer>, BindGroup)>,
 }
 
 impl Presenter {
@@ -299,16 +299,6 @@ impl Presenter {
                             visibility: ShaderStages::FRAGMENT,
                             ty: BindingType::Buffer {
                                 ty: BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: ShaderStages::FRAGMENT,
-                            ty: BindingType::Buffer {
-                                ty: BufferBindingType::Storage { read_only: true },
                                 has_dynamic_offset: false,
                                 min_binding_size: None,
                             },
@@ -514,7 +504,6 @@ impl Presenter {
                 .as_ref()
                 .map(|frame| LatestFrame {
                     pixels: frame.pixels.clone(),
-                    spatial_frequency: frame.spatial_frequency.clone(),
                     guides: frame.guides.clone(),
                     width: frame.width,
                     height: frame.height,
@@ -636,13 +625,10 @@ impl Presenter {
     }
 
     fn create_present_bind_group(&mut self, frame: &LatestFrame) -> BindGroup {
-        // 场景重建会同时更换像素与频率缓冲；先丢弃属于旧频率缓冲的缓存。
-        self.present_cache
-            .retain(|(_, frequency, _)| Arc::ptr_eq(frequency, &frame.spatial_frequency));
-        if let Some((_, _, bind_group)) = self
+        if let Some((_, bind_group)) = self
             .present_cache
             .iter()
-            .find(|(pixels, _, _)| Arc::ptr_eq(pixels, &frame.pixels))
+            .find(|(pixels, _)| Arc::ptr_eq(pixels, &frame.pixels))
         {
             return bind_group.clone();
         }
@@ -658,17 +644,10 @@ impl Presenter {
                     binding: 1,
                     resource: self.screen_buffer.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: frame.spatial_frequency.as_entire_binding(),
-                },
             ],
         });
-        self.present_cache.push((
-            frame.pixels.clone(),
-            frame.spatial_frequency.clone(),
-            bind_group.clone(),
-        ));
+        self.present_cache
+            .push((frame.pixels.clone(), bind_group.clone()));
         bind_group
     }
 }
