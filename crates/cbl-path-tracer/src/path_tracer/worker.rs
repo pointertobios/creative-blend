@@ -106,6 +106,13 @@ pub(super) struct WorkerFrame {
     pub(super) chunks: u32,
 }
 
+/// 一帧的实测负荷：帧序号、承担的行数与从提交到观察到 GPU 完成的耗时。
+struct FrameLoad {
+    frame_index: u32,
+    rows: u32,
+    elapsed: Duration,
+}
+
 /// 其它显卡把本帧结果回传到呈现缓冲的过程：一次拷贝加一次异步映射。
 struct Upload {
     frame_index: u32,
@@ -260,11 +267,12 @@ pub(super) struct GpuWorker {
     frame_chunk_times: VecDeque<Duration>,
     /// 该设备最近一次退休完成、结果已经上传的帧。
     pub(super) completed_frame: Option<u32>,
-    /// 上一帧的分工与耗时（行数，从提交到观察到 GPU 完成的耗时），用来观测各卡的实测吞吐。
+    /// 最近几帧的分工与耗时（行数，从提交到观察到 GPU 完成的耗时），按帧序号对齐给行分工
+    /// 平衡器读取。
     ///
     /// 计时在观察到 `done` 时结束，不包含之后跨卡回传与映射的往返，那段延迟与显卡快慢无关，
     /// 混进来会让慢卡显得更慢、把行分工推向失衡。
-    pub(super) last_load: Option<(u32, Duration)>,
+    recent_loads: VecDeque<FrameLoad>,
     /// 非呈现设备观察到 GPU 完成时的耗时，等回传结束后随 `record_frame` 一并记录。
     pending_load: Option<Duration>,
 }
@@ -303,7 +311,7 @@ impl GpuWorker {
             chunks_last_frame: None,
             frame_chunk_times: VecDeque::new(),
             completed_frame: None,
-            last_load: None,
+            recent_loads: VecDeque::new(),
             pending_load: None,
         }
     }
@@ -505,7 +513,14 @@ impl GpuWorker {
     /// 块数一变就丢掉旧样本：那些样本测的是另一种切法，留着会让估计值滞后于当前切法，
     /// 块数在几次修改之间来回摆（实测会形成 4↔9 的锯齿）。
     fn record_frame(&mut self, frame: &WorkerFrame, elapsed: Duration) {
-        self.last_load = Some((u32::try_from(frame.rows.len()).unwrap_or(0), elapsed));
+        self.recent_loads.push_back(FrameLoad {
+            frame_index: frame.frame_index,
+            rows: u32::try_from(frame.rows.len()).unwrap_or(0),
+            elapsed,
+        });
+        while self.recent_loads.len() > 4 {
+            self.recent_loads.pop_front();
+        }
         if self.chunks_last_frame != Some(frame.chunks) {
             self.frame_chunk_times.clear();
         }
@@ -625,6 +640,22 @@ impl GpuWorker {
         }
     }
 
+    /// 某一帧的实测负荷。
+    pub(super) fn load_for(&self, frame_index: u32) -> Option<(u32, Duration)> {
+        self.recent_loads
+            .iter()
+            .rev()
+            .find(|load| load.frame_index == frame_index)
+            .map(|load| (load.rows, load.elapsed))
+    }
+
+    /// 最近记录的一帧实测负荷。
+    pub(super) fn last_load(&self) -> Option<(u32, Duration)> {
+        self.recent_loads
+            .back()
+            .map(|load| (load.rows, load.elapsed))
+    }
+
     /// 丢弃在飞提交记录；设备换场景或行分工变化时调用。
     ///
     /// 每帧带着自己的完成标记，旧提交稍后到达的回调只会置位已经丢弃的标记。
@@ -634,6 +665,7 @@ impl GpuWorker {
         self.upload = None;
         self.staging = None;
         self.completed_frame = None;
+        self.recent_loads.clear();
         self.pending_load = None;
     }
 }

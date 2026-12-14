@@ -104,14 +104,14 @@ pub struct InterfaceGuiState {
     pub camera_settings_menu: CameraSettingsMenuState,
 }
 
-/// 上次启动标定出的多卡行分工。
+/// 上次运行得到的多卡行分工。
 ///
-/// 设备名用来判断记忆值是否仍适用于当前设备组合；顺序与份额对应，呈现设备排在最前。
+/// 设备名用来判断记忆值是否仍适用于当前设备组合；权重与设备顺序对应，呈现设备排在最前。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuBalanceState {
     pub devices: Vec<String>,
-    /// 第一台设备承担的行份额。
-    pub share: f32,
+    /// 各设备承担的行份额，按设备顺序且总和为 1。
+    pub weights: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -160,20 +160,30 @@ impl GuiStateStore {
         Ok(Self { root })
     }
 
-    /// 按语义分区加载状态；缺少分区文件时使用该分区的默认值。
+    /// 按语义分区加载状态；缺少或损坏的分区使用该分区的默认值。
     pub fn load(&self) -> StateResult<GuiState> {
         Ok(GuiState {
-            window: self.load_section(GuiStateSection::Window)?,
+            window: self.load_or_default(GuiStateSection::Window),
             camera: CameraGuiState {
-                lens: self.load_section(GuiStateSection::CameraLens)?,
-                build: self.load_section(GuiStateSection::CameraBuild)?,
+                lens: self.load_or_default(GuiStateSection::CameraLens),
+                build: self.load_or_default(GuiStateSection::CameraBuild),
             },
             interface: InterfaceGuiState {
-                camera_settings_menu: self.load_section(GuiStateSection::CameraSettingsMenu)?,
+                camera_settings_menu: self.load_or_default(GuiStateSection::CameraSettingsMenu),
             },
-            path_tracing: self.load_section(GuiStateSection::PathTracing)?,
-            gpu_balance: self.load_section(GuiStateSection::GpuBalance)?,
+            path_tracing: self.load_or_default(GuiStateSection::PathTracing),
+            gpu_balance: self.load_or_default(GuiStateSection::GpuBalance),
         })
+    }
+
+    fn load_or_default<T: DeserializeOwned + Default>(&self, section: GuiStateSection) -> T {
+        match self.load_section(section) {
+            Ok(value) => value,
+            Err(error) => {
+                log::warn!("无法加载 GUI 状态分区 {section:?}，使用默认值：{error}");
+                T::default()
+            }
+        }
     }
 
     /// 仅原子替换指定的状态分区，未列出的分区保持不变。

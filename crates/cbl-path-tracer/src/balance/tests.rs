@@ -1,208 +1,234 @@
 use super::*;
 
-/// 帧时间模型：两块设备各按自己的行数线性增长，整帧取较慢的那支。
-fn period(share: f32, first: f64, second: f64) -> Duration {
-    let first = f64::from(share) * first;
-    let second = f64::from(1.0 - share) * second;
-    Duration::from_secs_f64(first.max(second) + 0.002)
+const HEIGHT: u32 = 1000;
+
+/// 按当前份额切行，再让每块设备按每行微秒耗时算出本帧 GPU 耗时。
+fn frame_loads(weights: &[f32], costs: &[f64], height: u32) -> Vec<Option<DeviceLoad>> {
+    row_ranges(weights, height)
+        .into_iter()
+        .zip(costs)
+        .map(|(rows, &cost)| {
+            let rows = u32::try_from(rows.len()).unwrap();
+            Some(DeviceLoad {
+                rows,
+                elapsed: Duration::from_secs_f64(f64::from(rows) * cost * 1e-6),
+            })
+        })
+        .collect()
 }
 
-/// 跑完整标定，返回（最终份额，用掉的帧数，最后的报告）。
-fn run(calibration: &mut Calibration, costs: &mut dyn FnMut() -> (f64, f64)) -> (f32, u32) {
-    let mut frames = 0;
-    loop {
-        frames += 1;
-        assert!(frames < 4000, "标定必须收敛");
-        let (first, second) = costs();
-        let interval = period(calibration.share, first, second);
-        match calibration.observe(Some(interval), false) {
-            Step::Observe => {}
-            Step::Probe(share) => calibration.share = share,
-            Step::Done(share) => {
-                calibration.share = share;
-                if calibration.finished() {
-                    return (share, frames);
-                }
-            }
+fn step(balancer: &mut Balancer, costs: &[f64], height: u32) -> Option<Vec<f32>> {
+    let loads = frame_loads(balancer.weights(), costs, height);
+    balancer.observe(&loads)
+}
+
+#[test]
+fn similar_devices_keep_even_weights() {
+    let mut balancer = Balancer::new(2, None);
+    for _ in 0..400 {
+        assert_eq!(
+            step(&mut balancer, &[1.0, 1.0], HEIGHT),
+            None,
+            "耗时相同的设备不该调整"
+        );
+    }
+    assert_eq!(balancer.weights(), &[0.5, 0.5]);
+}
+
+#[test]
+fn small_load_differences_do_not_trigger_adjustments() {
+    let mut balancer = Balancer::new(2, None);
+    for _ in 0..400 {
+        assert_eq!(
+            step(&mut balancer, &[1.0, 0.97], HEIGHT),
+            None,
+            "容差内的波动不该反复重置历史累积"
+        );
+    }
+    assert_eq!(balancer.weights(), &[0.5, 0.5]);
+}
+
+#[test]
+fn moves_gradually_toward_the_faster_device() {
+    let mut balancer = Balancer::new(2, None);
+    let mut changes = Vec::new();
+    for _ in 0..400 {
+        if let Some(weights) = step(&mut balancer, &[1.0, 0.5], HEIGHT) {
+            changes.push(weights);
         }
+    }
+
+    assert!(changes.len() >= 3, "应当分多步慢慢挪动：{changes:?}");
+    let mut previous = 0.5;
+    for weights in &changes {
+        assert!(weights[0] < previous, "应当向更快的设备移动：{weights:?}");
+        assert!(
+            previous - weights[0] <= MAX_TRANSFER + 1e-4,
+            "单次调整过大：{} -> {}",
+            previous,
+            weights[0]
+        );
+        previous = weights[0];
+    }
+    let share = balancer.weights()[0];
+    assert!((share - 1.0 / 3.0).abs() < 0.05, "最终份额 {share}");
+}
+
+#[test]
+fn tracks_cost_ratio_changes_while_running() {
+    let mut balancer = Balancer::new(2, None);
+    for _ in 0..300 {
+        step(&mut balancer, &[1.0, 1.0], HEIGHT);
+    }
+    assert_eq!(balancer.weights(), &[0.5, 0.5]);
+
+    for _ in 0..400 {
+        step(&mut balancer, &[1.0, 0.5], HEIGHT);
+    }
+    let after_faster_second = balancer.weights()[0];
+    assert!(
+        (after_faster_second - 1.0 / 3.0).abs() < 0.05,
+        "第二块变快后份额应当跟上：{after_faster_second}"
+    );
+
+    for _ in 0..800 {
+        step(&mut balancer, &[0.5, 1.0], HEIGHT);
+    }
+    let after_faster_first = balancer.weights()[0];
+    assert!(
+        (after_faster_first - 2.0 / 3.0).abs() < 0.05,
+        "第一块变快后份额应当反过来：{after_faster_first}"
+    );
+}
+
+#[test]
+fn more_than_two_devices_share_in_proportion_to_throughput() {
+    let mut balancer = Balancer::new(3, None);
+    let mut previous = balancer.weights().to_vec();
+    for _ in 0..2000 {
+        if let Some(weights) = step(&mut balancer, &[1.0, 0.5, 0.25], HEIGHT) {
+            let transfer: f32 = weights
+                .iter()
+                .zip(&previous)
+                .map(|(new, old)| (new - old).max(0.0))
+                .sum();
+            assert!(transfer <= MAX_TRANSFER + 1e-4, "单次调整过大：{transfer}");
+            assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+            assert!(weights.iter().all(|&weight| weight >= MIN_SHARE - 1e-4));
+            previous = weights;
+        }
+    }
+    let expected = [1.0 / 7.0, 2.0 / 7.0, 4.0 / 7.0];
+    for (weight, target) in balancer.weights().iter().zip(expected) {
+        assert!(
+            (weight - target).abs() < 0.05,
+            "份额 {weight} 应接近 {target}"
+        );
     }
 }
 
 #[test]
-fn converges_to_the_balanced_share_of_similar_devices() {
-    let mut calibration = Calibration::new(2, None);
-    let (share, _) = run(&mut calibration, &mut || (1.0, 1.0));
-    assert!((share - 0.5).abs() < 0.1, "份额 {share}");
-}
+fn remembered_weights_are_used_as_starting_point() {
+    let mut balancer = Balancer::new(2, Some(&[0.7, 0.3]));
+    assert_eq!(balancer.weights(), &[0.7, 0.3]);
+    assert_eq!(
+        step(&mut balancer, &[3.0, 7.0], HEIGHT),
+        None,
+        "起步时就不该按旧比值立刻改动"
+    );
+    assert_eq!(balancer.weights(), &[0.7, 0.3]);
 
-#[test]
-fn converges_toward_the_faster_device() {
-    // 第二块设备每行便宜一半，应当拿到约 2/3 的行。
-    let mut calibration = Calibration::new(2, None);
-    let (share, _) = run(&mut calibration, &mut || (1.0, 0.5));
-    assert!((share - 1.0 / 3.0).abs() < 0.1, "份额 {share}");
-}
-
-#[test]
-fn converges_when_the_ratio_is_extreme() {
-    // 第二块设备便宜五倍：最优份额 0.2/1.2，起手档位全在同一支上，靠外推走到。
-    let mut calibration = Calibration::new(2, None);
-    let (share, _) = run(&mut calibration, &mut || (1.0, 0.2));
-    assert!((share - 0.2 / 1.2).abs() < 0.12, "份额 {share}");
-}
-
-#[test]
-fn verification_catches_a_ratio_that_changed_after_startup() {
-    // 起手标定时两块一样快，落定之后第二块变成两倍快：复核要能把份额挪过去。
-    let mut calibration = Calibration::new(2, None);
-    let mut frames = 0;
-    let (share, _) = run(&mut calibration, &mut || {
-        frames += 1;
-        if frames > 150 { (1.0, 0.5) } else { (1.0, 1.0) }
-    });
-    assert!(share < 0.45, "复核后应当多给变快的那块：{share}");
-}
-
-#[test]
-fn single_device_needs_no_calibration() {
-    let mut calibration = Calibration::new(1, None);
-    assert!(calibration.finished());
-    assert_eq!(calibration.observe(None, false), Step::Observe);
-    assert_eq!(calibration.settled_share(), None);
-}
-
-#[test]
-fn remembered_share_starts_from_the_previous_result_and_probes_nearby() {
-    let mut calibration = Calibration::new(2, Some(0.35));
-    assert_eq!(calibration.share, 0.35);
-    let (share, _) = run(&mut calibration, &mut || (1.0, 0.5));
-    assert!((share - 1.0 / 3.0).abs() < 0.06, "份额 {share}");
-    let report = calibration.report();
-    assert!(report.contains("0.35="), "{report}");
-    assert!(!report.contains("0.65="), "不应再扫全范围：{report}");
-    assert_eq!(calibration.settled_share(), Some(share));
-}
-
-#[test]
-fn three_devices_never_report_a_settled_share() {
-    let calibration = Calibration::new(3, Some(0.7));
-    assert!(calibration.finished());
-    assert_eq!(calibration.settled_share(), None);
-}
-
-#[test]
-fn scene_change_discards_the_window_but_still_terminates() {
-    let mut calibration = Calibration::new(2, None);
-    let mut frames = 0;
-    loop {
-        frames += 1;
-        assert!(frames < 8000, "画面一直在变也必须收敛");
-        let interval = period(calibration.share, 1.0, 1.0);
-        match calibration.observe(Some(interval), true) {
-            Step::Observe => {}
-            Step::Probe(share) => calibration.share = share,
-            Step::Done(_) => {
-                if calibration.finished() {
-                    break;
-                }
-            }
-        }
+    for _ in 0..400 {
+        step(&mut balancer, &[1.0, 1.0], HEIGHT);
     }
+    assert!(
+        (balancer.weights()[0] - 0.5).abs() < 0.05,
+        "画面变均衡后份额应当逐渐回到均分：{:?}",
+        balancer.weights()
+    );
 }
 
 #[test]
-fn slow_probes_end_early_so_a_bad_point_costs_little() {
-    // 极慢的试探点（250ms/帧）不该占满整个采样窗，否则一次试探就要卡好几秒。
-    let mut calibration = Calibration::new(2, None);
-    let mut frames = 0;
-    loop {
-        frames += 1;
-        assert!(frames < 200, "试探窗没有墙钟上限");
-        match calibration.observe(Some(Duration::from_millis(250)), false) {
-            Step::Observe => {}
-            Step::Probe(_) => break,
-            Step::Done(_) => panic!("预热阶段不该落定"),
-        }
+fn invalid_remembered_weights_fall_back_to_even_split() {
+    let mismatched = Balancer::new(2, Some(&[0.6, 0.2, 0.2]));
+    assert_eq!(mismatched.weights(), &[0.5, 0.5]);
+
+    let sanitized = Balancer::new(2, Some(&[2.0, 0.0]));
+    assert!((sanitized.weights().iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    assert!(
+        sanitized
+            .weights()
+            .iter()
+            .all(|&weight| weight >= MIN_SHARE)
+    );
+}
+
+#[test]
+fn single_device_needs_no_balance() {
+    let mut balancer = Balancer::new(1, None);
+    assert_eq!(balancer.weights(), &[1.0]);
+    for _ in 0..100 {
+        let loads = [Some(DeviceLoad {
+            rows: 1000,
+            elapsed: Duration::from_millis(5),
+        })];
+        assert_eq!(balancer.observe(&loads), None);
     }
-    let budget = WARMUP_FRAMES as usize + SETTLE_FRAMES as usize + 4;
-    assert!(frames <= budget, "用了 {frames} 帧，预算 {budget}");
+    assert_eq!(balancer.weights(), &[1.0]);
 }
 
 #[test]
-fn report_lists_every_probed_share() {
-    let mut calibration = Calibration::new(2, None);
-    let (_, _) = run(&mut calibration, &mut || (1.0, 1.0));
-    let report = calibration.report();
-    assert!(report.contains("0.50="), "{report}");
-    assert!(report.contains("0.35="), "{report}");
-    assert!(report.contains("0.65="), "{report}");
-}
-
-#[test]
-fn keeps_the_fastest_measured_point() {
-    let samples = vec![
-        Sample {
-            share: 0.5,
-            period: Duration::from_millis(30),
-        },
-        Sample {
-            share: 0.35,
-            period: Duration::from_millis(20),
-        },
-        Sample {
-            share: 0.65,
-            period: Duration::from_millis(40),
-        },
+fn slow_frames_close_the_window_early() {
+    let mut balancer = Balancer::new(2, None);
+    for _ in 0..WARMUP_FRAMES {
+        assert_eq!(step(&mut balancer, &[1.0, 1.0], HEIGHT), None);
+    }
+    let slow = [
+        Some(DeviceLoad {
+            rows: 500,
+            elapsed: Duration::from_secs(1),
+        }),
+        Some(DeviceLoad {
+            rows: 500,
+            elapsed: Duration::from_millis(500),
+        }),
     ];
-    assert_eq!(best_share(&samples), 0.35);
+    assert_eq!(balancer.observe(&slow), None, "至少要有两帧样本");
+    assert!(
+        balancer.observe(&slow).is_some(),
+        "两帧已经超过窗口时限，不该继续等满八帧"
+    );
 }
 
 #[test]
-fn refinement_moves_toward_the_faster_neighbour() {
-    let samples = vec![
-        Sample {
-            share: 0.3,
-            period: Duration::from_millis(28),
-        },
-        Sample {
-            share: 0.5,
-            period: Duration::from_millis(20),
-        },
-        Sample {
-            share: 0.7,
-            period: Duration::from_millis(34),
-        },
-    ];
-    let next = refine_share(&samples).expect("还有细分空间");
-    assert!(next > 0.3 && next < 0.5, "下一个试探点 {next}");
-}
-
-#[test]
-fn refinement_extrapolates_when_the_best_point_is_at_the_edge() {
-    let samples = vec![
-        Sample {
-            share: 0.3,
-            period: Duration::from_millis(40),
-        },
-        Sample {
-            share: 0.5,
-            period: Duration::from_millis(34),
-        },
-        Sample {
-            share: 0.7,
-            period: Duration::from_millis(28),
-        },
-    ];
-    let next = refine_share(&samples).expect("还有细分空间");
-    assert!(next > 0.7, "下一个试探点 {next}");
+fn incomplete_frame_skips_observation() {
+    let mut balancer = Balancer::new(2, None);
+    for _ in 0..(WARMUP_FRAMES + SAMPLE_FRAMES * 2) {
+        let loads = [
+            Some(DeviceLoad {
+                rows: 500,
+                elapsed: Duration::from_millis(5),
+            }),
+            None,
+        ];
+        assert_eq!(balancer.observe(&loads), None);
+    }
+    assert_eq!(balancer.weights(), &[0.5, 0.5]);
 }
 
 #[test]
 fn weights_stay_normalized_and_keep_a_floor() {
-    let weights = weights_for(0.0, 2);
+    let weights = normalize_weights(&[0.0, 0.0]);
     assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
-    assert!((weights[0] - MIN_SHARE).abs() < 1e-6);
-    assert_eq!(weights_for(0.4, 3), even_weights(3));
+    assert_eq!(weights, vec![0.5, 0.5]);
+
+    let weights = normalize_weights(&[10.0, 0.0, 0.0]);
+    assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    assert!(
+        weights.iter().all(|&weight| weight >= MIN_SHARE - 1e-6),
+        "{weights:?}"
+    );
+    assert!(weights[0] > 0.85, "{weights:?}");
 }
 
 #[test]

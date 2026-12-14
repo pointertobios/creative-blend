@@ -32,7 +32,7 @@ fn state_sections_round_trip_independently() {
     state.path_tracing.converge_blend_span = 128;
     state.gpu_balance = Some(GpuBalanceState {
         devices: vec!["Present".to_owned(), "Compute".to_owned()],
-        share: 0.62,
+        weights: vec![0.62, 0.38],
     });
 
     store
@@ -86,6 +86,42 @@ fn state_sections_round_trip_independently() {
             .unwrap(),
         state.gpu_balance
     );
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unreadable_section_falls_back_without_discarding_other_sections() {
+    let root = std::env::temp_dir().join(format!(
+        "creative-blend-gui-state-corrupt-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = GuiStateStore::open(&root).unwrap();
+    let mut state = GuiState::default();
+    state.path_tracing.samples = 17;
+    state.gpu_balance = Some(GpuBalanceState {
+        devices: vec!["Present".to_owned(), "Compute".to_owned()],
+        weights: vec![0.6, 0.4],
+    });
+    store
+        .save_sections(
+            &state,
+            &[GuiStateSection::PathTracing, GuiStateSection::GpuBalance],
+        )
+        .unwrap();
+    fs::write(
+        store.section_path(GuiStateSection::GpuBalance),
+        r#"{"schema_version":1,"data":{"devices":["Present","Compute"],"share":0.6}}"#,
+    )
+    .unwrap();
+
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.path_tracing.samples, 17);
+    assert_eq!(loaded.gpu_balance, None);
     drop(store);
     fs::remove_dir_all(root).unwrap();
 }

@@ -39,15 +39,22 @@ fn trace_frame_settings() -> (SharedView, PathTracingSettings, SharedScene) {
 
 #[test]
 fn remembered_balance_only_applies_to_the_same_devices() {
+    let weights = vec![0.62, 0.38];
     let balance = GpuBalanceState {
         devices: vec!["present".to_owned(), "compute".to_owned()],
-        share: 0.62,
+        weights: weights.clone(),
     };
     let same = ["present".to_owned(), "compute".to_owned()];
-    assert_eq!(remembered_share_for(Some(&balance), &same), Some(0.62));
+    assert_eq!(remembered_weights_for(Some(&balance), &same), Some(weights));
     let reordered = ["compute".to_owned(), "present".to_owned()];
-    assert_eq!(remembered_share_for(Some(&balance), &reordered), None);
-    assert_eq!(remembered_share_for(None, &same), None);
+    assert_eq!(remembered_weights_for(Some(&balance), &reordered), None);
+    assert_eq!(remembered_weights_for(None, &same), None);
+
+    let mismatched = GpuBalanceState {
+        devices: same.to_vec(),
+        weights: vec![1.0],
+    };
+    assert_eq!(remembered_weights_for(Some(&mismatched), &same), None);
 }
 
 #[test]

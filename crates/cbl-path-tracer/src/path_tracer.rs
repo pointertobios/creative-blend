@@ -1,4 +1,4 @@
-//! 多 GPU 路径追踪调度：帧序、提交节奏、发布与标定。
+//! 多 GPU 路径追踪调度：帧序、提交节奏、发布与行分工平衡。
 
 mod buffer;
 mod frame;
@@ -19,7 +19,7 @@ use glam::Mat4;
 use wgpu::{Backend, Device, Queue};
 
 use crate::{
-    balance::{self, Step},
+    balance::{self, DeviceLoad},
     guides::GuideFrame,
     profile::{message, profile_scope},
 };
@@ -129,27 +129,25 @@ impl Submission {
     }
 }
 
-/// 行分工与标定状态。
+/// 行分工与平衡状态。
 struct Balance {
-    /// 各设备承担的行份额；启动时沿用上次标定的份额，没有记忆值时均分。
-    weights: Vec<f32>,
-    /// 行分工标定的状态机；标定完成后不再改变份额。
-    calibration: balance::Calibration,
-    /// 标定结果是否已经交给调用方保存。
-    reported_share: Option<f32>,
-    /// 标定结果里待生效的份额，在发布之后统一应用，避免打断正在进行的发布时间。
-    pending_share: Option<f32>,
+    /// 按各设备实测负荷在运行中平滑调整份额的平衡器。
+    balancer: balance::Balancer,
+    /// 已经交给调用方保存的份额。
+    reported_weights: Vec<f32>,
+    /// 平衡器刚给出新份额，等下一帧生效时重置历史累积。
+    pending_balance: bool,
 }
 
 impl PathTracer {
     /// 创建路径追踪器。
     ///
-    /// `remembered_share` 是上次启动标定出的第一台设备行份额；给出时直接从该分工起步，标定
-    /// 只在它附近微调。设备数量不是两块时该值没有意义，会被忽略。
+    /// `remembered_weights` 是上次运行得到的各设备行份额；给出时从该分工起步，长度与设备数
+    /// 不符时退回均分。之后每帧按各设备实测负荷平滑调整。
     pub fn new(
         backend: Backend,
         gpus: Vec<(String, Arc<Device>, Arc<Queue>, bool)>,
-        remembered_share: Option<f32>,
+        remembered_weights: Option<&[f32]>,
     ) -> Self {
         let presenting = gpus
             .iter()
@@ -161,8 +159,8 @@ impl PathTracer {
                 GpuWorker::new(name, device, queue, presenting, backend)
             })
             .collect();
-        let weights = balance::weights_for(remembered_share.unwrap_or(0.5), workers.len());
-        let calibration = balance::Calibration::new(workers.len(), remembered_share);
+        let balancer = balance::Balancer::new(workers.len(), remembered_weights);
+        let reported_weights = balancer.weights().to_vec();
         Self {
             workers,
             presenting,
@@ -170,10 +168,9 @@ impl PathTracer {
             submission: Submission::new(),
             publication: Publication::new(),
             balance: Balance {
-                weights,
-                calibration,
-                reported_share: None,
-                pending_share: None,
+                balancer,
+                reported_weights,
+                pending_balance: false,
             },
         }
     }
@@ -224,8 +221,6 @@ impl PathTracer {
             converge_blend_span,
             tone_map_peak: frame.tone_map_peak,
         };
-        self.publication
-            .observe_scene(view_projection, key.width, key.height);
         if self.frames.last_key != Some(key) {
             self.frames.last_key = Some(key);
             log::info!(
@@ -267,9 +262,7 @@ impl PathTracer {
 
         // 分工变化会重置累积，必须在本帧计算行划分与缓冲之前生效：否则重置帧仍按旧划分
         // 提交，下一帧的静态历史就会缺少换手行的数据。
-        if let Some(share) = self.balance.pending_share.take() {
-            self.apply_share(share);
-        }
+        self.apply_pending_balance();
 
         let (width, height) = {
             let input = self
@@ -282,7 +275,7 @@ impl PathTracer {
         self.ensure_publish_buffers(width, height);
 
         let assignments: Vec<Option<Range<u32>>> =
-            balance::row_ranges(&self.balance.weights, height)
+            balance::row_ranges(self.balance.balancer.weights(), height)
                 .into_iter()
                 .map(Some)
                 .collect();
@@ -344,6 +337,10 @@ impl PathTracer {
         }
         if !submitted {
             return TraceStep::Busy;
+        }
+        // 发布后平衡出了新分工：下一帧会重置累积，不急着按旧分工再开一帧。
+        if self.balance.pending_balance {
+            return TraceStep::Submitted;
         }
 
         let saturated = self.workers.iter().enumerate().any(|(index, worker)| {
@@ -461,38 +458,33 @@ impl PathTracer {
         });
     }
 
-    /// 收下一帧的发布间隔，交给标定决定是否换分工。
-    ///
-    /// 换份额会让历史累积失效，所以只在启动后的标定阶段发生，标定完成后不再改动。
-    /// `scene_changed` 表示画面特征（视角或视口尺寸）与上一帧发布时不同。
-    fn calibrate(&mut self, interval: Option<Duration>, scene_changed: bool) {
-        if self.balance.calibration.finished() {
-            return;
-        }
-        match self.balance.calibration.observe(interval, scene_changed) {
-            Step::Observe => {}
-            Step::Probe(share) => self.balance.pending_share = Some(share),
-            Step::Done(share) => {
-                self.balance.pending_share = Some(share);
-                message(format!(
-                    "trace balance: samples {}",
-                    self.balance.calibration.report()
-                ));
-            }
+    /// 收下一帧各设备的实测负荷，交给平衡器决定是否调整分工。
+    fn adapt_balance(&mut self, frame_index: u32) {
+        let loads: Vec<Option<DeviceLoad>> = self
+            .workers
+            .iter()
+            .map(|worker| {
+                worker
+                    .load_for(frame_index)
+                    .map(|(rows, elapsed)| DeviceLoad { rows, elapsed })
+            })
+            .collect();
+        if self.balance.balancer.observe(&loads).is_some() {
+            self.balance.pending_balance = true;
         }
     }
 
-    /// 按第一台设备的份额改写全部分工，并重置历史累积。
-    fn apply_share(&mut self, share: f32) {
-        let weights = balance::weights_for(share, self.workers.len());
-        if weights == self.balance.weights {
+    /// 应用平衡器给出的新分工：旧分工的在飞帧与历史累积都作废。
+    fn apply_pending_balance(&mut self) {
+        if !self.balance.pending_balance {
             return;
         }
-        self.balance.weights = weights;
+        self.balance.pending_balance = false;
         self.restart_accumulation();
         message(format!(
-            "trace balance: {share:.2}; {}",
-            self.share_report()
+            "trace balance: {}; {}",
+            self.share_report(),
+            self.load_report()
         ));
     }
 
@@ -500,7 +492,7 @@ impl PathTracer {
     fn share_report(&self) -> String {
         self.workers
             .iter()
-            .zip(&self.balance.weights)
+            .zip(self.balance.balancer.weights())
             .map(|(worker, weight)| format!("{} {:.0}%", worker.name, weight * 100.0))
             .collect::<Vec<_>>()
             .join(", ")
@@ -516,7 +508,7 @@ impl PathTracer {
                 } else {
                     "compute"
                 };
-                match worker.last_load {
+                match worker.last_load() {
                     Some((rows, elapsed)) => format!(
                         "{} {role} {rows} rows {:.1} ms",
                         worker.name,
@@ -652,10 +644,7 @@ impl PathTracer {
             }
         }
         self.publication.last_publish_at = Some(now);
-        let scene_changed =
-            self.publication.published_scene != Some(self.publication.current_scene);
-        self.publication.published_scene = Some(self.publication.current_scene);
-        self.calibrate(interval, scene_changed);
+        self.adapt_balance(frame_index);
 
         *latest_frame.write().unwrap() = Some(LatestFrame {
             pixels: published_display,
@@ -699,21 +688,17 @@ impl PathTracer {
         self.publication.guide_frames.clear();
     }
 
-    /// 标定得出的份额有变化时交给调用方记住。
+    /// 平衡出新的份额时交给调用方记住。
     ///
-    /// 起手试探结束与复核结束各给出一次；只有两块计算设备才有需要记住的分工，其余情况始终
-    /// 返回 `None`。
-    pub fn take_balance_result(&mut self) -> Option<f32> {
-        let share = self.balance.calibration.settled_share()?;
-        if self
-            .balance
-            .reported_share
-            .is_some_and(|reported| (reported - share).abs() < f32::EPSILON)
-        {
+    /// 份额有变化时返回完整权重，否则返回 `None`。
+    pub fn take_balance_result(&mut self) -> Option<Vec<f32>> {
+        let weights = self.balance.balancer.weights();
+        if self.balance.reported_weights.as_slice() == weights {
             return None;
         }
-        self.balance.reported_share = Some(share);
-        Some(share)
+        let result = weights.to_vec();
+        self.balance.reported_weights = result.clone();
+        Some(result)
     }
 }
 

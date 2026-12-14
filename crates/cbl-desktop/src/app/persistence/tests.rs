@@ -39,13 +39,13 @@ fn gui_state_writer_flushes_every_queued_snapshot() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// 标定结果只收一次，并立即进入待持久化状态。
+/// 平衡结果只收一次，并立即进入待持久化状态。
 #[test]
-fn calibration_result_is_remembered_once() {
+fn balance_result_is_remembered_once() {
     let mut app = test_app(None);
     let result = GpuBalanceState {
         devices: vec!["present".to_owned(), "compute".to_owned()],
-        share: 0.62,
+        weights: vec![0.62, 0.38],
     };
     *app.world.balance_result.lock().unwrap() = Some(result.clone());
 
@@ -55,7 +55,7 @@ fn calibration_result_is_remembered_once() {
 
     app.adopt_gpu_balance_result();
     assert_eq!(
-        app.persistence.state.gpu_balance.as_ref().unwrap().share,
-        0.62
+        app.persistence.state.gpu_balance.as_ref().unwrap().weights,
+        vec![0.62, 0.38]
     );
 }

@@ -2,7 +2,6 @@
 
 use std::{sync::Arc, time::Instant};
 
-use glam::Mat4;
 use wgpu::Buffer;
 
 use crate::guides::{FrameCamera, GuideFrame};
@@ -20,14 +19,6 @@ pub struct LatestFrame {
     pub width: u32,
     pub height: u32,
     pub fps: f32,
-}
-
-/// 决定"画面开销是否可比"的最小特征：视投影与视口尺寸。标定用它判断两次发布之间有没有变化。
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct SceneSignature {
-    pub(super) view_projection: [[f32; 4]; 4],
-    pub(super) width: u32,
-    pub(super) height: u32,
 }
 
 /// 按帧序号奇偶保存已提交帧的引导线快照，与 `display` 的双缓冲一一对应。
@@ -52,7 +43,7 @@ impl GuideFrames {
     }
 }
 
-/// 发布状态：整帧吞吐、呈现缓冲与最近发布时的画面特征。
+/// 发布状态：整帧吞吐与呈现缓冲。
 pub(super) struct Publication {
     /// 上一次整帧发布完成的时刻，用于计算整帧吞吐。
     pub(super) last_publish_at: Option<Instant>,
@@ -62,10 +53,6 @@ pub(super) struct Publication {
     pub(super) published_frame: Option<u32>,
     /// 已提交帧的引导线快照，按帧序号奇偶保存。
     pub(super) guide_frames: GuideFrames,
-    /// 当前帧的画面特征（视投影与视口尺寸），用来判断两次发布之间画面有没有变。
-    pub(super) current_scene: SceneSignature,
-    /// 上一次发布时的画面特征。
-    pub(super) published_scene: Option<SceneSignature>,
 }
 
 impl Publication {
@@ -76,21 +63,6 @@ impl Publication {
             buffers: None,
             published_frame: None,
             guide_frames: GuideFrames::default(),
-            current_scene: SceneSignature {
-                view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-                width: 0,
-                height: 0,
-            },
-            published_scene: None,
         }
-    }
-
-    /// 记录本帧的画面特征，发布时用来判断两次发布之间画面有没有变。
-    pub(super) fn observe_scene(&mut self, view_projection: Mat4, width: u32, height: u32) {
-        self.current_scene = SceneSignature {
-            view_projection: view_projection.to_cols_array_2d(),
-            width,
-            height,
-        };
     }
 }

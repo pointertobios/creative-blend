@@ -41,9 +41,9 @@ pub(crate) struct WorldTaskSetup {
     pub present_interval: Arc<RwLock<Duration>>,
     pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     pub initial_commands: Vec<WorldCommand>,
-    /// 上次启动标定出的多卡行分工；设备组合一致时作为本次标定的起点。
+    /// 上次运行得到的多卡行分工；设备组合一致时作为本次调整的起点。
     pub remembered_balance: Option<GpuBalanceState>,
-    /// 本次标定完成后写回分工，由业务层持久化。
+    /// 行分工调整后写回，由业务层持久化。
     pub balance_result: Arc<Mutex<Option<GpuBalanceState>>>,
     /// 色调映射的目标峰值，相对 SDR 白；每帧交给路径追踪逐样本映射。
     pub tone_map_peak: f32,
@@ -58,14 +58,16 @@ pub(crate) fn spawn_world_task(
     handle.spawn(world_loop(setup, commands))
 }
 
-/// 只有设备组合完全一致时，上次标定的份额才有参考价值。
-pub(super) fn remembered_share_for(
+/// 只有设备组合完全一致时，上次运行得到的权重才有参考价值。
+pub(super) fn remembered_weights_for(
     balance: Option<&GpuBalanceState>,
     devices: &[String],
-) -> Option<f32> {
+) -> Option<Vec<f32>> {
     balance
-        .filter(|balance| balance.devices.as_slice() == devices)
-        .map(|balance| balance.share)
+        .filter(|balance| {
+            balance.devices.as_slice() == devices && balance.weights.len() == devices.len()
+        })
+        .map(|balance| balance.weights.clone())
 }
 
 /// 世界主循环：每个 tick 在 `spawn_blocking` 里构建几何并提交路径追踪，等待期间处理相机与
@@ -117,11 +119,16 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             crate::profile::message(format!("adapter {name} (presenting: {presenting})"));
         }
         let device_names: Vec<String> = gpu_workers.iter().map(|(name, ..)| name.clone()).collect();
-        let remembered_share = remembered_share_for(remembered_balance.as_ref(), &device_names);
-        if let Some(share) = remembered_share {
-            crate::profile::message(format!("gpu balance: reuse {share:.2}"));
+        let remembered_weights = remembered_weights_for(remembered_balance.as_ref(), &device_names);
+        if let Some(weights) = &remembered_weights {
+            let shares = weights
+                .iter()
+                .map(|weight| format!("{weight:.2}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::profile::message(format!("gpu balance: reuse {shares}"));
         }
-        let tracer = PathTracer::new(backend, gpu_workers, remembered_share);
+        let tracer = PathTracer::new(backend, gpu_workers, remembered_weights.as_deref());
         (tracer, device_names)
     })
     .await
@@ -221,10 +228,10 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
 
         let keep_going = match step {
             Some(step) => {
-                if let Some(share) = tracer.lock().unwrap().take_balance_result() {
+                if let Some(weights) = tracer.lock().unwrap().take_balance_result() {
                     *balance_result.lock().unwrap() = Some(GpuBalanceState {
                         devices: device_names.clone(),
-                        share,
+                        weights,
                     });
                 }
                 match step {
