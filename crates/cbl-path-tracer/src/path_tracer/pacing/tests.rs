@@ -113,7 +113,10 @@ fn predictor_starts_at_an_occupancy_floor_and_limits_unknown_growth() {
     predictor.set_viewport(1000, 800);
     let min_rows = predictor.min_rows();
     let first = predictor.plan(target, 0..800);
-    assert_eq!(first.rows, min_rows, "没有样本时先提交足够填满 GPU 的探测块");
+    assert_eq!(
+        first.rows, min_rows,
+        "没有样本时先提交足够填满 GPU 的探测块"
+    );
 
     let duration = actual_duration(0..first.rows);
     predictor.observe(ChunkSample {

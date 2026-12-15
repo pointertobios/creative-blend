@@ -7,12 +7,12 @@ edition = "2024"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 cosmic-text = "0.19.0"
 resvg = { version = "0.51.0", default-features = false }
-tracing = { version = "0.1.44", optional = true }
+tracy-client = { version = "0.19.1", features = ["ondemand", "fibers", "enable", "broadcast"], optional = true, default-features = false }
 wgpu = "31.0.1"
 winit = "0.30.13"
 
 [features]
-profile = ["dep:tracing"]
+profile = ["dep:tracy-client"]
 
 [dev-dependencies]
 naga = { version = "31.0.1", features = ["wgsl-in"] }

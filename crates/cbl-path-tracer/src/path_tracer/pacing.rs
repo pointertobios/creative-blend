@@ -150,9 +150,7 @@ impl ChunkPredictor {
     }
 
     fn predicted_cost(&self, range: Range<u32>, unknown_cost: f64) -> f64 {
-        range
-            .map(|row| self.row_cost(row, unknown_cost).0)
-            .sum()
+        range.map(|row| self.row_cost(row, unknown_cost).0).sum()
     }
 
     /// 某段行按当前剖面预计的 GPU 耗时。
@@ -214,10 +212,7 @@ impl ChunkPredictor {
         let unknown = self.unknown_cost();
         if target.is_zero() {
             let rows = self.last_rows.unwrap_or(min_rows).min(total).max(1);
-            let predicted = self.predicted_cost(
-                remaining.start..remaining.start + rows,
-                unknown,
-            );
+            let predicted = self.predicted_cost(remaining.start..remaining.start + rows, unknown);
             return ChunkPlan {
                 rows,
                 predicted: Duration::from_secs_f64(predicted),
@@ -254,8 +249,7 @@ impl ChunkPredictor {
             rows = rows.min(cap);
         }
         rows = rows.max(min_rows.min(total)).min(total).max(1);
-        let predicted =
-            self.predicted_cost(remaining.start..remaining.start + rows, unknown);
+        let predicted = self.predicted_cost(remaining.start..remaining.start + rows, unknown);
         ChunkPlan {
             rows,
             predicted: Duration::from_secs_f64(predicted),
@@ -279,9 +273,9 @@ impl ChunkPredictor {
         if self.profile.len() < end {
             self.profile.resize(end, 0.0);
         }
-        let unknown = self.fallback.map_or(sample_cost, |fallback| {
-            fallback * UNKNOWN_COST_SAFETY
-        });
+        let unknown = self
+            .fallback
+            .map_or(sample_cost, |fallback| fallback * UNKNOWN_COST_SAFETY);
         let mut known_count = 0_usize;
         for &cost in &self.profile[start..end] {
             if cost > 0.0 {
@@ -316,9 +310,8 @@ impl ChunkPredictor {
         } else {
             COST_FALL_GAIN
         };
-        self.fallback = Some(
-            (previous + (sample_cost - previous) * gain).clamp(MIN_ROW_COST, MAX_ROW_COST),
-        );
+        self.fallback =
+            Some((previous + (sample_cost - previous) * gain).clamp(MIN_ROW_COST, MAX_ROW_COST));
         self.last_rows = Some(count);
     }
 }

@@ -432,16 +432,17 @@ impl PathTracer {
             })
             .collect();
         if frame_index.is_multiple_of(PACING_REPORT_PERIOD) {
-            let target = self
-                .pacing()
-                .map_or_else(|| "unchunked".to_owned(), |pacing| {
+            let target = self.pacing().map_or_else(
+                || "unchunked".to_owned(),
+                |pacing| {
                     format!(
                         "chunk target {:.1} ms (interval {:.1} ms, present gpu {:.1} ms)",
                         pacing.chunk_target(true).as_secs_f64() * 1000.0,
                         pacing.frame_interval().as_secs_f64() * 1000.0,
                         pacing.present_gpu_time().as_secs_f64() * 1000.0,
                     )
-                });
+                },
+            );
             let cost = self.workers[self.presenting].pacing_report();
             let model = self.model.report();
             message(format!(

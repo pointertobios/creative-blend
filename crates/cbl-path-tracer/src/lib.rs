@@ -34,8 +34,7 @@ mod profile;
 mod scene;
 
 pub use bvh::{Aabb, Sbvh};
-pub use gpu_timer::{GpuFrameTiming, GpuProfiler};
-pub use present_pacing::PresentPacing;
+pub use gpu_timer::{GpuFrameTiming, GpuProfiler, GpuRegion};
 pub use guides::{FrameCamera, GuideFrame, GuideSegment};
 pub use path_tracer::{
     ChunkModelState, DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START,
@@ -44,6 +43,7 @@ pub use path_tracer::{
     MIN_REFLECTIONS, MIN_SAMPLES, PathTracer, PathTracingSettings, TraceFrame, TraceScene,
     TraceStep, TraceView,
 };
+pub use present_pacing::PresentPacing;
 pub use scene::{
     NO_TEXTURE, NORMAL_MODE_FLAT, NORMAL_MODE_MAP, NORMAL_MODE_VERTEX_FLAT,
     NORMAL_MODE_VERTEX_SMOOTH, REFLECTION_MODE_DIFFUSE, REFLECTION_MODE_GAUSSIAN,

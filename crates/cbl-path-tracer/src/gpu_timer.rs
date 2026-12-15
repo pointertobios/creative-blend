@@ -23,11 +23,50 @@ use wgpu::{
 };
 
 #[cfg(feature = "profile")]
-use tracing_tracy::client::{Client, GpuContext, GpuContextType, GpuSpan};
+use tracy_client::{Client, GpuContext, GpuContextType, GpuSpan};
 
 use crate::profile::profile_scope;
 #[cfg(feature = "profile")]
 use wgpu::PollType;
+
+/// GPU 测量区间，启用 `profile` feature 时在 Tracy 中显示为同名 GPU zone。
+pub struct GpuRegion {
+    #[cfg(feature = "profile")]
+    pub location: &'static tracy_client::SpanLocation,
+}
+
+/// 定义一组 GPU 测量区间，返回 `&'static [GpuRegion]`。
+///
+/// 每个区间的 Tracy 源位置只在首次使用时初始化一次，之后每次采样都复用同一个静态位置。
+#[cfg(feature = "profile")]
+#[macro_export]
+macro_rules! gpu_regions {
+    ($($name:literal),+ $(,)?) => {{
+        static REGIONS: ::std::sync::LazyLock<Vec<$crate::GpuRegion>> =
+            ::std::sync::LazyLock::new(|| {
+                vec![$(
+                    $crate::GpuRegion { location: ::tracy_client::span_location!($name) }
+                ),+]
+            });
+        &REGIONS[..]
+    }};
+}
+
+/// 定义一组 GPU 测量区间，返回 `&'static [GpuRegion]`。
+#[cfg(not(feature = "profile"))]
+#[macro_export]
+macro_rules! gpu_regions {
+    ($($name:literal),+ $(,)?) => {{
+        static REGIONS: ::std::sync::LazyLock<Vec<$crate::GpuRegion>> =
+            ::std::sync::LazyLock::new(|| {
+                vec![$({
+                    let _ = $name;
+                    $crate::GpuRegion {}
+                }),+]
+            });
+        &REGIONS[..]
+    }};
+}
 
 /// 回读槽位数量；同时在路上的 GPU 帧最多这么多。非呈现设备会一次排入多个分块，
 /// 槽位要覆盖这些尚未读取的提交。
@@ -50,17 +89,17 @@ impl GpuProfiler {
         Self { inner: None }
     }
 
-    /// `labels` 是每个测量区间的名称，区间数量超过 16 或设备不支持时间戳查询时不启用；
+    /// `regions` 是每个测量区间；区间数量超过 16 或设备不支持时间戳查询时不启用；
     /// `context_name` 是该 GPU 在 Tracy 中的上下文名称。
     pub fn new(
         device: &Device,
         queue: &Queue,
-        labels: &'static [&'static str],
+        regions: &'static [GpuRegion],
         backend: Backend,
         context_name: &str,
     ) -> Self {
         Self {
-            inner: Inner::new(device, queue, labels, backend, context_name),
+            inner: Inner::new(device, queue, regions, backend, context_name),
         }
     }
 
@@ -135,7 +174,7 @@ impl GpuProfiler {
 
 struct Inner {
     query_set: QuerySet,
-    labels: &'static [&'static str],
+    regions: &'static [GpuRegion],
     query_count: u32,
     byte_size: u64,
     period_ns: f64,
@@ -201,19 +240,19 @@ impl Inner {
     fn new(
         device: &Device,
         queue: &Queue,
-        labels: &'static [&'static str],
+        regions: &'static [GpuRegion],
         backend: Backend,
         context_name: &str,
     ) -> Option<Self> {
         let required = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        if !device.features().contains(required) || labels.is_empty() || labels.len() > 16 {
+        if !device.features().contains(required) || regions.is_empty() || regions.len() > 16 {
             return None;
         }
         let period_ns = f64::from(queue.get_timestamp_period());
         if !(period_ns > 0.0) {
             return None;
         }
-        let query_count = u32::try_from(labels.len() * 2).ok()?;
+        let query_count = u32::try_from(regions.len() * 2).ok()?;
         let byte_size = u64::from(query_count) * 8;
         let query_set = device.create_query_set(&QuerySetDescriptor {
             label: Some("gpu profiler"),
@@ -236,7 +275,7 @@ impl Inner {
         let _ = (backend, context_name);
         Some(Self {
             query_set,
-            labels,
+            regions,
             query_count,
             byte_size,
             period_ns,
@@ -279,7 +318,7 @@ impl Inner {
     }
 
     fn write_timestamp(&mut self, encoder: &mut CommandEncoder, region: usize, boundary: u32) {
-        if !self.active || region >= self.labels.len() {
+        if !self.active || region >= self.regions.len() {
             return;
         }
         let index = u32::try_from(region).expect("区间数量不超过 16") * 2 + boundary;
@@ -295,7 +334,7 @@ impl Inner {
         let connection = self.refresh_connection();
         let Self {
             query_set,
-            labels,
+            regions,
             query_count,
             byte_size,
             slots,
@@ -309,17 +348,17 @@ impl Inner {
         let slot = &mut slots[index];
         slot.mask = *mask;
         #[cfg(not(feature = "profile"))]
-        let _ = labels;
+        let _ = regions;
         #[cfg(feature = "profile")]
         {
             slot.spans.clear();
             slot.epoch = 0;
             if let (Some(epoch), Some(context)) = (connection, self.context.as_ref()) {
-                for (region, label) in labels.iter().enumerate() {
+                for (region, descriptor) in regions.iter().enumerate() {
                     if *mask & (0b11 << (region * 2)) != 0b11 << (region * 2) {
                         continue;
                     }
-                    let Ok(mut span) = context.span_alloc(label, "gpu", file!(), line!()) else {
+                    let Ok(mut span) = context.span(descriptor.location) else {
                         continue;
                     };
                     span.end_zone();
@@ -370,7 +409,7 @@ impl Inner {
                 .collect::<Vec<_>>();
             drop(mapped);
             slot.map.unmap();
-            let timing = timing_from_values(&values, self.labels.len(), self.period_ns, slot.mask);
+            let timing = timing_from_values(&values, self.regions.len(), self.period_ns, slot.mask);
             #[cfg(feature = "profile")]
             if slot.epoch != 0 && Some(slot.epoch) == connection {
                 for (region, span) in &slot.spans {

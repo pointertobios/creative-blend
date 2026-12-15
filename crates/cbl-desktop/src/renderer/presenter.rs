@@ -428,7 +428,20 @@ impl Presenter {
             let context_name = presenting_info.name.clone();
             handle.spawn_blocking(move || {
                 let profiler = profile_scope!("renderer.init.gpu_profiler", {
-                    GpuProfiler::new(&device, &queue, super::GPU_REGIONS, backend, &context_name)
+                    GpuProfiler::new(
+                        &device,
+                        &queue,
+                        cbl_path_tracer::gpu_regions!(
+                            "gpu.present",
+                            "gpu.overlay",
+                            "gpu.raster",
+                            "gpu.composite",
+                            "gpu.gui",
+                            "gpu.output",
+                        ),
+                        backend,
+                        &context_name,
+                    )
                 });
                 let _ = sender.send(profiler);
             });

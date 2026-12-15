@@ -77,17 +77,15 @@ impl PresentPacing {
             let mut last = self.last_present.lock().unwrap();
             if let Some(previous) = *last {
                 let interval = now.saturating_duration_since(previous);
-                let nominal = Duration::from_nanos(
-                    self.nominal_interval_ns.load(Ordering::Relaxed),
-                );
+                let nominal =
+                    Duration::from_nanos(self.nominal_interval_ns.load(Ordering::Relaxed));
                 let max_interval = nominal.mul_f32(MAX_FRAME_INTERVAL_SCALE);
                 if interval >= MIN_FRAME_INTERVAL && interval <= max_interval {
                     let current = self.frame_interval();
                     let smoothed = if current.is_zero() {
                         interval
                     } else {
-                        let seconds = current.as_secs_f64()
-                            * (1.0 - FRAME_INTERVAL_EMA_GAIN)
+                        let seconds = current.as_secs_f64() * (1.0 - FRAME_INTERVAL_EMA_GAIN)
                             + interval.as_secs_f64() * FRAME_INTERVAL_EMA_GAIN;
                         Duration::from_secs_f64(seconds)
                     };
@@ -105,8 +103,7 @@ impl PresentPacing {
         profile_scope!("pacing.record_present_gpu_time");
         let elapsed = elapsed.as_nanos().min(u64::MAX as u128) as f64;
         let current = self.present_gpu_ns.load(Ordering::Relaxed) as f64;
-        let updated =
-            current * (1.0 - PRESENT_GPU_EMA_GAIN) + elapsed * PRESENT_GPU_EMA_GAIN;
+        let updated = current * (1.0 - PRESENT_GPU_EMA_GAIN) + elapsed * PRESENT_GPU_EMA_GAIN;
         self.present_gpu_ns
             .store(updated.max(0.0) as u64, Ordering::Relaxed);
     }

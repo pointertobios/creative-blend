@@ -1,7 +1,8 @@
 //! CPU 性能分析作用域，由 Tracy 可视化。
 //!
-//! 启用 `profile` feature 时，[`profile_scope!`] 创建 tracing 作用域并由 [`init`] 安装的
-//! Tracy 订阅者记录；未启用时 [`profile_scope!`]、[`init`] 与 [`frame_mark`] 都不产生运行时代价。
+//! 启用 `profile` feature 时，[`profile_scope!`] 与 [`profile_span!`] 直接通过 tracy-client
+//! 创建作用域，每个调用点使用静态源位置；未启用时 [`profile_scope!`]、[`profile_span!`]、
+//! [`message`] 与 [`frame_mark`] 都不产生运行时代价。
 //!
 //! ```sh
 //! cargo run --features profile
@@ -10,16 +11,20 @@
 //! 启动后让 Tracy Profiler 连接到该进程即可查看分层的 CPU 作用域、帧时间与 GPU 阶段耗时；
 //! 不连接时客户端仍会运行，但不会记录任何数据。
 //!
+//! tracy-client 只启用 `enable`、`ondemand`、`fibers`、`broadcast`：系统级采样会持续产生
+//! 调用栈样本，profiler 为此向客户端查询符号，停止录制时连接上仍有未完成的查询就会报
+//! 连接丢失。
+//!
 //! 长任务可通过 [`register_task_row`] 注册为独立一行：注册后，该任务内进入的
 //! [`profile_scope!`] 作用域都记录在任务行上，未注册的短任务仍留在当前线程行。
 //!
 //! 任务行借 Tracy fiber 实现，fiber 的进入与退出必须在同一线程成对出现，因此作用域内不要
-//! 跨越 `await`；`tracing::span::Entered` 本身不是 `Send`，放进需要 `Send` 的任务里会直接
+//! 跨越 `await`；tracy-client 的作用域守卫不是 `Send`，放进需要 `Send` 的任务里会直接
 //! 编译失败。
 //!
 //! GPU 阶段耗时通过 GPU 时间戳查询采集，以 Tracy GPU zone 展示；每块适配器各有一个 GPU
 //! 上下文，其中的 zone 覆盖路径追踪的 `gpu.trace.geometry`、`gpu.trace.paths`，以及呈现
-//! 设备的 `gpu.present`、`gpu.overlay`、`gpu.gui`。
+//! 设备的 `gpu.present`、`gpu.overlay`、`gpu.raster`、`gpu.composite`、`gpu.gui`、`gpu.output`。
 
 #[cfg(feature = "profile")]
 use std::{
@@ -29,23 +34,19 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 #[cfg(feature = "profile")]
-use tracing_tracy::client::sys;
+use tracy_client::{Client, Span, SpanLocation, sys};
 
 #[cfg(feature = "profile")]
 macro_rules! profile_scope {
     ($name:literal) => {
         let _profile_task_row = $crate::profile::TaskRowScope::enter();
-        let _profile_span = ::tracing::info_span!($name).entered();
+        let _profile_span = $crate::profile::span(::tracy_client::span_location!($name));
     };
     ($name:literal, $body:block) => {{
         let _profile_task_row = $crate::profile::TaskRowScope::enter();
-        let _profile_span = ::tracing::info_span!($name).entered();
+        let _profile_span = $crate::profile::span(::tracy_client::span_location!($name));
         $body
     }};
-    ($name:literal, $($field:tt)+) => {
-        let _profile_task_row = $crate::profile::TaskRowScope::enter();
-        let _profile_span = ::tracing::info_span!($name, $($field)+).entered();
-    };
 }
 
 #[cfg(not(feature = "profile"))]
@@ -54,10 +55,17 @@ macro_rules! profile_scope {
     ($name:literal, $body:block) => {
         $body
     };
-    ($name:literal, $($field:tt)+) => {};
 }
 
 pub(crate) use profile_scope;
+
+/// 在给定的静态源位置开始一个 Tracy 作用域。
+#[cfg(feature = "profile")]
+pub(crate) fn span(location: &'static SpanLocation) -> Span {
+    Client::running()
+        .expect("Tracy 客户端必须处于运行状态")
+        .span(location, 0)
+}
 
 /// 长任务在 Tracy 中的独立行注册句柄；存活期间该任务的作用域都记录在任务行上。
 ///
@@ -169,7 +177,7 @@ fn current_task_row() -> Option<&'static CStr> {
 #[cfg(feature = "profile")]
 macro_rules! profile_span {
     ($name:literal) => {
-        ::tracing::info_span!($name).entered()
+        $crate::profile::span(::tracy_client::span_location!($name))
     };
 }
 
@@ -186,33 +194,21 @@ pub(crate) use profile_span;
 /// 向 Tracy 的时间线写入一条消息；未启用 `profile` feature 时为空操作。
 #[cfg(feature = "profile")]
 pub fn message(text: impl std::fmt::Display) {
-    ::tracing::info!("{text}");
+    if let Some(client) = Client::running() {
+        client.message(&text.to_string(), 0);
+    }
 }
 
 /// 向 Tracy 的时间线写入一条消息；未启用 `profile` feature 时为空操作。
 #[cfg(not(feature = "profile"))]
 pub fn message(_text: impl std::fmt::Display) {}
 
-/// 安装全局 Tracy 订阅者。未启用 `profile` feature 时为空操作。
-///
-/// 若进程已存在其他全局 tracing 订阅者，Tracy 接收不到数据，此时仅记录警告。
-#[cfg(feature = "profile")]
-pub fn init() {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let subscriber = tracing_subscriber::registry().with(tracing_tracy::TracyLayer::default());
-    if tracing::subscriber::set_global_default(subscriber).is_err() {
-        log::warn!("全局 tracing 订阅者已存在，Tracy 无法收集 profile");
-    }
-}
-
-#[cfg(not(feature = "profile"))]
-pub fn init() {}
-
 /// 标记一次呈现帧的结束，供 Tracy 统计帧时间。未启用 `profile` feature 时为空操作。
 #[cfg(feature = "profile")]
 pub fn frame_mark() {
-    tracing::event!(tracing::Level::INFO, tracy.frame_mark = true);
+    if let Some(client) = Client::running() {
+        client.frame_mark();
+    }
 }
 
 #[cfg(not(feature = "profile"))]

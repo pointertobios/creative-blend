@@ -546,7 +546,7 @@ impl GpuWorker {
             GpuProfiler::new(
                 &device,
                 &queue,
-                &["gpu.trace.geometry", "gpu.trace.paths"],
+                crate::gpu_regions!("gpu.trace.geometry", "gpu.trace.paths"),
                 backend,
                 &name,
             )
@@ -804,10 +804,10 @@ impl GpuWorker {
 
     /// 最近一块实测 GPU 耗时与预测器估计，用于诊断消息。
     pub(super) fn pacing_report(&self) -> String {
-        let per_row = self
-            .predictor
-            .seconds_per_row()
-            .map_or_else(|| "-".to_owned(), |cost| format!("{:.3} ms/row", cost * 1000.0));
+        let per_row = self.predictor.seconds_per_row().map_or_else(
+            || "-".to_owned(),
+            |cost| format!("{:.3} ms/row", cost * 1000.0),
+        );
         let last = self.last_chunk_gpu_time.map_or_else(
             || "-".to_owned(),
             |elapsed| format!("{:.2} ms", elapsed.as_secs_f64() * 1000.0),

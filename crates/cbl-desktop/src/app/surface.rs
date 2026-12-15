@@ -109,7 +109,6 @@ impl App {
         self.apply_viewport();
         self.request_surface_frame();
     }
-
 }
 
 /// 显示器刷新周期；平台未报告刷新率时按 60 Hz 计算。

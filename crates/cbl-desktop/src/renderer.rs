@@ -31,16 +31,6 @@ pub(crate) enum UserEvent {
     GuiReady(Box<cbl_uifw::Painter>),
 }
 
-/// 呈现阶段的 GPU 测量区间，名称即 Tracy 中的 GPU zone 名。
-const GPU_REGIONS: &[&str] = &[
-    "gpu.present",
-    "gpu.overlay",
-    "gpu.raster",
-    "gpu.composite",
-    "gpu.gui",
-    "gpu.output",
-];
-
 /// 窗口中的一块物理像素矩形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Viewport {

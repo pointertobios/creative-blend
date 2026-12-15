@@ -18,7 +18,6 @@ use winit::event_loop::{ControlFlow, EventLoop};
 
 fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
-    profile::init();
     let (runtime, gpu_prewarm) = app::start_runtime_and_prewarm();
     let event_loop = EventLoop::<renderer::UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
