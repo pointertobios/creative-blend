@@ -11,8 +11,8 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use cbl_path_tracer::{
-    DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START, DEFAULT_HISTORY_CAP,
-    DEFAULT_SAMPLES, MIN_REFLECTIONS,
+    ChunkModelState, DEFAULT_CONVERGE_BLEND_SPAN, DEFAULT_CONVERGE_BLEND_START,
+    DEFAULT_HISTORY_CAP, DEFAULT_SAMPLES, MIN_REFLECTIONS,
 };
 
 const SECTION_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +28,8 @@ pub struct GuiState {
     pub path_tracing: PathTracingGuiState,
     /// 上次启动标定出的多卡行分工，不属于用户设置。
     pub gpu_balance: Option<GpuBalanceState>,
+    /// 路径追踪分块模型持续在线学习得到的最新参数。
+    pub chunk_model: Option<ChunkModelState>,
 }
 
 /// 窗口的位置与大小（物理像素）；位置是窗口左上角在桌面坐标系中的坐标。
@@ -128,6 +130,7 @@ pub enum GuiStateSection {
     CameraSettingsMenu,
     PathTracing,
     GpuBalance,
+    ChunkModel,
 }
 
 #[derive(Clone)]
@@ -173,6 +176,7 @@ impl GuiStateStore {
             },
             path_tracing: self.load_or_default(GuiStateSection::PathTracing),
             gpu_balance: self.load_or_default(GuiStateSection::GpuBalance),
+            chunk_model: self.load_or_default(GuiStateSection::ChunkModel),
         })
     }
 
@@ -210,6 +214,9 @@ impl GuiStateStore {
                 }
                 GuiStateSection::GpuBalance => {
                     self.save_section(*section, &state.gpu_balance)?;
+                }
+                GuiStateSection::ChunkModel => {
+                    self.save_section(*section, &state.chunk_model)?;
                 }
             }
         }
@@ -261,6 +268,7 @@ impl GuiStateStore {
             GuiStateSection::CameraSettingsMenu => Path::new("interface/camera_settings_menu.json"),
             GuiStateSection::PathTracing => Path::new("path_tracing/settings.json"),
             GuiStateSection::GpuBalance => Path::new("path_tracing/gpu_balance.json"),
+            GuiStateSection::ChunkModel => Path::new("path_tracing/chunk_model.json"),
         };
         self.root.join(relative)
     }

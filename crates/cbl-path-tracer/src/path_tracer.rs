@@ -1,6 +1,7 @@
 //! 多 GPU 路径追踪调度：帧序、提交节奏、发布与行分工平衡。
 
 mod buffer;
+mod chunk_model;
 mod frame;
 mod pacing;
 mod publication;
@@ -21,19 +22,27 @@ use wgpu::{Backend, Device, Queue};
 use crate::{
     balance::{self, DeviceLoad},
     guides::GuideFrame,
+    present_pacing::PresentPacing,
     profile::{message, profile_scope},
 };
 
+use chunk_model::ChunkModel;
 use frame::{FrameParams, Frames, InputView, TraceInput, TraceKey};
-use pacing::{PACING_REPORT_PERIOD, Pacing, chunks_for, split_rows};
+use pacing::PACING_REPORT_PERIOD;
 use publication::Publication;
-use worker::{Chunk, GpuWorker, OpenFrame, OpenWorker, PresentTarget, WorkerFrame};
+use worker::{AdvanceOutcome, GpuWorker, OpenFrame, OpenWorker, PresentTarget, WorkerFrame};
 
+pub use chunk_model::ChunkModelState;
 pub use frame::{TraceFrame, TraceScene, TraceView};
 pub use publication::LatestFrame;
 
-/// 拿不到显示器刷新率时按 60 Hz 排队。
-const DEFAULT_PRESENT_INTERVAL: Duration = Duration::from_micros(16_667);
+/// 在线学习模型向桌面端提交参数快照的最小间隔。
+const CHUNK_MODEL_REPORT_INTERVAL: Duration = Duration::from_secs(4);
+
+/// 路径追踪计算着色器的 workgroup 形状；沿宽度铺满一个波前，使小分块也能按像素数
+/// 比例缩短执行时间，不被 8×8 布局中未使用的行拖长。
+pub(super) const WORKGROUP_SIZE_X: u32 = 64;
+pub(super) const WORKGROUP_SIZE_Y: u32 = 1;
 
 /// 每条采样路径允许的最小反射次数；1 次即主射线命中后直接按反射分布积分太阳光。
 pub const MIN_REFLECTIONS: u32 = 1;
@@ -98,8 +107,9 @@ pub enum TraceStep {
 }
 
 /// 多 GPU 采样调度：每块显卡各自维护历史缓冲与在飞提交，按自动平衡出的行份额分工；其中
-/// 一块设备负责呈现，其余设备的结果经宿主机回传到它的呈现缓冲。呈现设备的行按块提交，
-/// 这样界面自己的渲染 pass 不必排在整帧之后。
+/// 一块设备负责呈现，其余设备的结果经宿主机回传到它的呈现缓冲。给出呈现节奏时每次许可
+/// 只提交一个按目标帧间隔预测的分块，分块行数由持续在线学习的 CPU 小模型给出；不给呈现
+/// 节奏时整帧一次提交且不调用模型。
 pub struct PathTracer {
     workers: Vec<GpuWorker>,
     presenting: usize,
@@ -107,25 +117,21 @@ pub struct PathTracer {
     submission: Submission,
     publication: Publication,
     balance: Balance,
+    present_pacing: Option<Arc<PresentPacing>>,
+    model: ChunkModel,
+    model_reported_chunks: u64,
+    model_last_report: Instant,
 }
 
-/// 提交状态：显示刷新周期、正在按块提交的帧与上一次报告给 Tracy 的节奏。
+/// 提交状态：正在按块提交的帧。
 struct Submission {
-    /// 显示刷新周期，用来决定分块排队上限。
-    present_interval: Duration,
     /// 正在按块提交的帧；为 `None` 表示上一帧已经提交完毕。
     open: Option<OpenFrame>,
-    /// 已经报告给 Tracy 的（块数，在飞块数）；节奏变化时才再报一次。
-    pacing_reported: Option<(usize, usize)>,
 }
 
 impl Submission {
     fn new() -> Self {
-        Self {
-            present_interval: DEFAULT_PRESENT_INTERVAL,
-            open: None,
-            pacing_reported: None,
-        }
+        Self { open: None }
     }
 }
 
@@ -144,11 +150,19 @@ impl PathTracer {
     ///
     /// `remembered_weights` 是上次运行得到的各设备行份额；给出时从该分工起步，长度与设备数
     /// 不符时退回均分。之后每帧按各设备实测负荷平滑调整。
+    ///
+    /// `present_pacing` 是桌面端共享的呈现节奏；给出时每次调用 `render_frame` 只给每块
+    /// 设备提交一个按目标帧间隔预测的分块，`None` 时完全不按分块提交，整帧一次提交。
+    ///
+    /// `remembered_model` 是上次运行保存的 CPU 小模型参数；给出且结构匹配时继续在线学习。
     pub fn new(
         backend: Backend,
         gpus: Vec<(String, Arc<Device>, Arc<Queue>, bool)>,
         remembered_weights: Option<&[f32]>,
+        present_pacing: Option<Arc<PresentPacing>>,
+        remembered_model: Option<&ChunkModelState>,
     ) -> Self {
+        profile_scope!("trace.init");
         let presenting = gpus
             .iter()
             .position(|(_, _, _, presenting)| *presenting)
@@ -172,27 +186,22 @@ impl PathTracer {
                 reported_weights,
                 pending_balance: false,
             },
+            present_pacing,
+            model: ChunkModel::new(remembered_model),
+            model_reported_chunks: 0,
+            model_last_report: Instant::now(),
         }
     }
 
-    /// 告知显示的刷新周期，用来决定每个 tick 允许排队的路径追踪工作量。
-    ///
-    /// 排队上限是刷新周期的一部分，并夹在 `MIN_QUEUE_HORIZON` 与 `MAX_QUEUE_HORIZON`
-    /// 之间；目标块时长与在飞块数由它推出，因此界面自己的渲染 pass 只排在这么多工作之后，
-    /// 世界帧再重也不会让界面错过垂直同步。
-    pub fn set_present_interval(&mut self, present_interval: Duration) {
-        self.submission.present_interval = present_interval;
+    fn pacing(&self) -> Option<&PresentPacing> {
+        self.present_pacing.as_deref()
     }
 
-    /// 提交一个 tick 的帧。
+    /// 提交当前帧的一个分块阶段。
     ///
-    /// 呈现设备负责的行按块提交，块大小与在飞块数都按显示刷新周期算出（见
-    /// [`Self::set_present_interval`]），界面自己的渲染 pass 因此不必排在整帧之后。
-    /// 其余设备不分块：它们的队列与界面无关。
-    ///
-    /// 所有块都提交完毕时返回 [`TraceStep::Submitted`]，还有块在等完成回调时返回
-    /// [`TraceStep::Busy`]，调用方稍后重试即可；这里不会阻塞等待 GPU。已完成的帧会先被
-    /// 退休并发布。
+    /// 有呈现节奏时，每块活跃设备每次调用只提交一个按当前 EMA 帧间隔预测的分块；调用方
+    /// 每取得一个呈现许可调用一次即可。没有呈现节奏时每块设备一次提交整帧剩余行，不做
+    /// 任何分块。已完成的帧会先被退休并发布；这里不会阻塞等待 GPU。
     pub fn render_frame(
         &mut self,
         frame: TraceFrame,
@@ -222,6 +231,7 @@ impl PathTracer {
             tone_map_peak: frame.tone_map_peak,
         };
         if self.frames.last_key != Some(key) {
+            profile_scope!("trace.apply_input");
             self.frames.last_key = Some(key);
             log::info!(
                 "Path tracing scene updated: {}x{}, {} triangles, {reflections} reflections, {samples} samples, {history_cap} history cap, blend {converge_blend_start}+{converge_blend_span} samples",
@@ -291,7 +301,7 @@ impl PathTracer {
             .collect();
 
         // 每块参与本帧的设备都要有匹配当前场景的缓冲；重建意味着历史失效。
-        let rebuilt = {
+        let rebuilt = profile_scope!("trace.ensure_worker_buffers", {
             let input = self
                 .frames
                 .input
@@ -304,7 +314,7 @@ impl PathTracer {
                 }
             }
             rebuilt
-        };
+        });
         if rebuilt {
             log::info!("Path tracing scene buffers rebuilt");
             self.restart_accumulation();
@@ -319,62 +329,75 @@ impl PathTracer {
             }
         };
 
-        // 先补满在飞额度再退休上一帧：退休其它显卡的结果要阻塞世界线程回读，
-        // 提前提交的块能让呈现设备在这段时间里继续算。
-        for worker in &mut self.workers {
-            worker.poll_progress();
-        }
-        let submitted = match self.advance_open() {
-            Ok(submitted) => submitted,
-            Err(()) => return TraceStep::Failed,
+        let paced = self.present_pacing.is_some();
+        let guides = GuideFrame {
+            segments: frame.guides.clone(),
+            camera: frame.view.camera,
         };
-        if submitted {
-            self.close_open();
+
+        for index in 0..self.workers.len() {
+            let worker = &mut self.workers[index];
+            let model = &mut self.model;
+            worker.poll_progress(model);
+        }
+
+        let mut submitted_any = false;
+        let mut closed_this_call = false;
+        if self.submission.open.is_some() {
+            match self.advance_open() {
+                Ok(result) => {
+                    submitted_any = result.submitted_any;
+                    if result.all_submitted {
+                        self.close_open();
+                        closed_this_call = true;
+                    }
+                }
+                Err(()) => return TraceStep::Failed,
+            }
         }
         // 等所有设备都把同一帧算完再发布，否则各设备进度不同，屏幕上会同时出现不同帧的行。
         if let Some(completed) = self.retire_completed_frame(&present_target, &active) {
             self.publish(completed, &present_target, latest_frame);
         }
-        if !submitted {
-            return TraceStep::Busy;
-        }
-        // 发布后平衡出了新分工：下一帧会重置累积，不急着按旧分工再开一帧。
-        if self.balance.pending_balance {
-            return TraceStep::Submitted;
-        }
 
-        let saturated = self.workers.iter().enumerate().any(|(index, worker)| {
-            active.get(index).copied().unwrap_or(false) && worker.inflight.len() >= 2
-        });
-        if saturated {
-            return TraceStep::Busy;
-        }
-
-        self.open_frame(
-            GuideFrame {
-                segments: frame.guides.clone(),
-                camera: frame.view.camera,
-            },
-            &assignments,
-            &active,
-        );
-        match self.advance_open() {
-            Ok(true) => {
-                self.close_open();
-                TraceStep::Submitted
+        // 分块节奏下每次呈现许可只推进一块；刚提交完上一帧时把开下一帧留给下一个许可。
+        if self.submission.open.is_none() && (!paced || !closed_this_call) {
+            if self.balance.pending_balance {
+                return TraceStep::Busy;
             }
-            Ok(false) => TraceStep::Busy,
-            Err(()) => TraceStep::Failed,
+            let saturated = self.workers.iter().enumerate().any(|(index, worker)| {
+                active.get(index).copied().unwrap_or(false) && worker.inflight.len() >= 2
+            });
+            if saturated {
+                return TraceStep::Busy;
+            }
+            self.open_frame(guides, &assignments, &active);
+            match self.advance_open() {
+                Ok(result) => {
+                    submitted_any |= result.submitted_any;
+                    if result.all_submitted {
+                        self.close_open();
+                    }
+                }
+                Err(()) => return TraceStep::Failed,
+            }
+        }
+
+        if submitted_any {
+            TraceStep::Submitted
+        } else {
+            TraceStep::Busy
         }
     }
 
-    /// 用当前快照开始一帧：冻结输入、参数与引导线快照，并按上一帧实测耗时为呈现设备分块。
+    /// 用当前快照开始一帧：冻结输入、参数与引导线快照，按行份额初始化各设备的待提交行区间。
     fn open_frame(
         &mut self,
         guides: GuideFrame,
         assignments: &[Option<Range<u32>>],
         active: &[bool],
     ) {
+        profile_scope!("trace.open_frame");
         let input = self
             .frames
             .input
@@ -390,62 +413,39 @@ impl PathTracer {
             previous_view_projection: self.frames.previous_view_projection,
             read_index: self.frames.read_index,
         };
-        let geometry_needed = frame_index == 0 || camera_moved;
-        let pacing = Pacing::for_present_interval(self.submission.present_interval);
         let workers: Vec<OpenWorker> = self
             .workers
             .iter()
             .enumerate()
-            .map(|(index, worker)| {
+            .map(|(index, _worker)| {
                 let rows = assignments[index].clone().unwrap_or(0..0);
-                let count = if worker.presenting {
-                    chunks_for(
-                        worker.chunks_last_frame,
-                        worker.chunk_duration(),
-                        pacing.chunk,
-                    )
-                } else {
-                    1
-                };
-                let ranges = split_rows(&rows, count);
-                let chunks: Vec<Chunk> = ranges
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, rows)| Chunk {
-                        rows,
-                        geometry: index == 0 && geometry_needed,
-                    })
-                    .collect();
-                // 不参与本帧的设备直接视为提交完毕，否则永远等不到它的块。
-                let next = if active[index] { 0 } else { chunks.len() };
-                let per_chunk = worker.chunk_duration().unwrap_or(pacing.chunk);
                 OpenWorker {
                     active: active[index],
-                    depth: pacing.depth(per_chunk),
-                    rows,
-                    chunks,
-                    next,
+                    rows: rows.clone(),
+                    remaining: rows,
+                    // 不参与本帧的设备直接视为提交完毕，否则永远等不到它的块。
+                    finished_submitting: !active[index],
+                    submitted_chunks: 0,
                     last_done: None,
                     submitted_at: None,
                 }
             })
             .collect();
-        let presenting = &workers[self.presenting];
-        let summary = (presenting.chunks.len(), presenting.depth);
-        // 节奏变化时立刻报一次，另外定期重报：连上 Tracy 之前发的会丢，只报变化就再也看不到了。
-        if self.submission.pacing_reported != Some(summary)
-            || self.frames.index.is_multiple_of(PACING_REPORT_PERIOD)
-        {
-            self.submission.pacing_reported = Some(summary);
-            let per_chunk = self.workers[self.presenting]
-                .chunk_duration()
-                .unwrap_or(pacing.chunk);
+        if frame_index.is_multiple_of(PACING_REPORT_PERIOD) {
+            let target = self
+                .pacing()
+                .map_or_else(|| "unchunked".to_owned(), |pacing| {
+                    format!(
+                        "chunk target {:.1} ms (interval {:.1} ms, present gpu {:.1} ms)",
+                        pacing.chunk_target(true).as_secs_f64() * 1000.0,
+                        pacing.frame_interval().as_secs_f64() * 1000.0,
+                        pacing.present_gpu_time().as_secs_f64() * 1000.0,
+                    )
+                });
+            let cost = self.workers[self.presenting].pacing_report();
+            let model = self.model.report();
             message(format!(
-                "trace pacing: {} chunks x {:.1} ms, {} in flight (horizon {:.1} ms); {}; {}",
-                summary.0,
-                per_chunk.as_secs_f64() * 1000.0,
-                summary.1,
-                pacing.horizon.as_secs_f64() * 1000.0,
+                "trace pacing: {target}; present {cost}; {model}; {}; {}",
                 self.share_report(),
                 self.load_report()
             ));
@@ -460,13 +460,18 @@ impl PathTracer {
 
     /// 收下一帧各设备的实测负荷，交给平衡器决定是否调整分工。
     fn adapt_balance(&mut self, frame_index: u32) {
+        profile_scope!("trace.adapt_balance");
         let loads: Vec<Option<DeviceLoad>> = self
             .workers
             .iter()
             .map(|worker| {
                 worker
                     .load_for(frame_index)
-                    .map(|(rows, elapsed)| DeviceLoad { rows, elapsed })
+                    .map(|(rows, chunks, elapsed)| DeviceLoad {
+                        rows,
+                        chunks,
+                        elapsed,
+                    })
             })
             .collect();
         if self.balance.balancer.observe(&loads).is_some() {
@@ -479,6 +484,7 @@ impl PathTracer {
         if !self.balance.pending_balance {
             return;
         }
+        profile_scope!("trace.apply_pending_balance");
         self.balance.pending_balance = false;
         self.restart_accumulation();
         message(format!(
@@ -509,8 +515,8 @@ impl PathTracer {
                     "compute"
                 };
                 match worker.last_load() {
-                    Some((rows, elapsed)) => format!(
-                        "{} {role} {rows} rows {:.1} ms",
+                    Some((rows, chunks, elapsed)) => format!(
+                        "{} {role} {rows} rows {chunks} chunks {:.1} ms",
                         worker.name,
                         elapsed.as_secs_f64() * 1000.0
                     ),
@@ -521,11 +527,24 @@ impl PathTracer {
             .join(", ")
     }
 
-    /// 给正在提交的帧补满每块设备的在飞额度；返回是否所有块都已提交。
-    fn advance_open(&mut self) -> Result<bool, ()> {
-        let advanced = match self.submission.open.as_mut() {
-            Some(open) => open.advance(&mut self.workers),
-            None => return Ok(true),
+    /// 给正在提交的帧推进一个分块阶段；返回是否有分块提交以及整帧是否已提交完。
+    fn advance_open(&mut self) -> Result<AdvanceOutcome, ()> {
+        profile_scope!("trace.advance_open");
+        let advanced = {
+            let Self {
+                workers,
+                submission,
+                present_pacing,
+                model,
+                ..
+            } = self;
+            match submission.open.as_mut() {
+                Some(open) => open.advance(workers, present_pacing.as_deref(), model),
+                None => Ok(AdvanceOutcome {
+                    all_submitted: true,
+                    submitted_any: false,
+                }),
+            }
         };
         if advanced.is_err() {
             log::error!("呈现设备无法提交路径追踪分块，停止渲染");
@@ -539,6 +558,7 @@ impl PathTracer {
         let Some(open) = self.submission.open.take() else {
             return;
         };
+        profile_scope!("trace.close_open");
         let OpenFrame {
             input,
             params,
@@ -558,9 +578,9 @@ impl PathTracer {
             self.workers[index].inflight.push(WorkerFrame {
                 frame_index,
                 rows: state.rows,
+                chunks: state.submitted_chunks,
                 done,
                 submitted_at: state.submitted_at.unwrap_or_else(Instant::now),
-                chunks: u32::try_from(state.chunks.len()).unwrap_or(1),
             });
         }
         self.frames.read_index = 1 - params.read_index;
@@ -676,6 +696,7 @@ impl PathTracer {
     /// 只在历史缓冲失效时调用：场景缓冲重建或自动平衡改了行分工。仅相机或参数变化不重置，
     /// 否则时序积累与分块提交都会被打断。
     fn restart_accumulation(&mut self) {
+        profile_scope!("trace.restart_accumulation");
         self.submission.open = None;
         self.frames.index = 0;
         self.frames.read_index = 0;
@@ -699,6 +720,23 @@ impl PathTracer {
         let result = weights.to_vec();
         self.balance.reported_weights = result.clone();
         Some(result)
+    }
+
+    /// 生成在线模型的参数快照供桌面端持久化。
+    ///
+    /// 平时按 [`CHUNK_MODEL_REPORT_INTERVAL`] 节流；退出时 `force` 返回尚未保存的最新权重。
+    pub fn take_chunk_model_state(&mut self, force: bool) -> Option<ChunkModelState> {
+        profile_scope!("trace.take_chunk_model_state");
+        let chunks = self.model.trained_chunks();
+        if chunks == self.model_reported_chunks {
+            return None;
+        }
+        if !force && self.model_last_report.elapsed() < CHUNK_MODEL_REPORT_INTERVAL {
+            return None;
+        }
+        self.model_reported_chunks = chunks;
+        self.model_last_report = Instant::now();
+        Some(self.model.state())
     }
 }
 

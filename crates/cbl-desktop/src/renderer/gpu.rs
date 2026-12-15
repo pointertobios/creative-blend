@@ -79,11 +79,8 @@ impl GpuPrewarm {
     }
 }
 
-/// 启用 `profile` 且适配器支持时请求 GPU 计时特性，否则不请求。
+/// 适配器支持时请求 GPU 计时特性；分块大小预测始终需要真实 GPU 耗时，`profile` 也复用它。
 fn timestamp_features(adapter: &wgpu::Adapter) -> Features {
-    if !cfg!(feature = "profile") {
-        return Features::empty();
-    }
     let timestamp_queries = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     if adapter.features().contains(timestamp_queries) {
         timestamp_queries

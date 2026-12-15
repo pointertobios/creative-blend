@@ -6,8 +6,8 @@ use std::{
 };
 
 use cbl_path_tracer::{
-    FrameCamera, LatestFrame, PathTracer, PathTracingSettings, TraceFrame, TraceScene, TraceStep,
-    TraceView,
+    ChunkModelState, FrameCamera, LatestFrame, PathTracer, PathTracingSettings, PresentPacing,
+    TraceFrame, TraceScene, TraceStep, TraceView,
 };
 use tokio::{runtime::Handle, sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
@@ -23,11 +23,6 @@ use super::{EntityMesh, SceneNode, SharedScene, SharedView, World, WorldCommand}
 const MAX_WORLD_TICK: Duration = Duration::from_millis(50);
 /// 尚无有效视口尺寸时世界循环的休眠间隔，避免空转。
 const IDLE_SLEEP: Duration = Duration::from_millis(16);
-/// 追踪器还在等块完成回调时的休眠间隔；回调在下一轮的非阻塞检查中被读取。
-///
-/// 把块喂给 GPU 只能在这个循环里做，所以这个间隔同时是"一块最多白等多久"的上限：
-/// 块被抽干时 GPU 的空转时间约等于它。
-const BUSY_SLEEP: Duration = Duration::from_millis(1);
 
 /// 启动后台世界任务所需的共享资源与初始命令。
 pub(crate) struct WorldTaskSetup {
@@ -37,14 +32,18 @@ pub(crate) struct WorldTaskSetup {
     /// 发布给业务层的场景快照。
     pub scene: SharedScene,
     pub settings: Arc<RwLock<PathTracingSettings>>,
-    /// 显示刷新周期；分块排队上限按它算，界面才不会排在路径追踪整帧之后。
-    pub present_interval: Arc<RwLock<Duration>>,
+    /// 与呈现层共享的呈现节奏；每取得一个呈现许可才提交下一个分块。
+    pub present_pacing: Arc<PresentPacing>,
     pub latest_frame: Arc<RwLock<Option<LatestFrame>>>,
     pub initial_commands: Vec<WorldCommand>,
     /// 上次运行得到的多卡行分工；设备组合一致时作为本次调整的起点。
     pub remembered_balance: Option<GpuBalanceState>,
     /// 行分工调整后写回，由业务层持久化。
     pub balance_result: Arc<Mutex<Option<GpuBalanceState>>>,
+    /// 上次运行保存的分块模型参数。
+    pub remembered_chunk_model: Option<ChunkModelState>,
+    /// 模型在线学习后的参数快照写回，由业务层持久化。
+    pub chunk_model_result: Arc<Mutex<Option<ChunkModelState>>>,
     /// 色调映射的目标峰值，相对 SDR 白；每帧交给路径追踪逐样本映射。
     pub tone_map_peak: f32,
 }
@@ -81,11 +80,13 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         view,
         scene,
         settings,
-        present_interval,
+        present_pacing,
         latest_frame,
         initial_commands,
         remembered_balance,
         balance_result,
+        remembered_chunk_model,
+        chunk_model_result,
         tone_map_peak,
     } = setup;
     let mut world = World::default();
@@ -96,6 +97,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             return;
         }
     }
+    let tracer_pacing = present_pacing.clone();
     let (tracer, device_names) = tokio::task::spawn_blocking(move || {
         profile_scope!("world.gpu_workers_init");
         let PresentedGpu {
@@ -128,7 +130,13 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
                 .join(", ");
             crate::profile::message(format!("gpu balance: reuse {shares}"));
         }
-        let tracer = PathTracer::new(backend, gpu_workers, remembered_weights.as_deref());
+        let tracer = PathTracer::new(
+            backend,
+            gpu_workers,
+            remembered_weights.as_deref(),
+            Some(tracer_pacing),
+            remembered_chunk_model.as_ref(),
+        );
         (tracer, device_names)
     })
     .await
@@ -136,16 +144,7 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
     let tracer = Arc::new(Mutex::new(tracer));
     let mut last_tick = Instant::now();
 
-    loop {
-        let trace_settings = profile_scope!("world.settings_read", { *settings.read().unwrap() });
-        let present_interval = *present_interval.read().unwrap();
-        let now = Instant::now();
-        let dt = now
-            .duration_since(last_tick)
-            .min(MAX_WORLD_TICK)
-            .as_secs_f32();
-        last_tick = now;
-
+    'world: loop {
         let has_view = {
             let view = view.read().unwrap();
             view.width != 0 && view.height != 0
@@ -158,6 +157,15 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
                     break;
                 }
             }
+            profile_scope!("world.discard_pending_frames", {
+                present_pacing.discard_pending_frames();
+            });
+            let now = Instant::now();
+            let dt = now
+                .duration_since(last_tick)
+                .min(MAX_WORLD_TICK)
+                .as_secs_f32();
+            last_tick = now;
             advance_camera(&view, dt, play_mode, &play);
             if stop {
                 break;
@@ -166,9 +174,43 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             continue;
         }
 
+        // 等待下一个呈现许可；期间照常处理命令，避免界面交互被帧节奏挡住。
+        let mut stop = false;
+        loop {
+            tokio::select! {
+                _ = present_pacing.wait_for_frame() => break,
+                command = commands.recv() => match command {
+                    Some(command) => {
+                        if profile_scope!("world.wait_frame_command", {
+                            apply_command(&mut world, &view, &mut play, &mut play_mode, command)
+                        }) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        stop = true;
+                        break;
+                    }
+                },
+            }
+        }
+        if stop {
+            break 'world;
+        }
+
+        let trace_settings = profile_scope!("world.settings_read", { *settings.read().unwrap() });
+        let now = Instant::now();
+        let dt = now
+            .duration_since(last_tick)
+            .min(MAX_WORLD_TICK)
+            .as_secs_f32();
+        last_tick = now;
+        advance_camera(&view, dt, play_mode, &play);
+
         // 几何构建与路径追踪提交都在阻塞线程上完成；等待期间应用与它们无关的
         // 相机与移动命令，世界命令推迟到取回世界对象之后。
-        let join = {
+        let mut join = {
             let tracer = tracer.clone();
             let latest_frame = latest_frame.clone();
             let frame_view = view.clone();
@@ -188,28 +230,32 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
                     profile_scope!("world.render_frame");
                     let mut tracer =
                         profile_scope!("world.tracer_lock", { tracer.lock().unwrap() });
-                    tracer.set_present_interval(present_interval);
                     tracer.render_frame(frame, &latest_frame)
                 });
                 (world, step)
             })
         };
 
-        let mut stop = false;
         let mut pending = Vec::new();
-        profile_scope!("world.commands", {
-            while let Ok(command) = commands.try_recv() {
-                if needs_world(&command) {
-                    pending.push(command);
-                } else if apply_view_command(&view, &mut play, &mut play_mode, command) {
-                    stop = true;
-                    break;
-                }
+        let join_result = loop {
+            if stop {
+                break join.await;
             }
-        });
-        advance_camera(&view, dt, play_mode, &play);
-
-        let (restored_world, step) = match join.await {
+            tokio::select! {
+                result = &mut join => break result,
+                command = commands.recv() => match command {
+                    Some(command) => {
+                        if needs_world(&command) {
+                            pending.push(command);
+                        } else if apply_view_command(&view, &mut play, &mut play_mode, command) {
+                            stop = true;
+                        }
+                    }
+                    None => stop = true,
+                },
+            }
+        };
+        let (restored_world, step) = match join_result {
             Ok(result) => result,
             Err(error) => {
                 log::error!("世界帧任务失败：{error}");
@@ -218,35 +264,33 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
         };
         world = restored_world;
         if !stop {
-            for command in pending {
-                if apply_command(&mut world, &view, &mut play, &mut play_mode, command) {
-                    stop = true;
-                    break;
+            profile_scope!("world.apply_pending_commands", {
+                for command in pending {
+                    if apply_command(&mut world, &view, &mut play, &mut play_mode, command) {
+                        stop = true;
+                        break;
+                    }
                 }
-            }
+            });
         }
 
         let keep_going = match step {
             Some(step) => {
-                if let Some(weights) = tracer.lock().unwrap().take_balance_result() {
-                    *balance_result.lock().unwrap() = Some(GpuBalanceState {
-                        devices: device_names.clone(),
-                        weights,
-                    });
-                }
-                match step {
-                    TraceStep::Submitted => true,
-                    TraceStep::Busy => {
-                        tokio::time::sleep(BUSY_SLEEP).await;
-                        true
+                let mut tracer = profile_scope!("world.tracer_lock", { tracer.lock().unwrap() });
+                profile_scope!("world.collect_results", {
+                    if let Some(weights) = tracer.take_balance_result() {
+                        *balance_result.lock().unwrap() = Some(GpuBalanceState {
+                            devices: device_names.clone(),
+                            weights,
+                        });
                     }
-                    TraceStep::Failed => false,
-                }
+                    if let Some(state) = tracer.take_chunk_model_state(false) {
+                        *chunk_model_result.lock().unwrap() = Some(state);
+                    }
+                });
+                !matches!(step, TraceStep::Failed)
             }
-            None => {
-                tokio::time::sleep(IDLE_SLEEP).await;
-                true
-            }
+            None => true,
         };
         if !keep_going {
             stop = true;
@@ -255,6 +299,11 @@ async fn world_loop(setup: WorldTaskSetup, mut commands: UnboundedReceiver<World
             break;
         }
     }
+    profile_scope!("world.finalize_chunk_model", {
+        if let Some(state) = tracer.lock().unwrap().take_chunk_model_state(true) {
+            *chunk_model_result.lock().unwrap() = Some(state);
+        }
+    });
 }
 
 /// 命令是否要修改世界状态；这类命令必须在阻塞任务结束、世界对象取回后再应用。

@@ -1,10 +1,11 @@
-//! 呈现层与表面取图：后台取图任务、表面尺寸重建与刷新节奏估计。
+//! 呈现层与表面取图：后台取图任务、表面尺寸重建与呈现节奏。
 
 use std::{
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use cbl_path_tracer::PresentPacing;
 use wgpu::CurrentSurfaceTexture;
 use winit::{event_loop::EventLoopProxy, window::Window};
 
@@ -17,18 +18,14 @@ use super::App;
 
 /// 拿不到显示器刷新率时按 60 Hz 计算刷新周期。
 const DEFAULT_PRESENT_INTERVAL: Duration = Duration::from_micros(16_667);
-/// 交换链节奏估计接受的间隔范围：低于下限的多半是同一帧里的连续取图，
-/// 高于上限的多半是被卡顿或最小化拖慢的间隔。
-const MIN_SWAPCHAIN_INTERVAL: Duration = Duration::from_millis(4);
-const MAX_SWAPCHAIN_INTERVAL: Duration = Duration::from_millis(40);
 /// 取图超时或被遮挡后的重试间隔。
 pub(super) const SURFACE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// 呈现层与表面取图状态。
 pub(super) struct SurfaceState {
     pub(super) presenter: Option<Presenter>,
-    /// 显示刷新周期；世界任务按它算路径追踪的排队上限。
-    pub(super) interval: Arc<RwLock<Duration>>,
+    /// 与呈现层及世界任务共享的呈现节奏：每次呈现更新 EMA 帧间隔并释放分块许可。
+    pub(super) pacing: Arc<PresentPacing>,
     /// 供后台取图任务把结果送回事件循环；单元测试不创建窗口时为 `None`。
     pub(super) proxy: Option<EventLoopProxy<UserEvent>>,
     /// 后台取图任务是否正在进行。
@@ -41,10 +38,6 @@ pub(super) struct SurfaceState {
     pub(super) retry_at: Option<Instant>,
     /// 窗口就绪前在后台线程预热的呈现资源；`resumed` 里取出等待。
     prewarm: Option<std::sync::mpsc::Receiver<Option<GpuPrewarm>>>,
-    /// 实测的交换链节奏（相邻两次取图的间隔），优先于平台报告的刷新率。
-    swapchain_interval: Option<Duration>,
-    /// 上一次取到表面纹理的时刻，用于测量交换链节奏。
-    last_acquire_at: Option<Instant>,
 }
 
 impl SurfaceState {
@@ -54,15 +47,13 @@ impl SurfaceState {
     ) -> Self {
         Self {
             presenter: None,
-            interval: Arc::new(RwLock::new(DEFAULT_PRESENT_INTERVAL)),
+            pacing: Arc::new(PresentPacing::new(DEFAULT_PRESENT_INTERVAL)),
             proxy,
             acquiring: false,
             acquired: None,
             pending_resize: None,
             retry_at: None,
             prewarm,
-            swapchain_interval: None,
-            last_acquire_at: None,
         }
     }
 
@@ -119,56 +110,12 @@ impl App {
         self.request_surface_frame();
     }
 
-    /// 重新确定呈现节奏：优先用实测的交换链节奏，其次才用平台报告的刷新率。
-    ///
-    /// 变了才记录消息，避免每帧刷屏。
-    pub(super) fn update_present_interval(&mut self) {
-        let Some(window) = self.window.handle.as_ref() else {
-            return;
-        };
-        let interval = self
-            .surface
-            .swapchain_interval
-            .unwrap_or_else(|| present_interval(window));
-        let mut stored = self.surface.interval.write().unwrap();
-        if *stored != interval {
-            profile::message(format!(
-                "display: {:.1} Hz",
-                1.0 / interval.as_secs_f64().max(f64::EPSILON)
-            ));
-            *stored = interval;
-        }
-    }
-
-    /// 用相邻两次取图的间隔更新交换链节奏估计。
-    ///
-    /// 平台报告的刷新率常常高于合成器实际的呈现节奏（高刷屏按 60 Hz 合成），真正决定
-    /// "界面最多等多久"的是这个间隔。
-    pub(super) fn observe_swapchain_frame(&mut self) {
-        let now = Instant::now();
-        let previous = self.surface.last_acquire_at.replace(now);
-        let Some(previous) = previous else {
-            return;
-        };
-        let interval = now.saturating_duration_since(previous);
-        if !(MIN_SWAPCHAIN_INTERVAL..=MAX_SWAPCHAIN_INTERVAL).contains(&interval) {
-            return;
-        }
-        let interval = interval.as_secs_f32();
-        self.surface.swapchain_interval = Some(match self.surface.swapchain_interval {
-            Some(estimated) => {
-                Duration::from_secs_f32(estimated.as_secs_f32() * 0.8 + interval * 0.2)
-            }
-            None => Duration::from_secs_f32(interval),
-        });
-        self.update_present_interval();
-    }
 }
 
 /// 显示器刷新周期；平台未报告刷新率时按 60 Hz 计算。
 ///
-/// 世界任务按它决定路径追踪的排队上限，界面才不会排在整帧之后错过垂直同步。
-fn present_interval(window: &Window) -> Duration {
+/// 第一次呈现之前用它作为呈现节奏的初始 EMA 帧间隔。
+pub(super) fn present_interval(window: &Window) -> Duration {
     window
         .current_monitor()
         .and_then(|monitor| monitor.refresh_rate_millihertz())

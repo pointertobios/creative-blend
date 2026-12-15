@@ -10,8 +10,8 @@ struct Camera {
     path_settings: vec4<u32>,
     /// `x` 历史累积的样本上限、`y` 与 `z` 是交叉淡入的起点与跨度，`w` 是色调映射的峰值。
     path_parameters: vec4<f32>,
-    /// `x` 本次调度的起始像素行，`y` 本次调度的行数；`z` 本设备负责的起始像素行，`w` 行数。
-    /// 几何阶段按整段调度，`trace` 按块调度。
+    /// `x` 本次分块的起始像素行，`y` 本次分块的行数；`z` 本设备负责的起始像素行，`w` 行数。
+    /// 几何阶段与 `trace` 都按当前分块调度，`z`/`w` 只用于历史采样的设备边界校验。
     row_bounds: vec4<u32>,
 };
 
@@ -977,14 +977,14 @@ fn tonemap(linear: vec3<f32>, peak: f32) -> vec3<f32> {
 /// 追踪每个像素的中心主射线，把命中距离写入 `next_positions.x`（未命中为 -1），
 /// 并把未翻转的几何法线与材质写入 `next_guides`，供 `trace` 直接复用为历史锚点。
 /// 仅在场景重建或相机移动时调度。
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(64, 1)
 fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
     let height = camera.viewport_frame.y;
-    if invocation.x >= width || invocation.y >= camera.row_bounds.w {
+    if invocation.x >= width || invocation.y >= camera.row_bounds.y {
         return;
     }
-    let y = camera.row_bounds.z + invocation.y;
+    let y = camera.row_bounds.x + invocation.y;
     let pixel_index = y * width + invocation.x;
     let pixel_center = vec2<f32>(f32(invocation.x), f32(y)) + vec2<f32>(0.5);
     let ndc = vec2<f32>(
@@ -1009,7 +1009,7 @@ fn geometry(@builtin(global_invocation_id) invocation: vec3<u32>) {
     next_guides[pixel_index] = guide;
 }
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(64, 1)
 fn trace(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let width = camera.viewport_frame.x;
     let height = camera.viewport_frame.y;

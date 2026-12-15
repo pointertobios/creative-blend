@@ -1,15 +1,18 @@
-//! 多卡行分工：按各卡实测的帧内耗时在运行中持续调整行份额。
+//! 多卡行分工：按各卡每帧实际分块数量在运行中持续调整行份额。
 //!
-//! 一帧要等所有设备都完成，所以帧时间由最慢的那块决定。不同画面下各块设备的耗时不同，
-//! 同一块设备对不同屏幕行的开销也不均匀，固定配比很快就不协调。这里按帧收集每块设备实际
-//! 负责的行数与 GPU 耗时，用"行数 ÷ 耗时"估计吞吐，把份额向吞吐占比推进一步。每次调整
-//! 只挪动有限的一小部分行，并且只在各设备耗时差得足够多时才动手，因此份额平滑地追踪画面
-//! 变化，均衡后也不会来回抖动。
+//! 一帧要等所有设备的分块都提交完并算完，所以帧时间由拿到最多分块的那块设备决定。
+//! 各卡的单块行数由在线分块模型按场景内容决定，同一份额下不同场景可能切出不同数量的
+//! 分块。这里收集每块设备每帧负责的行数与提交的分块数，用"行数 ÷ 分块数"估计单块容量，
+//! 把行份额向容量占比推进一步，使各卡每帧需要提交的分块数尽量一致。每次调整只挪动有限
+//! 的一小部分行，并且只在分块数差得足够多时才动手，因此份额平滑地追踪画面变化，均衡后
+//! 也不会来回抖动。
 //!
 //! 调整份额会让跨帧历史累积失效，所以均衡后份额保持不动，静止画面的累积可以持续收敛。
 //! 上次运行记住的权重作为本次起点。
 
 use std::{ops::Range, time::Duration};
+
+use crate::profile::profile_scope;
 
 /// 启动后先跳过多少帧：管线编译、缓冲创建与缓存预热都在这段时间里发生。
 const WARMUP_FRAMES: u32 = 12;
@@ -20,20 +23,22 @@ const SAMPLE_FRAMES: u32 = 8;
 /// 单个采样窗口最多累计多少 GPU 耗时：慢帧不会让窗口拖上好几秒。
 const MAX_WINDOW_TIME: Duration = Duration::from_millis(600);
 /// 每次调整向目标份额靠近的比例。
-const GAIN: f32 = 0.5;
+const GAIN: f32 = 1.0;
 /// 单次调整最多重新分配的行份额总量。
 const MAX_TRANSFER: f32 = 0.04;
 /// 单次调整不到这个量就保持不动，避免为微小差别重置历史累积。
-const MIN_CHANGE: f32 = 0.01;
-/// 各设备耗时相差不超过最慢者的这个比例时视为已经均衡。
-const TIME_TOLERANCE: f32 = 0.05;
-/// 任何一台设备至少保留的行份额。
-const MIN_SHARE: f32 = 0.05;
+const MIN_CHANGE: f32 = 0.0005;
+/// 各设备每帧分块数相差不超过最多者的这个比例时视为已经均衡；差一块的整数抖动
+/// 不触发重置历史累积。
+const CHUNK_TOLERANCE: f32 = 0.12;
+/// 任何一台设备至少保留的行份额；只防止份额归零后无法再观察它的负荷。
+const MIN_SHARE: f32 = 0.005;
 
-/// 一帧里一块设备实际承担的行数与 GPU 耗时。
+/// 一帧里一块设备实际承担的行数、提交的分块数与帧耗时。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DeviceLoad {
     pub(crate) rows: u32,
+    pub(crate) chunks: u32,
     pub(crate) elapsed: Duration,
 }
 
@@ -50,25 +55,25 @@ pub(crate) struct Balancer {
 #[derive(Default)]
 struct Window {
     rows: Vec<u32>,
-    durations: Vec<Vec<Duration>>,
+    chunks: Vec<Vec<u32>>,
     elapsed: Duration,
 }
 
 impl Window {
     fn reset(&mut self, rows: &[u32]) {
         self.rows = rows.to_vec();
-        self.durations = vec![Vec::new(); rows.len()];
+        self.chunks = vec![Vec::new(); rows.len()];
         self.elapsed = Duration::ZERO;
     }
 
     fn clear(&mut self) {
         self.rows.clear();
-        self.durations.clear();
+        self.chunks.clear();
         self.elapsed = Duration::ZERO;
     }
 
     fn frames(&self) -> usize {
-        self.durations.first().map_or(0, Vec::len)
+        self.chunks.first().map_or(0, Vec::len)
     }
 }
 
@@ -94,9 +99,10 @@ impl Balancer {
 
     /// 收下一帧各设备的实测负荷；产生调整时更新内部份额并返回新的完整份额。
     ///
-    /// `loads` 与设备一一对应，不参与本帧的设备传 `None`。样本不完整或行数为 0 时跳过该帧；
-    /// 采集满一个窗口后按吞吐计算目标份额，向它推进有限的一步。
+    /// `loads` 与设备一一对应，不参与本帧的设备传 `None`。样本不完整或行数、分块数为 0 时
+    /// 跳过该帧；采集满一个窗口后按各卡单块容量计算目标份额，向它推进有限的一步。
     pub(crate) fn observe(&mut self, loads: &[Option<DeviceLoad>]) -> Option<Vec<f32>> {
+        profile_scope!("balance.observe");
         if self.weights.len() <= 1 {
             return None;
         }
@@ -113,27 +119,27 @@ impl Balancer {
             return None;
         }
         let mut rows = Vec::with_capacity(loads.len());
-        let mut durations = Vec::with_capacity(loads.len());
+        let mut chunks = Vec::with_capacity(loads.len());
+        let mut elapsed = Duration::ZERO;
         for load in loads {
             let Some(load) = load else {
                 self.window.clear();
                 return None;
             };
-            if load.rows == 0 || load.elapsed.is_zero() {
+            if load.rows == 0 || load.chunks == 0 {
                 self.window.clear();
                 return None;
             }
             rows.push(load.rows);
-            durations.push(load.elapsed);
+            chunks.push(load.chunks);
+            elapsed = elapsed.max(load.elapsed);
         }
         if self.window.rows != rows {
             self.window.reset(&rows);
         }
-        if let Some(max) = durations.iter().max() {
-            self.window.elapsed += *max;
-        }
-        for (index, duration) in durations.into_iter().enumerate() {
-            self.window.durations[index].push(duration);
+        self.window.elapsed += elapsed;
+        for (index, chunk_count) in chunks.into_iter().enumerate() {
+            self.window.chunks[index].push(chunk_count);
         }
         if self.window.frames() < SAMPLE_FRAMES as usize && self.window.elapsed < MAX_WINDOW_TIME {
             return None;
@@ -141,43 +147,43 @@ impl Balancer {
         if self.window.frames() < 2 {
             return None;
         }
-        let medians: Vec<Duration> = self
+        let median_chunks: Vec<u32> = self
             .window
-            .durations
+            .chunks
             .iter()
-            .map(|window| median(window))
+            .map(|chunks| median_u32(chunks))
             .collect();
         let rows = self.window.rows.clone();
         self.window.clear();
-        let updated = self.next_weights(&rows, &medians)?;
+        let updated = self.next_weights(&rows, &median_chunks)?;
         self.weights = updated.clone();
         self.settle = SETTLE_FRAMES;
         Some(updated)
     }
 
-    fn next_weights(&self, rows: &[u32], durations: &[Duration]) -> Option<Vec<f32>> {
-        let slowest = durations.iter().max()?;
-        let fastest = durations.iter().min()?;
-        let slowest_seconds = slowest.as_secs_f64();
-        if slowest_seconds <= 0.0 {
+    fn next_weights(&self, rows: &[u32], chunks: &[u32]) -> Option<Vec<f32>> {
+        profile_scope!("balance.next_weights");
+        let slowest = *chunks.iter().max()?;
+        let fastest = *chunks.iter().min()?;
+        if slowest == 0 {
             return None;
         }
-        let spread = (slowest_seconds - fastest.as_secs_f64()) / slowest_seconds;
-        if spread <= f64::from(TIME_TOLERANCE) {
+        let spread = (slowest - fastest) as f32 / slowest as f32;
+        if spread <= CHUNK_TOLERANCE {
             return None;
         }
-        let throughputs: Vec<f64> = rows
+        let capacities: Vec<f64> = rows
             .iter()
-            .zip(durations)
-            .map(|(&rows, &elapsed)| f64::from(rows) / elapsed.as_secs_f64())
+            .zip(chunks)
+            .map(|(&rows, &chunks)| f64::from(rows) / f64::from(chunks))
             .collect();
-        let total: f64 = throughputs.iter().sum();
+        let total: f64 = capacities.iter().sum();
         if total <= 0.0 {
             return None;
         }
-        let target: Vec<f32> = throughputs
+        let target: Vec<f32> = capacities
             .iter()
-            .map(|throughput| (throughput / total) as f32)
+            .map(|capacity| (capacity / total) as f32)
             .collect();
         let target = normalize_weights(&target);
         let deltas: Vec<f32> = target
@@ -246,6 +252,7 @@ pub(crate) fn normalize_weights(weights: &[f32]) -> Vec<f32> {
 /// 覆盖 `0..height` 且互不重叠；份额为 0 的设备分到空区间，行数少于设备数时靠后的设备也可能
 /// 分到空区间（此时它不参与该帧）。
 pub(crate) fn row_ranges(weights: &[f32], height: u32) -> Vec<Range<u32>> {
+    profile_scope!("balance.row_ranges");
     let active: Vec<usize> = (0..weights.len())
         .filter(|&index| weights[index] > 0.0)
         .collect();
@@ -282,7 +289,7 @@ pub(crate) fn row_ranges(weights: &[f32], height: u32) -> Vec<Range<u32>> {
 }
 
 /// 采样窗口的中位数。
-fn median(window: &[Duration]) -> Duration {
+fn median_u32(window: &[u32]) -> u32 {
     let mut sorted = window.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]

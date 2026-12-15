@@ -185,8 +185,18 @@ impl Camera {
     ///
     /// 俯仰角被限制在 ±89°，避免视线与世界上轴重合。位置不变。
     pub fn rotate(&mut self, dx: f32, dy: f32) {
-        self.yaw += dx * ROTATE_RADIANS_PER_PIXEL;
-        self.pitch = (self.pitch - dy * ROTATE_RADIANS_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH);
+        self.rotate_radians(
+            dx * ROTATE_RADIANS_PER_PIXEL,
+            -dy * ROTATE_RADIANS_PER_PIXEL,
+        );
+    }
+
+    /// 按弧度旋转视线：`yaw_delta` 向右为正，`pitch_delta` 向上为正。
+    ///
+    /// 俯仰角被限制在 ±89°，避免视线与世界上轴重合。位置不变。
+    pub fn rotate_radians(&mut self, yaw_delta: f32, pitch_delta: f32) {
+        self.yaw += yaw_delta;
+        self.pitch = (self.pitch + pitch_delta).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
     /// 在视线平面内平移摄像机，使画面内容跟随光标移动。

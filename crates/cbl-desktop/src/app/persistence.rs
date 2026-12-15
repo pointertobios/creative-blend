@@ -115,6 +115,19 @@ impl App {
         self.mark_gui_state_dirty(GuiStateSection::GpuBalance);
     }
 
+    /// 收下世界任务持续学习得到的分块模型参数；只有参数变化时才标记分区待保存。
+    pub(super) fn adopt_chunk_model_result(&mut self) {
+        profile_scope!("app.adopt_chunk_model");
+        let Some(result) = self.world.chunk_model_result.lock().unwrap().take() else {
+            return;
+        };
+        if self.persistence.state.chunk_model.as_ref() == Some(&result) {
+            return;
+        }
+        self.persistence.state.chunk_model = Some(result);
+        self.mark_gui_state_dirty(GuiStateSection::ChunkModel);
+    }
+
     /// 按保存的设置恢复摄像机 FOV 与滚轮步长；要在视口尺寸确定之后调用。
     pub(super) fn restore_view_settings(&mut self) {
         profile_scope!("app.restore_view");
@@ -134,6 +147,7 @@ impl App {
     pub(super) fn save_gui_state(&mut self, force: bool) -> bool {
         profile_scope!("app.save_gui_state");
         self.adopt_gpu_balance_result();
+        self.adopt_chunk_model_result();
         let sections: Vec<GuiStateSection> = if force {
             vec![
                 GuiStateSection::Window,
@@ -142,6 +156,7 @@ impl App {
                 GuiStateSection::CameraSettingsMenu,
                 GuiStateSection::PathTracing,
                 GuiStateSection::GpuBalance,
+                GuiStateSection::ChunkModel,
             ]
         } else {
             self.persistence.dirty.iter().copied().collect()

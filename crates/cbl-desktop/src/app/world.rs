@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use cbl_path_tracer::{FrameCamera, GuideSegment, LatestFrame};
+use cbl_path_tracer::{ChunkModelState, FrameCamera, GuideSegment, LatestFrame};
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 use winit::{
     event::{ElementState, KeyEvent, MouseButton},
@@ -115,6 +115,8 @@ pub(super) struct WorldState {
     pub(super) editor: Editor,
     /// 世界任务标定完成后写回的行分工，由持久化层收下。
     pub(super) balance_result: Arc<Mutex<Option<GpuBalanceState>>>,
+    /// 世界任务持续学习后写回的分块模型参数，由持久化层收下。
+    pub(super) chunk_model_result: Arc<Mutex<Option<ChunkModelState>>>,
 }
 
 impl Default for WorldState {
@@ -127,6 +129,7 @@ impl Default for WorldState {
             camera: CameraMotion::default(),
             editor: Editor::default(),
             balance_result: Arc::new(Mutex::new(None)),
+            chunk_model_result: Arc::new(Mutex::new(None)),
         }
     }
 }

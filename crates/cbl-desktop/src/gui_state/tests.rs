@@ -34,6 +34,14 @@ fn state_sections_round_trip_independently() {
         devices: vec!["Present".to_owned(), "Compute".to_owned()],
         weights: vec![0.62, 0.38],
     });
+    state.chunk_model = Some(ChunkModelState {
+        version: 1,
+        input_dim: 34,
+        hidden1: 32,
+        hidden2: 24,
+        weights: vec![0.25, -0.5],
+        trained_chunks: 42,
+    });
 
     store
         .save_sections(&state, &[GuiStateSection::CameraBuild])
@@ -53,6 +61,7 @@ fn state_sections_round_trip_independently() {
     assert!(!loaded.interface.camera_settings_menu.open);
     assert_eq!(loaded.path_tracing, PathTracingGuiState::default());
     assert_eq!(loaded.gpu_balance, None, "行分工分区尚未保存");
+    assert_eq!(loaded.chunk_model, None, "模型参数分区尚未保存");
     assert_eq!(loaded.window, None, "窗口几何分区尚未保存");
 
     store
@@ -64,6 +73,7 @@ fn state_sections_round_trip_independently() {
                 GuiStateSection::CameraSettingsMenu,
                 GuiStateSection::PathTracing,
                 GuiStateSection::GpuBalance,
+                GuiStateSection::ChunkModel,
             ],
         )
         .unwrap();
@@ -85,6 +95,12 @@ fn state_sections_round_trip_independently() {
             .load_section::<Option<GpuBalanceState>>(GuiStateSection::GpuBalance)
             .unwrap(),
         state.gpu_balance
+    );
+    assert_eq!(
+        store
+            .load_section::<Option<ChunkModelState>>(GuiStateSection::ChunkModel)
+            .unwrap(),
+        state.chunk_model
     );
     drop(store);
     fs::remove_dir_all(root).unwrap();

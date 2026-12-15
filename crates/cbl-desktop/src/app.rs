@@ -156,7 +156,16 @@ impl App {
         if let Some(task) = self.world.task.handle.take() {
             let _ = handle.block_on(task);
         }
-        // 等最后一次 GUI 状态写入落盘，否则进程退出会把投递出去的快照丢掉。
+    }
+
+    /// 世界任务停止后收下最终参数、保存并等待后台写入落盘。
+    fn shutdown_and_save(&mut self) {
+        profile_scope!("app.shutdown_and_save");
+        self.shutdown_world();
+        self.adopt_gpu_balance_result();
+        self.adopt_chunk_model_result();
+        self.save_gui_state(true);
+        let handle = self.runtime_handle();
         if let Some(writer) = self.persistence.writer.take() {
             writer.finish(&handle);
         }
@@ -208,6 +217,11 @@ impl ApplicationHandler<UserEvent> for App {
         });
         let size = window.inner_size();
         let scale_factor = window.scale_factor();
+        profile_scope!("app.set_initial_present_interval", {
+            self.surface
+                .pacing
+                .set_initial_interval(surface::present_interval(&window));
+        });
         let handle = self.runtime_handle();
         self.persistence.writer = profile_scope!("app.gui_state_writer", {
             self.persistence
@@ -235,7 +249,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let prewarm = profile_scope!("app.gpu_prewarm_wait", { self.surface.take_prewarm() });
         let (presenter, gpu) = profile_scope!("renderer.init", {
-            Presenter::new(window.clone(), prewarm, &handle)
+            Presenter::new(
+                window.clone(),
+                prewarm,
+                &handle,
+                self.surface.pacing.clone(),
+            )
         });
         self.surface.presenter = Some(presenter);
         self.apply_viewport();
@@ -257,11 +276,13 @@ impl ApplicationHandler<UserEvent> for App {
                     view: self.world.view.clone(),
                     scene: self.world.scene.clone(),
                     settings: self.path_tracing.shared.clone(),
-                    present_interval: self.surface.interval.clone(),
+                    present_pacing: self.surface.pacing.clone(),
                     latest_frame: self.world.frame.clone(),
                     initial_commands,
                     remembered_balance: self.persistence.state.gpu_balance.clone(),
                     balance_result: self.world.balance_result.clone(),
+                    remembered_chunk_model: self.persistence.state.chunk_model.clone(),
+                    chunk_model_result: self.world.chunk_model_result.clone(),
                     tone_map_peak,
                 },
                 world_command_receiver,
@@ -273,7 +294,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.world.task.handle = Some(world_task);
             self.window.handle = Some(window);
         });
-        self.update_present_interval();
         self.request_surface_frame();
     }
 
@@ -315,12 +335,6 @@ impl ApplicationHandler<UserEvent> for App {
                     CurrentSurfaceTexture::Validation => "surface: acquire validation error",
                 });
                 self.surface.acquiring = false;
-                if matches!(
-                    frame,
-                    CurrentSurfaceTexture::Success(_) | CurrentSurfaceTexture::Suboptimal(_)
-                ) {
-                    self.observe_swapchain_frame();
-                }
                 self.surface.acquired = Some(frame);
                 self.surface.retry_at = None;
                 self.request_redraw();
@@ -371,8 +385,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
         match event {
             WindowEvent::CloseRequested => {
-                self.save_gui_state(true);
-                self.shutdown_world();
+                self.shutdown_and_save();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -382,7 +395,6 @@ impl ApplicationHandler<UserEvent> for App {
                             gui.resize(size.width, size.height);
                         }
                         self.resize_surface(size.width, size.height);
-                        self.update_present_interval();
                         self.mark_gui_state_dirty(GuiStateSection::Window);
                     }
                 });
@@ -394,7 +406,6 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(gui) = &mut self.interface.layer {
                     gui.set_scale_factor(scale_factor);
                 }
-                self.update_present_interval();
                 self.apply_viewport();
                 self.request_redraw();
             }
@@ -895,7 +906,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Focused(true) => {
-                self.update_present_interval();
                 if self.world.camera.play_mode {
                     self.capture_play_mouse();
                 }
@@ -952,6 +962,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         profile_scope!("about_to_wait");
         self.adopt_gpu_balance_result();
+        self.adopt_chunk_model_result();
         let now = Instant::now();
         let mut wake_at: Option<Instant> = None;
         if let Some(retry_at) = self.surface.retry_at {

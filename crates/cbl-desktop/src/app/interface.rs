@@ -204,8 +204,7 @@ impl App {
                 self.window.maximized = maximized;
             }
             WindowControl::Close => {
-                self.save_gui_state(true);
-                self.shutdown_world();
+                self.shutdown_and_save();
                 event_loop.exit();
                 return;
             }

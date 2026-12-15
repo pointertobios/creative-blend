@@ -1,159 +1,144 @@
-//! 基于 timestamp query 的 GPU 阶段耗时测量，结果以 Tracy GPU zone 展示。
+//! 基于 timestamp query 的 GPU 阶段耗时测量。
 //!
-//! 仅在启用 `profile` feature、Tracy 客户端已启动，且设备支持 `TIMESTAMP_QUERY` 与
-//! `TIMESTAMP_QUERY_INSIDE_ENCODERS` 时生效；其余情况下所有方法都是空操作。
+//! 设备支持 `TIMESTAMP_QUERY` 与 `TIMESTAMP_QUERY_INSIDE_ENCODERS` 时，始终测量每个区间的
+//! GPU 耗时并以 [`GpuFrameTiming`] 返回，供分块预测器记住真实单块耗时；启用 `profile`
+//! feature 且 Tracy 客户端已连接时，同一批时间戳还会作为 GPU zone 上传到 Tracy。
 //!
-//! 每个 [`GpuProfiler`] 持有一个 Tracy GPU 上下文。`begin_region`/`end_region` 在编码器上
-//! 写入时间戳，`finish` 为本帧已记录的区间分配 GPU zone 并把时间戳解析、复制到回读缓冲，
-//! 提交之后由 `submitted` 请求异步映射，`report` 再按提交顺序上传时间戳。回读缓冲按
-//! [`READBACK_LAG`] 个槽位轮转，因此 `report` 不会阻塞渲染线程；顺序上传保证 Tracy 收到
-//! 单调递增的时间戳。
+//! `begin_region`/`end_region` 在编码器上写入时间戳，`finish` 把时间戳解析、复制到回读
+//! 缓冲，提交之后由 `submitted` 请求异步映射，`report` 按提交顺序读取耗时。回读缓冲按
+//! [`READBACK_LAG`] 个槽位轮转，因此 `report` 不会阻塞渲染线程。
 
-use wgpu::{Backend, CommandEncoder, Device, Queue};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-#[cfg(feature = "profile")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use wgpu::{
+    Backend, Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, Features, MapMode,
+    QuerySet, QuerySetDescriptor, QueryType, Queue,
 };
 
 #[cfg(feature = "profile")]
 use tracing_tracy::client::{Client, GpuContext, GpuContextType, GpuSpan};
-#[cfg(feature = "profile")]
-use wgpu::{
-    Buffer, BufferDescriptor, BufferUsages, Features, MapMode, PollType, QuerySet,
-    QuerySetDescriptor, QueryType,
-};
 
-/// 回读槽位数量；同时在路上的 GPU 帧最多这么多。呈现设备按块提交时一帧会有十几个子帧，
-/// 槽位要够多才不至于漏掉大部分块。
+use crate::profile::profile_scope;
 #[cfg(feature = "profile")]
-const READBACK_LAG: usize = 8;
+use wgpu::PollType;
+
+/// 回读槽位数量；同时在路上的 GPU 帧最多这么多。非呈现设备会一次排入多个分块，
+/// 槽位要覆盖这些尚未读取的提交。
+const READBACK_LAG: usize = 32;
+
+/// 一次已完成的 GPU 计时采样：各区间耗时与整帧从首个区间开始到末个区间结束的总跨度。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuFrameTiming {
+    pub regions: Vec<Option<Duration>>,
+    pub span: Option<Duration>,
+}
 
 pub struct GpuProfiler {
-    #[cfg(feature = "profile")]
     inner: Option<Inner>,
 }
 
 impl GpuProfiler {
     /// 空操作实例；用于后台线程还在创建真正的计时器、但绘制已经开始的阶段。
     pub fn disabled() -> Self {
-        #[cfg(feature = "profile")]
-        {
-            Self { inner: None }
-        }
-        #[cfg(not(feature = "profile"))]
-        {
-            Self {}
-        }
+        Self { inner: None }
     }
 
-    /// `labels` 是每个测量区间在 Tracy 中显示的 GPU zone 名称，区间数量超过 16 时不启用；
-    /// `context_name` 是该 GPU 上下文在 Tracy 中的名称。
-    ///
-    /// 无 `profile` feature、Tracy 客户端未启动或设备不支持时间戳查询时返回空操作实例。
+    /// `labels` 是每个测量区间的名称，区间数量超过 16 或设备不支持时间戳查询时不启用；
+    /// `context_name` 是该 GPU 在 Tracy 中的上下文名称。
     pub fn new(
-        _device: &Device,
-        _queue: &Queue,
-        _labels: &'static [&'static str],
-        _backend: Backend,
-        _context_name: &str,
+        device: &Device,
+        queue: &Queue,
+        labels: &'static [&'static str],
+        backend: Backend,
+        context_name: &str,
     ) -> Self {
-        #[cfg(feature = "profile")]
-        {
-            Self {
-                inner: Inner::new(_device, _queue, _labels, _backend, _context_name),
-            }
-        }
-        #[cfg(not(feature = "profile"))]
-        {
-            Self {}
+        Self {
+            inner: Inner::new(device, queue, labels, backend, context_name),
         }
     }
 
-    /// 是否真的在采集 GPU 耗时。
-    pub fn is_enabled(&self) -> bool {
-        #[cfg(feature = "profile")]
-        {
-            self.inner.is_some()
-        }
-        #[cfg(not(feature = "profile"))]
-        {
-            false
-        }
+    /// 是否正在采集 GPU 时钟戳耗时。
+    pub fn is_timing(&self) -> bool {
+        self.inner.is_some()
     }
 
-    /// 开始新一帧。回读槽位已满时本帧不采样。
-    pub fn begin_frame(&mut self) {
-        #[cfg(feature = "profile")]
-        if let Some(inner) = &mut self.inner {
-            inner.begin_frame();
-        }
+    /// 开始新一帧并返回本帧是否会被采样；回读槽位已满时本帧不采样。
+    ///
+    /// 调用方据此决定是否把本帧的附加信息（如分块行数）排入待配对队列。
+    pub fn begin_frame(&mut self) -> bool {
+        let Some(inner) = &mut self.inner else {
+            return false;
+        };
+        profile_scope!("gpu_profiler.begin_frame");
+        inner.begin_frame();
+        inner.active
     }
 
     /// 标记 `region` 的起点。
     pub fn begin_region(&mut self, encoder: &mut CommandEncoder, region: usize) {
-        #[cfg(feature = "profile")]
         if let Some(inner) = &mut self.inner {
             inner.write_timestamp(encoder, region, 0);
-        }
-        #[cfg(not(feature = "profile"))]
-        {
-            let _ = (encoder, region);
         }
     }
 
     /// 标记 `region` 的终点。
     pub fn end_region(&mut self, encoder: &mut CommandEncoder, region: usize) {
-        #[cfg(feature = "profile")]
         if let Some(inner) = &mut self.inner {
             inner.write_timestamp(encoder, region, 1);
         }
-        #[cfg(not(feature = "profile"))]
-        {
-            let _ = (encoder, region);
-        }
     }
 
-    /// 为本帧各区间分配 GPU zone、解析并复制时间戳；必须在提交编码器之前调用。
+    /// 解析并复制本帧时间戳；必须在提交编码器之前调用。
     ///
     /// 复制目标缓冲的映射请求由 [`Self::submitted`] 在提交之后发出，避免往仍处于映射状态的
     /// 缓冲写入。
     pub fn finish(&mut self, encoder: &mut CommandEncoder) {
-        #[cfg(feature = "profile")]
         if let Some(inner) = &mut self.inner {
+            profile_scope!("gpu_profiler.finish");
             inner.finish(encoder);
-        }
-        #[cfg(not(feature = "profile"))]
-        {
-            let _ = encoder;
         }
     }
 
     /// 提交包含本帧时间戳复制的编码器之后调用，请求回读缓冲映射。
     pub fn submitted(&mut self) {
-        #[cfg(feature = "profile")]
         if let Some(inner) = &mut self.inner {
+            profile_scope!("gpu_profiler.submitted");
             inner.request_map();
         }
     }
 
-    /// 按提交顺序读取已完成映射的槽位并上传 GPU 时间戳，不等待 GPU。
+    /// 按提交顺序读取已完成映射的槽位并记录耗时，不等待 GPU。
     pub fn report(&mut self) {
-        #[cfg(feature = "profile")]
         if let Some(inner) = &mut self.inner {
+            profile_scope!("gpu_profiler.report");
             inner.report();
         }
     }
+
+    /// 取出所有已就绪的计时采样；内部会先尝试读取一次映射。
+    pub fn take_timings(&mut self) -> Vec<GpuFrameTiming> {
+        let Some(inner) = &mut self.inner else {
+            return Vec::new();
+        };
+        profile_scope!("gpu_profiler.take_timings");
+        inner.report();
+        inner.completed.drain(..).collect()
+    }
 }
 
-#[cfg(feature = "profile")]
 struct Inner {
     query_set: QuerySet,
     labels: &'static [&'static str],
-    context: GpuContext,
     query_count: u32,
     byte_size: u64,
+    period_ns: f64,
     slots: [Slot; READBACK_LAG],
     head: usize,
     len: usize,
@@ -161,26 +146,32 @@ struct Inner {
     pending_map: Option<usize>,
     active: bool,
     mask: u32,
+    completed: VecDeque<GpuFrameTiming>,
+    #[cfg(feature = "profile")]
+    context: Option<GpuContext>,
     /// 当前 Tracy 连接代号；断开后重新连接时递增。
+    #[cfg(feature = "profile")]
     connection: u64,
+    #[cfg(feature = "profile")]
     connected: bool,
 }
 
-#[cfg(feature = "profile")]
 struct Slot {
     resolve: Buffer,
     map: Buffer,
     mapped: Arc<AtomicBool>,
+    mask: u32,
     /// 本帧已分配、等待上传时间戳的 `(区间, zone)`。
+    #[cfg(feature = "profile")]
     spans: Vec<(usize, GpuSpan)>,
     /// 创建这些 zone 时的 Tracy 连接代号；0 表示本槽没有上传过 GPU zone。
     ///
     /// 只有连接代号仍然匹配的槽位才能上传时间戳：on-demand 模式下断开期间的
     /// `GpuZoneBegin` 会被丢弃，重连后若再上传这些时间戳会让 profiler 收到未知 query。
+    #[cfg(feature = "profile")]
     epoch: u64,
 }
 
-#[cfg(feature = "profile")]
 impl Slot {
     fn new(device: &Device, byte_size: u64) -> Self {
         Self {
@@ -197,13 +188,15 @@ impl Slot {
                 mapped_at_creation: false,
             }),
             mapped: Arc::new(AtomicBool::new(false)),
+            mask: 0,
+            #[cfg(feature = "profile")]
             spans: Vec::new(),
+            #[cfg(feature = "profile")]
             epoch: 0,
         }
     }
 }
 
-#[cfg(feature = "profile")]
 impl Inner {
     fn new(
         device: &Device,
@@ -216,6 +209,10 @@ impl Inner {
         if !device.features().contains(required) || labels.is_empty() || labels.len() > 16 {
             return None;
         }
+        let period_ns = f64::from(queue.get_timestamp_period());
+        if !(period_ns > 0.0) {
+            return None;
+        }
         let query_count = u32::try_from(labels.len() * 2).ok()?;
         let byte_size = u64::from(query_count) * 8;
         let query_set = device.create_query_set(&QuerySetDescriptor {
@@ -223,37 +220,50 @@ impl Inner {
             ty: QueryType::Timestamp,
             count: query_count,
         });
-        let start_timestamp = read_timestamp(device, queue)?;
-        let client = Client::running()?;
-        let context = client
-            .new_gpu_context(
-                Some(context_name),
-                context_type(backend),
-                start_timestamp,
-                queue.get_timestamp_period(),
-            )
-            .ok()?;
+        #[cfg(feature = "profile")]
+        let context = Client::running().and_then(|client| {
+            let start_timestamp = read_timestamp(device, queue)?;
+            client
+                .new_gpu_context(
+                    Some(context_name),
+                    context_type(backend),
+                    start_timestamp,
+                    queue.get_timestamp_period(),
+                )
+                .ok()
+        });
+        #[cfg(not(feature = "profile"))]
+        let _ = (backend, context_name);
         Some(Self {
             query_set,
             labels,
-            context,
             query_count,
             byte_size,
+            period_ns,
             slots: std::array::from_fn(|_| Slot::new(device, byte_size)),
             head: 0,
             len: 0,
             pending_map: None,
             active: false,
             mask: 0,
+            completed: VecDeque::new(),
+            #[cfg(feature = "profile")]
+            context,
+            #[cfg(feature = "profile")]
             connection: 0,
+            #[cfg(feature = "profile")]
             connected: false,
         })
     }
 
     /// 刷新 Tracy 连接状态；每次从断开变为已连接时递增连接代号。
     ///
-    /// 返回当前连接代号（未连接时为 `None`）。调用频率按帧计，足够捕获手动断开/重连。
+    /// 只有存在 Tracy GPU 上下文时才返回连接代号；调用频率按帧计，足够捕获手动断开/重连。
+    #[cfg(feature = "profile")]
     fn refresh_connection(&mut self) -> Option<u64> {
+        if self.context.is_none() {
+            return None;
+        }
         let connected = Client::is_connected();
         if connected && !self.connected {
             self.connection = self.connection.wrapping_add(1);
@@ -281,11 +291,11 @@ impl Inner {
         if !self.active || self.len >= READBACK_LAG {
             return;
         }
+        #[cfg(feature = "profile")]
         let connection = self.refresh_connection();
         let Self {
             query_set,
             labels,
-            context,
             query_count,
             byte_size,
             slots,
@@ -297,21 +307,27 @@ impl Inner {
         } = self;
         let index = (*head + *len) % READBACK_LAG;
         let slot = &mut slots[index];
-        slot.spans.clear();
-        slot.epoch = 0;
-        if let Some(epoch) = connection {
-            for (region, label) in labels.iter().enumerate() {
-                if *mask & (0b11 << (region * 2)) != 0b11 << (region * 2) {
-                    continue;
+        slot.mask = *mask;
+        #[cfg(not(feature = "profile"))]
+        let _ = labels;
+        #[cfg(feature = "profile")]
+        {
+            slot.spans.clear();
+            slot.epoch = 0;
+            if let (Some(epoch), Some(context)) = (connection, self.context.as_ref()) {
+                for (region, label) in labels.iter().enumerate() {
+                    if *mask & (0b11 << (region * 2)) != 0b11 << (region * 2) {
+                        continue;
+                    }
+                    let Ok(mut span) = context.span_alloc(label, "gpu", file!(), line!()) else {
+                        continue;
+                    };
+                    span.end_zone();
+                    slot.spans.push((region, span));
                 }
-                let Ok(mut span) = context.span_alloc(label, "gpu", file!(), line!()) else {
-                    continue;
-                };
-                span.end_zone();
-                slot.spans.push((region, span));
-            }
-            if !slot.spans.is_empty() {
-                slot.epoch = epoch;
+                if !slot.spans.is_empty() {
+                    slot.epoch = epoch;
+                }
             }
         }
         encoder.resolve_query_set(query_set, 0..*query_count, &slot.resolve, 0);
@@ -336,12 +352,10 @@ impl Inner {
     }
 
     fn report(&mut self) {
+        #[cfg(feature = "profile")]
         let connection = self.refresh_connection();
-        let Self {
-            slots, head, len, ..
-        } = self;
-        while *len > 0 {
-            let slot = &mut slots[*head];
+        while self.len > 0 {
+            let slot = &mut self.slots[self.head];
             if !slot.mapped.load(Ordering::Acquire) {
                 break;
             }
@@ -356,6 +370,8 @@ impl Inner {
                 .collect::<Vec<_>>();
             drop(mapped);
             slot.map.unmap();
+            let timing = timing_from_values(&values, self.labels.len(), self.period_ns, slot.mask);
+            #[cfg(feature = "profile")]
             if slot.epoch != 0 && Some(slot.epoch) == connection {
                 for (region, span) in &slot.spans {
                     let begin = values[region * 2];
@@ -364,11 +380,71 @@ impl Inner {
                     span.upload_timestamp_end(end as i64);
                 }
             }
-            slot.spans.clear();
-            slot.epoch = 0;
-            *head = (*head + 1) % READBACK_LAG;
-            *len -= 1;
+            #[cfg(feature = "profile")]
+            {
+                slot.spans.clear();
+                slot.epoch = 0;
+            }
+            self.completed.push_back(timing);
+            self.head = (self.head + 1) % READBACK_LAG;
+            self.len -= 1;
         }
+    }
+}
+
+fn timing_from_values(values: &[u64], regions: usize, period_ns: f64, mask: u32) -> GpuFrameTiming {
+    let mut durations = vec![None; regions];
+    let mut earliest: Option<u64> = None;
+    let mut latest: Option<u64> = None;
+    for region in 0..regions.min(values.len() / 2) {
+        let pair = 0b11 << (region * 2);
+        if mask & pair != pair {
+            continue;
+        }
+        let begin = values[region * 2];
+        let end = values[region * 2 + 1];
+        if end >= begin {
+            durations[region] = Some(nanoseconds_to_duration(end - begin, period_ns));
+        }
+        earliest = Some(earliest.map_or(begin, |value| value.min(begin)));
+        latest = Some(latest.map_or(end, |value| value.max(end)));
+    }
+    let span = match (earliest, latest) {
+        (Some(begin), Some(end)) if end >= begin => {
+            Some(nanoseconds_to_duration(end - begin, period_ns))
+        }
+        _ => None,
+    };
+    GpuFrameTiming {
+        regions: durations,
+        span,
+    }
+}
+
+fn nanoseconds_to_duration(ticks: u64, period_ns: f64) -> Duration {
+    Duration::from_secs_f64(ticks as f64 * period_ns / 1_000_000_000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_skips_unwritten_regions_and_computes_the_span() {
+        let mask = 0b11 | (0b11 << 4);
+        let values = [100_u64, 300, 0, 0, 400, 1000];
+        let timing = timing_from_values(&values, 3, 10.0, mask);
+        assert_eq!(timing.regions[0], Some(Duration::from_nanos(2000)));
+        assert_eq!(timing.regions[1], None);
+        assert_eq!(timing.regions[2], Some(Duration::from_nanos(6000)));
+        assert_eq!(timing.span, Some(Duration::from_nanos(9000)));
+    }
+
+    #[test]
+    fn invalid_timestamp_pairs_are_ignored() {
+        let timing = timing_from_values(&[200, 100], 1, 1.0, 0b11);
+        assert_eq!(timing.regions[0], None);
+        assert_eq!(timing.span, None);
     }
 }
 

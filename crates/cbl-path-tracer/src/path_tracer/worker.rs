@@ -23,17 +23,25 @@ use crate::{
     bvh::{NodeKind, Sbvh},
     gpu_timer::GpuProfiler,
     guides::GuideFrame,
+    present_pacing::PresentPacing,
     profile::{profile_scope, profile_span},
     scene::{SceneTextures, TraceMaterial, TraceTextureInfo, TraceTriangle},
 };
 
 use super::{
+    WORKGROUP_SIZE_X, WORKGROUP_SIZE_Y,
     buffer::{GpuPixels, pixel_bytes},
+    chunk_model::{
+        ChunkModel, DeviceFeatures, GlobalFeatures, INPUT_DIM, ModelChunk, ModelObservation,
+        ModelQuery, encode_features,
+    },
     frame::{FrameParams, SceneKey, TraceInput},
-    pacing::FRAME_TIME_SAMPLES,
+    pacing::{COMPUTE_TARGET_WORKGROUPS, ChunkPlan, ChunkPredictor, ChunkSample, ProfileStats},
 };
 
-const WORKGROUP_SIZE: u32 = 8;
+/// 每块设备允许同时排队的路径追踪分块数。呈现设备每个许可都继续排入下一块，队列里有
+/// 一块缓冲时即使上一块稍微超时也不会空转整帧；上限则防止预测失误时积压无界增长。
+const MAX_CHUNKS_IN_FLIGHT: usize = 2;
 
 /// 单个 GPU 设备上的路径追踪计算管线与绑定布局。
 struct GpuPipelines {
@@ -99,17 +107,18 @@ impl GpuPipelines {
 pub(super) struct WorkerFrame {
     pub(super) frame_index: u32,
     pub(super) rows: Range<u32>,
+    pub(super) chunks: u32,
     /// 本帧最后一块的完成标记；置位时整帧结果可读。
     pub(super) done: Arc<AtomicBool>,
-    /// 首块提交的时刻与块数，用于测量单块耗时来决定下一帧的分块数。
+    /// 首块提交的时刻，与完成观察时刻一起构成该设备的帧负荷。
     pub(super) submitted_at: Instant,
-    pub(super) chunks: u32,
 }
 
-/// 一帧的实测负荷：帧序号、承担的行数与从提交到观察到 GPU 完成的耗时。
+/// 一帧的实测负荷：帧序号、承担的行数、提交的分块数与从提交到观察到 GPU 完成的耗时。
 struct FrameLoad {
     frame_index: u32,
     rows: u32,
+    chunks: u32,
     elapsed: Duration,
 }
 
@@ -124,8 +133,8 @@ struct Upload {
 
 /// 正在按块提交的一帧：快照、参数与每块设备的提交进度。
 ///
-/// 分块让长帧不再一次性占住队列：界面自己的渲染 pass 只排在按显示刷新周期算出的那一小段
-/// 路径追踪工作之后，而不是排在整帧之后。
+/// 分块让长帧不再一次性占住队列：每次只提交按目标帧间隔预测出来的一个分块，界面自己的
+/// 渲染 pass 只排在这一小段路径追踪工作之后。
 pub(super) struct OpenFrame {
     pub(super) input: TraceInput,
     pub(super) params: FrameParams,
@@ -137,42 +146,80 @@ pub(super) struct OpenFrame {
 /// 一块设备在正在提交的帧里的分块进度。
 pub(super) struct OpenWorker {
     pub(super) active: bool,
-    /// 本帧允许同时在飞的块数，按显示刷新周期与实测单块耗时算出。
-    pub(super) depth: usize,
-    /// 本设备负责的整段像素行；几何阶段与结果回读都按整段处理。
+    /// 本设备负责的整段像素行；结果回读与历史校验按整段处理。
     pub(super) rows: Range<u32>,
-    pub(super) chunks: Vec<Chunk>,
-    pub(super) next: usize,
+    /// 尚未提交的像素行。
+    pub(super) remaining: Range<u32>,
+    /// 本帧全部分块都已提交；空行范围的设备也会提交一个空块来完成帧握手。
+    pub(super) finished_submitting: bool,
+    /// 本帧已提交的分块数量。
+    pub(super) submitted_chunks: u32,
     /// 最后一块的完成标记，帧提交完毕时交给 [`WorkerFrame`]。
     pub(super) last_done: Option<Arc<AtomicBool>>,
     pub(super) submitted_at: Option<Instant>,
 }
 
-/// 一帧中的一块：本次 `trace` 的行范围，以及是否附带整段几何阶段。
+/// 一帧中的一块：本次几何阶段与 `trace` 的行范围。
 pub(super) struct Chunk {
     pub(super) rows: Range<u32>,
-    /// 帧首块在相机移动或第 0 帧时跑整段几何阶段，后续块可以直接复用其中心命中。
+    /// 分块所属路径追踪帧，用于把同一帧的实测偏差反馈给后续分块。
+    pub(super) frame_index: u32,
+    /// 相机移动或第 0 帧时，每块先跑自己行范围的几何阶段；后续块不用复用其它块的中心命中。
     pub(super) geometry: bool,
+    /// 规划时预测的 GPU 耗时，用于对照实测误差修正成本剖面。
+    pub(super) predicted: Duration,
+    /// 分块规划时的网络输入，GPU 计时返回后用于在线训练。
+    pub(super) model: Option<ModelChunk>,
+}
+
+/// 一次分块推进的结果。
+pub(super) struct AdvanceOutcome {
+    pub(super) all_submitted: bool,
+    pub(super) submitted_any: bool,
 }
 
 impl OpenFrame {
-    /// 尽量把每块设备的在飞块数补满；返回是否所有块都已提交。
+    pub(super) fn geometry_needed(&self) -> bool {
+        self.params.frame_index == 0 || self.params.camera_moved
+    }
+
+    /// 推进各设备的分块提交。
     ///
+    /// 有呈现节奏时，呈现设备每次调用至多提交一个分块；非呈现设备可在自己的在飞额度内
+    /// 连续提交，不受呈现许可限制。每次提交前模型为所有设备给出量化行数。没有呈现节奏时
+    /// 每块设备一次提交整段剩余行，完全不拆分，也不调用模型。
     /// 呈现设备提交失败时返回 `Err`，调用方应停止。
-    pub(super) fn advance(&mut self, workers: &mut [GpuWorker]) -> Result<bool, ()> {
-        for (index, open) in self.workers.iter_mut().enumerate() {
-            if !open.active {
-                continue;
-            }
-            let worker = &mut workers[index];
-            worker.reap_chunks();
-            while open.next < open.chunks.len() && worker.chunks_in_flight.len() < open.depth {
-                let first = open.next == 0;
+    pub(super) fn advance(
+        &mut self,
+        workers: &mut [GpuWorker],
+        pacing: Option<&PresentPacing>,
+        model: &mut ChunkModel,
+    ) -> Result<AdvanceOutcome, ()> {
+        profile_scope!("trace.advance");
+        let geometry_needed = self.geometry_needed();
+        let mut submitted_any = false;
+        let Some(pacing) = pacing else {
+            profile_scope!("trace.advance.unpaced");
+            for (index, open) in self.workers.iter_mut().enumerate() {
+                if !open.active || open.finished_submitting {
+                    continue;
+                }
+                let worker = &mut workers[index];
+                if worker.chunks_in_flight.len() >= MAX_CHUNKS_IN_FLIGHT {
+                    continue;
+                }
+                let rows = open.remaining.clone();
                 let done = Arc::new(AtomicBool::new(false));
                 let submitted = worker.submit_chunk(
                     &self.input,
                     &self.params,
-                    &open.chunks[open.next],
+                    &Chunk {
+                        rows: rows.clone(),
+                        frame_index: self.params.frame_index,
+                        geometry: geometry_needed,
+                        predicted: Duration::ZERO,
+                        model: None,
+                    },
                     &open.rows,
                     done.clone(),
                 );
@@ -183,18 +230,203 @@ impl OpenFrame {
                     log::error!("显卡 {} 无法提交路径追踪分块，跳过该块", worker.name);
                     done.store(true, Ordering::Release);
                 }
-                if first {
+                if open.submitted_at.is_none() {
                     open.submitted_at = Some(Instant::now());
+                }
+                if rows.is_empty() {
+                    open.finished_submitting = true;
+                } else {
+                    open.remaining.start = rows.end;
+                    open.submitted_chunks = open.submitted_chunks.saturating_add(1);
+                    if open.remaining.is_empty() {
+                        open.finished_submitting = true;
+                    }
                 }
                 worker.chunks_in_flight.push_back(done.clone());
                 open.last_done = Some(done);
-                open.next += 1;
+                submitted_any = true;
+            }
+            return Ok(AdvanceOutcome {
+                all_submitted: self
+                    .workers
+                    .iter()
+                    .all(|open| !open.active || open.finished_submitting),
+                submitted_any,
+            });
+        };
+
+        let global = GlobalFeatures {
+            width: self.input.view.width,
+            height: self.input.view.height,
+            camera_moved: self.params.camera_moved,
+            geometry: geometry_needed,
+            frame_interval: pacing.frame_interval(),
+            present_gpu_time: pacing.present_gpu_time(),
+            present_target: pacing.chunk_target(true),
+            compute_target: pacing.chunk_target(false),
+            reflections: self.input.settings.reflections,
+            samples: self.input.settings.samples,
+            history_cap: self.input.settings.history_cap,
+            triangles: self.input.scene.triangles.len(),
+            gpu_count: workers.len(),
+        };
+        let mut submitted_present = vec![false; workers.len()];
+        for _ in 0..MAX_CHUNKS_IN_FLIGHT {
+            profile_scope!("trace.advance.plan");
+            let mut queries = Vec::with_capacity(workers.len());
+            let mut heuristic_plans: Vec<Option<ChunkPlan>> = vec![None; workers.len()];
+            let mut any_eligible = false;
+            for index in 0..workers.len() {
+                let open = &self.workers[index];
+                let worker = &mut workers[index];
+                let eligible = open.active
+                    && !open.finished_submitting
+                    && !open.remaining.is_empty()
+                    && worker.chunks_in_flight.len() < MAX_CHUNKS_IN_FLIGHT
+                    && !(worker.presenting && submitted_present[index]);
+                if !eligible {
+                    queries.push(ModelQuery {
+                        features: [0.0; INPUT_DIM],
+                        baseline_log: 0.0,
+                        min_rows: 1,
+                        remaining_rows: 0,
+                    });
+                    continue;
+                }
+                any_eligible = true;
+                let target = pacing.chunk_target(worker.presenting);
+                if open.submitted_chunks == 0 {
+                    worker.begin_frame_planning(self.params.frame_index);
+                }
+                let plan = worker.plan_chunk(target, open.remaining.clone());
+                let stats = worker.profile_stats(open.remaining.clone());
+                let total = open.remaining.len() as u32;
+                let device = DeviceFeatures {
+                    index,
+                    presenting: worker.presenting,
+                    assigned_rows: open.rows.len() as u32,
+                    remaining_rows: total,
+                    min_rows: worker.min_chunk_rows(),
+                    target,
+                    baseline_rows: plan.rows,
+                    predicted: plan.predicted,
+                    remaining_predicted: stats.predicted,
+                    known_fraction: stats.known_fraction,
+                    avg_row_secs: stats.avg_row_secs,
+                    std_row_secs: stats.std_row_secs,
+                    last_duration: worker.last_chunk_gpu_time,
+                    last_ratio: worker.last_chunk_ratio,
+                    recent_ratio: worker.recent_ratio,
+                    recent_abs_error: worker.recent_abs_error,
+                    frame_ratio: worker.frame_ratio,
+                    frame_abs_error: worker.frame_abs_error,
+                    frame_samples: worker.frame_samples,
+                    recent_load: worker.last_load().map(|(_, _, elapsed)| elapsed),
+                };
+                let (features, baseline_log) = encode_features(&global, &device);
+                queries.push(ModelQuery {
+                    features,
+                    baseline_log,
+                    min_rows: worker.min_chunk_rows(),
+                    remaining_rows: total,
+                });
+                heuristic_plans[index] = Some(plan);
+            }
+            if !any_eligible {
+                break;
+            }
+            let mut model_rows = Vec::with_capacity(workers.len());
+            profile_scope!("pacing.model.predict", {
+                model.predict_all(&queries, &mut model_rows);
+            });
+
+            profile_scope!("trace.advance.submit");
+            let mut submitted_round = false;
+            for index in 0..workers.len() {
+                let open = &mut self.workers[index];
+                let worker = &mut workers[index];
+                let Some(heuristic) = heuristic_plans[index] else {
+                    continue;
+                };
+                if worker.chunks_in_flight.len() >= MAX_CHUNKS_IN_FLIGHT
+                    || (worker.presenting && submitted_present[index])
+                {
+                    continue;
+                }
+                let total = open.remaining.len() as u32;
+                let min_rows = worker.min_chunk_rows().min(total).max(1);
+                let query = queries[index];
+                let start = open.remaining.start;
+                let mut chosen = model_rows
+                    .get(index)
+                    .copied()
+                    .unwrap_or(heuristic.rows)
+                    .clamp(min_rows, total);
+                if worker.presenting
+                    && heuristic.rows >= total
+                    && chosen < total
+                    && u64::from(chosen) * 10 >= u64::from(total) * 9
+                {
+                    chosen = total;
+                }
+                let predicted = worker.predict_rows(start, chosen);
+                let model_chunk = ModelChunk {
+                    features: query.features,
+                    baseline_log: query.baseline_log,
+                    chosen_rows: chosen,
+                    remaining_rows: total,
+                    min_rows,
+                    budget: heuristic.budget,
+                };
+                let rows = start..start + chosen;
+                let done = Arc::new(AtomicBool::new(false));
+                let submitted = worker.submit_chunk(
+                    &self.input,
+                    &self.params,
+                    &Chunk {
+                        rows: rows.clone(),
+                        frame_index: self.params.frame_index,
+                        geometry: geometry_needed,
+                        predicted,
+                        model: Some(model_chunk),
+                    },
+                    &open.rows,
+                    done.clone(),
+                );
+                if !submitted {
+                    if worker.presenting {
+                        return Err(());
+                    }
+                    log::error!("显卡 {} 无法提交路径追踪分块，跳过该块", worker.name);
+                    done.store(true, Ordering::Release);
+                }
+                if open.submitted_at.is_none() {
+                    open.submitted_at = Some(Instant::now());
+                }
+                open.remaining.start = rows.end;
+                open.submitted_chunks = open.submitted_chunks.saturating_add(1);
+                if open.remaining.is_empty() {
+                    open.finished_submitting = true;
+                }
+                if worker.presenting {
+                    submitted_present[index] = true;
+                }
+                worker.chunks_in_flight.push_back(done.clone());
+                open.last_done = Some(done);
+                submitted_any = true;
+                submitted_round = true;
+            }
+            if !submitted_round {
+                break;
             }
         }
-        Ok(self
-            .workers
-            .iter()
-            .all(|open| open.next == open.chunks.len()))
+        Ok(AdvanceOutcome {
+            all_submitted: self
+                .workers
+                .iter()
+                .all(|open| !open.active || open.finished_submitting),
+            submitted_any,
+        })
     }
 }
 
@@ -241,9 +473,16 @@ impl InflightSubmissions {
     }
 }
 
+/// 一块待与 GPU 计时配对的已提交分块。
+struct PendingChunk {
+    rows: Range<u32>,
+    frame_index: u32,
+    predicted: Duration,
+    model: Option<ModelChunk>,
+}
+
 /// 一块参与采样的显卡。设备之间完全对等，各自持有管线、历史缓冲与在飞提交；
-/// 区别仅在于负责呈现的设备把结果直接写进呈现缓冲（它的提交还会分块），
-/// 其余设备在提交完成后回读结果并上传。
+/// 区别仅在于负责呈现的设备把结果直接写进呈现缓冲，其余设备在提交完成后回读结果并上传。
 pub(super) struct GpuWorker {
     /// 适配器名称，同时用作 Tracy 中 GPU 上下文的名称。
     pub(super) name: String,
@@ -251,20 +490,31 @@ pub(super) struct GpuWorker {
     pub(super) queue: Arc<Queue>,
     pipelines: GpuPipelines,
     profiler: GpuProfiler,
+    /// 按实测 GPU 耗时预测下一块行数。
+    predictor: ChunkPredictor,
+    /// 已提交并参与 GPU 计时的分块元数据，按提交顺序等待与计时结果配对。
+    pending_timings: VecDeque<PendingChunk>,
+    /// 最近一块实测 GPU 耗时，供诊断消息使用。
+    last_chunk_gpu_time: Option<Duration>,
+    /// 最近一块实测耗时相对预测耗时的比例。
+    last_chunk_ratio: f32,
+    /// 最近若干块实测/预测比例的 EMA 与绝对误差 EMA，供模型判断当前设备状态。
+    recent_ratio: f32,
+    recent_abs_error: f32,
+    /// 正在规划的路径帧序号及该帧已完成分块的实测/预测比例 EMA。
+    observed_frame: Option<u32>,
+    frame_ratio: f32,
+    frame_abs_error: f32,
+    frame_samples: u32,
     pub(super) presenting: bool,
     pub(super) buffers: Option<TraceBuffers>,
     pub(super) inflight: InflightSubmissions,
-    /// 已提交但还没观察完成的块，按提交顺序排队，用来限制在飞块数。
+    /// 已提交但还没观察完成的块，按提交顺序排队，最多保留 `MAX_CHUNKS_IN_FLIGHT` 块。
     chunks_in_flight: VecDeque<Arc<AtomicBool>>,
     /// 正在回传的帧结果；同一时刻最多一个。
     upload: Option<Upload>,
     /// 回传用的回读缓冲，按需扩到需要的大小后复用。
     staging: Option<(Buffer, u64)>,
-    /// 上一帧的块数，用来推算下一帧该切多少块。
-    pub(super) chunks_last_frame: Option<u32>,
-    /// 最近若干帧的"整帧耗时 ÷ 块数"。这就是单块耗时的上界（帧耗时里含空转），
-    /// 取其中最小的一份作为估计值，空转严重的帧自然被排除掉。
-    frame_chunk_times: VecDeque<Duration>,
     /// 该设备最近一次退休完成、结果已经上传的帧。
     pub(super) completed_frame: Option<u32>,
     /// 最近几帧的分工与耗时（行数，从提交到观察到 GPU 完成的耗时），按帧序号对齐给行分工
@@ -285,7 +535,12 @@ impl GpuWorker {
         presenting: bool,
         backend: wgpu::Backend,
     ) -> Self {
+        profile_scope!("trace.worker.init");
         let pipelines = GpuPipelines::new(&device);
+        let mut predictor = ChunkPredictor::new();
+        if !presenting {
+            predictor.set_target_workgroups(COMPUTE_TARGET_WORKGROUPS);
+        }
         // 每块显卡各有一个 GPU 上下文，Tracy 里各占一行。
         let profiler = profile_scope!("path_tracer.init.gpu_profiler", {
             GpuProfiler::new(
@@ -302,14 +557,22 @@ impl GpuWorker {
             queue,
             pipelines,
             profiler,
+            predictor,
+            pending_timings: VecDeque::new(),
+            last_chunk_gpu_time: None,
+            last_chunk_ratio: 1.0,
+            recent_ratio: 1.0,
+            recent_abs_error: 0.0,
+            observed_frame: None,
+            frame_ratio: 1.0,
+            frame_abs_error: 0.0,
+            frame_samples: 0,
             presenting,
             buffers: None,
             inflight: InflightSubmissions::default(),
             chunks_in_flight: VecDeque::new(),
             upload: None,
             staging: None,
-            chunks_last_frame: None,
-            frame_chunk_times: VecDeque::new(),
             completed_frame: None,
             recent_loads: VecDeque::new(),
             pending_load: None,
@@ -319,6 +582,8 @@ impl GpuWorker {
     /// 确保缓冲与当前场景匹配；返回 `true` 表示缓冲被重建、旧的在飞结果已失效。
     pub(super) fn ensure_buffers(&mut self, input: &TraceInput) -> bool {
         profile_scope!("trace.worker.ensure_buffers");
+        self.predictor
+            .set_viewport(input.view.width, input.view.height);
         let Some(buffers) = self.buffers.as_mut() else {
             self.buffers = Some(TraceBuffers::new(
                 &self.device,
@@ -330,9 +595,9 @@ impl GpuWorker {
         buffers.update(&self.device, &self.queue, &self.pipelines.layout, input)
     }
 
-    /// 编码并提交一块：`chunk` 是本次 `trace` 的行范围，`worker_rows` 是本设备负责的整段
-    /// 范围。几何阶段按整段调度：中心命中要供后续块复用，按块裁剪会多算。成功时把 `done`
-    /// 挂到提交完成回调上；返回 `false` 表示本设备无法提交。
+    /// 编码并提交一块：`chunk` 是本次几何阶段与 `trace` 的行范围，`worker_rows` 是本设备
+    /// 负责的整段范围，只用于历史采样的边界校验。成功时把 `done` 挂到提交完成回调上；
+    /// 返回 `false` 表示本设备无法提交。
     #[allow(
         clippy::let_unit_value,
         reason = "profile_span! 在未启用 profile 时展开为 ()"
@@ -354,17 +619,17 @@ impl GpuWorker {
         };
         let count = u32::try_from(chunk.rows.len()).unwrap_or(0);
         let worker_count = u32::try_from(worker_rows.len()).unwrap_or(0);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("path tracing chunk"),
-            });
-        self.profiler.begin_frame();
         let Some(buffers) = self.buffers.as_ref() else {
             return false;
         };
         let width = buffers.width;
         let geometry_needed = params.frame_index == 0 || params.camera_moved;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("path tracing chunk"),
+            });
+        let timed = self.profiler.begin_frame();
         let camera_uniform = CameraUniform {
             inverse_view_projection: input.view.inverse_view_projection,
             previous_view_projection: params.previous_view_projection,
@@ -397,8 +662,9 @@ impl GpuWorker {
         );
         let bind_group =
             buffers.bind_groups[params.frame_index as usize % 2][params.read_index].clone();
-        let groups_x = width.div_ceil(WORKGROUP_SIZE);
-        if chunk.geometry && worker_count > 0 {
+        let groups_x = width.div_ceil(WORKGROUP_SIZE_X);
+        let groups_y = count.div_ceil(WORKGROUP_SIZE_Y);
+        if chunk.geometry && count > 0 {
             self.profiler.begin_region(&mut encoder, 0);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -407,7 +673,7 @@ impl GpuWorker {
                 });
                 pass.set_pipeline(&self.pipelines.geometry);
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups_x, worker_count.div_ceil(WORKGROUP_SIZE), 1);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
             }
             self.profiler.end_region(&mut encoder, 0);
         }
@@ -419,13 +685,21 @@ impl GpuWorker {
             });
             pass.set_pipeline(&self.pipelines.trace);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups_x, count.div_ceil(WORKGROUP_SIZE), 1);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
         self.profiler.end_region(&mut encoder, 1);
         self.profiler.finish(&mut encoder);
         let submission = self.queue.submit([encoder.finish()]);
         self.profiler.submitted();
         self.profiler.report();
+        if timed {
+            self.pending_timings.push_back(PendingChunk {
+                rows: chunk.rows.clone(),
+                frame_index: chunk.frame_index,
+                predicted: chunk.predicted,
+                model: chunk.model,
+            });
+        }
         match submission {
             Some(_) => self
                 .queue
@@ -433,6 +707,34 @@ impl GpuWorker {
             None => done.store(true, Ordering::Release),
         }
         true
+    }
+
+    /// 根据目标 GPU 耗时和剩余行范围规划下一块。
+    pub(super) fn plan_chunk(&self, target: Duration, remaining: Range<u32>) -> ChunkPlan {
+        self.predictor.plan(target, remaining)
+    }
+
+    pub(super) fn min_chunk_rows(&self) -> u32 {
+        self.predictor.min_rows()
+    }
+
+    pub(super) fn profile_stats(&self, remaining: Range<u32>) -> ProfileStats {
+        self.predictor.stats(remaining)
+    }
+
+    /// 按当前成本剖面预测指定起点的若干行耗时。
+    pub(super) fn predict_rows(&self, start: u32, rows: u32) -> Duration {
+        self.predictor.predicted_duration(start..start + rows)
+    }
+
+    /// 开始规划新的一帧时清空该帧的实测反馈；同一帧内保留已完成分块的比例。
+    fn begin_frame_planning(&mut self, frame_index: u32) {
+        if self.observed_frame != Some(frame_index) {
+            self.observed_frame = Some(frame_index);
+            self.frame_ratio = 1.0;
+            self.frame_abs_error = 0.0;
+            self.frame_samples = 0;
+        }
     }
 
     /// 收下已经完成的块，把在飞额度让给下一块。
@@ -446,18 +748,71 @@ impl GpuWorker {
         }
     }
 
-    /// 单块 GPU 耗时的估计值：最近若干帧里最小的"整帧耗时 ÷ 块数"。
-    ///
-    /// 帧耗时里含空转，所以每个样本都是真实值的上界；取最小值等于挑最不空的那一帧，
-    /// 因此估算不会被空转一路喂大——这正是"块越切越碎、空转越多"的老路。
-    pub(super) fn chunk_duration(&self) -> Option<Duration> {
-        self.frame_chunk_times.iter().copied().min()
+    /// 把已就绪的 GPU 计时与先前的分块元数据配对，更新每行耗时估计并训练小模型。
+    fn drain_timings(&mut self, model: &mut ChunkModel) {
+        profile_scope!("trace.worker.drain_timings");
+        for timing in self.profiler.take_timings() {
+            let Some(pending) = self.pending_timings.pop_front() else {
+                break;
+            };
+            let Some(duration) = timing.span else {
+                continue;
+            };
+            self.last_chunk_gpu_time = Some(duration);
+            let ratio = if pending.predicted.is_zero() {
+                1.0
+            } else {
+                duration.as_secs_f32() / pending.predicted.as_secs_f32()
+            };
+            let ratio_clamped = ratio.clamp(0.25, 4.0);
+            let abs_error = (ratio_clamped - 1.0).abs().min(2.0);
+            self.last_chunk_ratio = ratio_clamped;
+            self.recent_ratio = self.recent_ratio * 0.8 + ratio_clamped * 0.2;
+            self.recent_abs_error = self.recent_abs_error * 0.8 + abs_error * 0.2;
+            if self.observed_frame == Some(pending.frame_index) {
+                if self.frame_samples == 0 {
+                    self.frame_ratio = ratio_clamped;
+                    self.frame_abs_error = abs_error;
+                } else {
+                    self.frame_ratio = self.frame_ratio * 0.6 + ratio_clamped * 0.4;
+                    self.frame_abs_error = self.frame_abs_error * 0.6 + abs_error * 0.4;
+                }
+                self.frame_samples = self.frame_samples.saturating_add(1);
+            }
+            profile_scope!("trace.worker.observe_chunk", {
+                self.predictor.observe(ChunkSample {
+                    rows: pending.rows,
+                    duration,
+                    predicted: pending.predicted,
+                });
+                if let Some(chunk) = pending.model {
+                    model.observe(&ModelObservation { chunk, duration });
+                }
+            });
+        }
     }
 
-    /// 非阻塞地推进设备状态，让提交完成回调得到执行。
-    pub(super) fn poll_progress(&self) {
+    /// 非阻塞地推进设备状态、完成回调与 GPU 计时读取。
+    pub(super) fn poll_progress(&mut self, model: &mut ChunkModel) {
         profile_scope!("trace.worker.poll");
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        profile_scope!("trace.worker.device_poll", {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        });
+        self.reap_chunks();
+        self.drain_timings(model);
+    }
+
+    /// 最近一块实测 GPU 耗时与预测器估计，用于诊断消息。
+    pub(super) fn pacing_report(&self) -> String {
+        let per_row = self
+            .predictor
+            .seconds_per_row()
+            .map_or_else(|| "-".to_owned(), |cost| format!("{:.3} ms/row", cost * 1000.0));
+        let last = self.last_chunk_gpu_time.map_or_else(
+            || "-".to_owned(),
+            |elapsed| format!("{:.2} ms", elapsed.as_secs_f64() * 1000.0),
+        );
+        format!("{per_row}, last chunk {last}")
     }
 
     /// 退休已经完成的最旧提交；非呈现设备要把结果回传到呈现缓冲之后才算退休。
@@ -508,27 +863,16 @@ impl GpuWorker {
         }
     }
 
-    /// 记录一帧的块数、"整帧耗时 ÷ 块数"与本帧实测负荷，供下一帧推算分块数与行份额。
-    ///
-    /// 块数一变就丢掉旧样本：那些样本测的是另一种切法，留着会让估计值滞后于当前切法，
-    /// 块数在几次修改之间来回摆（实测会形成 4↔9 的锯齿）。
+    /// 记录一帧的实测负荷与行数，供行分工平衡器读取。
     fn record_frame(&mut self, frame: &WorkerFrame, elapsed: Duration) {
         self.recent_loads.push_back(FrameLoad {
             frame_index: frame.frame_index,
             rows: u32::try_from(frame.rows.len()).unwrap_or(0),
+            chunks: frame.chunks,
             elapsed,
         });
         while self.recent_loads.len() > 4 {
             self.recent_loads.pop_front();
-        }
-        if self.chunks_last_frame != Some(frame.chunks) {
-            self.frame_chunk_times.clear();
-        }
-        self.chunks_last_frame = Some(frame.chunks);
-        self.frame_chunk_times
-            .push_back(elapsed / frame.chunks.max(1));
-        while self.frame_chunk_times.len() > FRAME_TIME_SAMPLES {
-            self.frame_chunk_times.pop_front();
         }
     }
 
@@ -641,19 +985,19 @@ impl GpuWorker {
     }
 
     /// 某一帧的实测负荷。
-    pub(super) fn load_for(&self, frame_index: u32) -> Option<(u32, Duration)> {
+    pub(super) fn load_for(&self, frame_index: u32) -> Option<(u32, u32, Duration)> {
         self.recent_loads
             .iter()
             .rev()
             .find(|load| load.frame_index == frame_index)
-            .map(|load| (load.rows, load.elapsed))
+            .map(|load| (load.rows, load.chunks, load.elapsed))
     }
 
     /// 最近记录的一帧实测负荷。
-    pub(super) fn last_load(&self) -> Option<(u32, Duration)> {
+    pub(super) fn last_load(&self) -> Option<(u32, u32, Duration)> {
         self.recent_loads
             .back()
-            .map(|load| (load.rows, load.elapsed))
+            .map(|load| (load.rows, load.chunks, load.elapsed))
     }
 
     /// 丢弃在飞提交记录；设备换场景或行分工变化时调用。
@@ -690,6 +1034,7 @@ struct GpuScene {
 
 impl GpuScene {
     fn new(device: &Device, input: &TraceInput) -> Self {
+        profile_scope!("trace.scene.new");
         let (materials, texture_info, texture_pixels, texture_weights) =
             surface_buffers(device, input);
         let (bvh_nodes, bvh_references) = bvh_buffers(device, input);
@@ -718,6 +1063,7 @@ impl GpuScene {
 
     /// 几何变化时重建三角形与 BVH；材质、贴图来源未变时保留它们的 GPU 缓冲。
     fn update_geometry(&mut self, device: &Device, input: &TraceInput) {
+        profile_scope!("trace.scene.update_geometry");
         self.triangles = triangle_buffer(device, input);
         let (bvh_nodes, bvh_references) = bvh_buffers(device, input);
         self.bvh_nodes = bvh_nodes;
@@ -748,6 +1094,7 @@ pub(super) struct TraceBuffers {
 
 impl TraceBuffers {
     fn new(device: &Device, layout: &BindGroupLayout, input: &TraceInput) -> Self {
+        profile_scope!("trace.buffers.new");
         let scene = GpuScene::new(device, input);
         let pixels = GpuPixels::new(device, input.view.width, input.view.height);
         let bind_groups = create_bind_groups(device, layout, &scene, &pixels);
@@ -769,6 +1116,7 @@ impl TraceBuffers {
         layout: &BindGroupLayout,
         input: &TraceInput,
     ) -> bool {
+        profile_scope!("trace.buffers.update");
         let key = input.scene_key();
         let mut rebind = false;
         let mut invalidated = false;
@@ -909,6 +1257,7 @@ fn triangle_buffer(device: &Device, input: &TraceInput) -> Buffer {
 
 /// 材质与贴图缓冲；调用方保证 `input` 的材质/贴图内容已变化。
 fn surface_buffers(device: &Device, input: &TraceInput) -> (Buffer, Buffer, Buffer, Buffer) {
+    profile_scope!("trace.upload_surfaces");
     let fallback_material;
     let materials: &[TraceMaterial] = if input.scene.materials.is_empty() {
         fallback_material = TraceMaterial::zeroed();
@@ -963,6 +1312,7 @@ fn surface_buffers(device: &Device, input: &TraceInput) -> (Buffer, Buffer, Buff
 }
 
 fn bvh_buffers(device: &Device, input: &TraceInput) -> (Buffer, Buffer) {
+    profile_scope!("trace.upload_bvh");
     let mut node_data = profile_scope!("trace.flatten_bvh", { trace_nodes(&input.scene.bvh) });
     if node_data.is_empty() {
         node_data.push(TraceNode {

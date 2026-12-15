@@ -1,13 +1,12 @@
 use std::{
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use glam::{Mat4, Vec3};
 
 use super::{
     completed_frame,
-    pacing::{MAX_CHUNKS, MAX_QUEUE_HORIZON, MIN_QUEUE_HORIZON, Pacing, chunks_for, split_rows},
     publication::GuideFrames,
     worker::{InflightSubmissions, WorkerFrame},
 };
@@ -61,9 +60,9 @@ fn inflight_submissions_retire_in_submission_order() {
     let frame = |frame_index| WorkerFrame {
         frame_index,
         rows: 0..1,
+        chunks: 1,
         done: Arc::new(AtomicBool::new(true)),
         submitted_at: Instant::now(),
-        chunks: 1,
     };
     let mut inflight = InflightSubmissions::default();
     assert_eq!(inflight.front().map(|frame| frame.frame_index), None);
@@ -74,159 +73,6 @@ fn inflight_submissions_retire_in_submission_order() {
     assert_eq!(inflight.pop_front().map(|frame| frame.frame_index), Some(0));
     assert_eq!(inflight.pop_front().map(|frame| frame.frame_index), Some(1));
     assert_eq!(inflight.front().map(|frame| frame.frame_index), None);
-}
-
-const CHUNK_TARGET: Duration = Duration::from_millis(5);
-
-/// 分块数让单块耗时落在目标上，并且每帧最多改变一倍。
-#[test]
-fn chunk_count_follows_measured_chunk_time() {
-    assert_eq!(
-        chunks_for(None, None, CHUNK_TARGET),
-        1,
-        "首次提交先整帧跑一遍"
-    );
-    assert_eq!(
-        chunks_for(Some(13), None, CHUNK_TARGET),
-        13,
-        "还没有块级样本时沿用上一帧的块数"
-    );
-    assert_eq!(
-        chunks_for(Some(13), Some(CHUNK_TARGET), CHUNK_TARGET),
-        13,
-        "正好命中目标时保持不变"
-    );
-    assert_eq!(
-        chunks_for(Some(4), Some(CHUNK_TARGET * 13), CHUNK_TARGET),
-        8,
-        "单块远超目标时这一帧最多翻倍"
-    );
-    assert_eq!(
-        chunks_for(Some(8), Some(CHUNK_TARGET / 4), CHUNK_TARGET),
-        4,
-        "单块远低于目标时这一帧最多减半"
-    );
-    assert_eq!(
-        chunks_for(Some(64), Some(Duration::from_micros(50)), CHUNK_TARGET),
-        32,
-        "压缩到一块之前逐帧减半，不会一次跳到底"
-    );
-    assert_eq!(
-        chunks_for(Some(1), Some(Duration::from_secs(60)), CHUNK_TARGET),
-        2,
-        "极慢的帧也只会翻倍，不会一次跳到上限"
-    );
-    assert_eq!(
-        chunks_for(Some(u32::MAX / 2), Some(CHUNK_TARGET), CHUNK_TARGET),
-        MAX_CHUNKS,
-        "块数不会越过上限"
-    );
-    assert_eq!(
-        chunks_for(Some(8), Some(CHUNK_TARGET), Duration::ZERO),
-        8,
-        "目标为零时保持不变，不做除零"
-    );
-}
-
-/// 采样稳定时块数逐帧收敛到"总开销 ÷ 目标"，并停在目标附近。
-#[test]
-fn chunk_count_settles_on_the_target() {
-    // 每帧的真实开销 = 块数 × 单块耗时，单块耗时里含固定的每块开销。
-    let overhead = Duration::from_millis(1);
-    let work = Duration::from_millis(20);
-    let mut chunks = 64_u32;
-    for _ in 0..12 {
-        let per_chunk = work / chunks + overhead;
-        chunks = chunks_for(Some(chunks), Some(per_chunk), CHUNK_TARGET);
-    }
-    let per_chunk = work / chunks + overhead;
-    assert!(
-        per_chunk >= CHUNK_TARGET / 2 && per_chunk <= CHUNK_TARGET * 3 / 2,
-        "收敛后单块耗时 {per_chunk:?} 应贴近目标 {CHUNK_TARGET:?}（块数 {chunks}）"
-    );
-}
-
-/// 提交节奏跟着显示器刷新率走：排队上限与目标块时长都随周期缩放并夹在范围内。
-#[test]
-fn pacing_follows_the_display_refresh_period() {
-    let at_60hz = Pacing::for_present_interval(Duration::from_micros(16_667));
-    assert!(
-        (at_60hz.horizon.as_secs_f64() - 0.013_333).abs() < 1e-4,
-        "60 Hz 的排队上限是周期的 80%：{:?}",
-        at_60hz.horizon
-    );
-
-    let at_144hz = Pacing::for_present_interval(Duration::from_micros(6_944));
-    assert_eq!(at_144hz.horizon, MIN_QUEUE_HORIZON, "高刷走排队下限");
-
-    let at_30hz = Pacing::for_present_interval(Duration::from_micros(33_333));
-    assert_eq!(at_30hz.horizon, MAX_QUEUE_HORIZON, "低刷走排队上限");
-
-    for interval in [
-        Duration::from_micros(6_944),
-        Duration::from_micros(16_667),
-        Duration::from_micros(33_333),
-    ] {
-        let pacing = Pacing::for_present_interval(interval);
-        assert!(
-            pacing.chunk <= pacing.horizon,
-            "单块不能超过整个排队上限：{:?}",
-            pacing.chunk
-        );
-    }
-}
-
-/// 在飞块数按排队上限与实测单块耗时算：块短多排、块长少排，且始终夹在上下限之间。
-#[test]
-fn in_flight_chunks_follow_the_queue_horizon() {
-    let pacing = Pacing::for_present_interval(Duration::from_micros(16_667));
-    assert_eq!(
-        pacing.depth(Duration::from_micros(4750)),
-        3,
-        "4.75 ms 的块在 13.3 ms 的排队上限里排三块"
-    );
-    assert_eq!(
-        pacing.depth(Duration::from_millis(8)),
-        2,
-        "块很长时只排两块"
-    );
-    assert_eq!(
-        pacing.depth(Duration::from_millis(1)),
-        8,
-        "块很短时多排几块，但不超过上限"
-    );
-    assert_eq!(
-        pacing.depth(Duration::from_secs(1)),
-        2,
-        "测到荒唐的长块时也不能少于两块"
-    );
-}
-
-/// 分块必须首尾相接、恰好覆盖整段，空范围也要产生一块（呈现设备没分到行时仍要提交）。
-#[test]
-fn split_rows_covers_the_range_without_gaps() {
-    let chunks = split_rows(&(100..340), 7);
-    assert_eq!(chunks.len(), 7);
-    assert_eq!(chunks[0].start, 100);
-    assert_eq!(chunks[6].end, 340);
-    for pair in chunks.windows(2) {
-        assert_eq!(pair[0].end, pair[1].start, "相邻块必须相接");
-    }
-    assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
-
-    let single = split_rows(&(100..340), 1);
-    assert_eq!(single, vec![100..340]);
-
-    let empty = split_rows(&(0..0), 9);
-    assert_eq!(empty, vec![0..0], "空范围只产生一块空块");
-}
-
-/// 块数不能超过行数，否则会切出空块。
-#[test]
-fn split_rows_never_exceeds_one_chunk_per_row() {
-    let chunks = split_rows(&(10..13), MAX_CHUNKS);
-    assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks, vec![10..11, 11..12, 12..13]);
 }
 
 fn guide_frame(marker: f32) -> Arc<GuideFrame> {

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cbl_path_tracer::{GpuProfiler, LatestFrame};
+use cbl_path_tracer::{GpuProfiler, LatestFrame, PresentPacing};
 use cbl_uifw::render::GuiRenderer;
 use tokio::runtime::Handle;
 use wgpu::{
@@ -100,6 +100,7 @@ pub struct Presenter {
     composition: CompositionPass,
     renderers: LayerRenderers,
     profiler: GpuProfilerState,
+    pacing: Arc<PresentPacing>,
 }
 
 impl Presenter {
@@ -107,7 +108,8 @@ impl Presenter {
     ///
     /// `prewarm` 是窗口就绪前在后台线程建好的呈现资源；适配器与表面不兼容或创建失败时，
     /// 退回在当前线程完成完整初始化。`handle` 用来驱动 wgpu 的异步初始化，调用线程不能处于
-    /// 异步上下文中。
+    /// 异步上下文中。`pacing` 与后台路径追踪共享，每次呈现后更新 EMA 帧间隔并释放一个
+    /// 分块许可。
     ///
     /// # Panics
     ///
@@ -116,6 +118,7 @@ impl Presenter {
         window: Arc<Window>,
         prewarm: Option<GpuPrewarm>,
         handle: &Handle,
+        pacing: Arc<PresentPacing>,
     ) -> (Self, PresentedGpu) {
         let size = window.inner_size();
         let prewarmed = prewarm.and_then(|prewarm| {
@@ -467,6 +470,7 @@ impl Presenter {
                     profiler: gpu_profiler,
                     pending: Some(profiler_pending),
                 },
+                pacing,
             },
             PresentedGpu {
                 backend,
@@ -729,10 +733,19 @@ impl Presenter {
         profile_scope!("renderer.present", {
             self.gpu.queue.present(frame);
         });
-        if self.profiler.profiler.is_enabled() {
+        profile_scope!("renderer.pacing_frame_presented", {
+            self.pacing.frame_presented();
+        });
+        if self.profiler.profiler.is_timing() {
             profile_scope!("renderer.gpu_readback", {
                 let _ = self.gpu.device.poll(wgpu::PollType::Poll);
-                self.profiler.profiler.report();
+                profile_scope!("renderer.pacing_record_present_gpu", {
+                    for timing in self.profiler.profiler.take_timings() {
+                        if let Some(span) = timing.span {
+                            self.pacing.record_present_gpu_time(span);
+                        }
+                    }
+                });
             });
         }
     }
