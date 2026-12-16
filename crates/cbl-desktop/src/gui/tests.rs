@@ -143,6 +143,17 @@ fn viewport_physical_matches_the_logical_viewport() {
 }
 
 #[test]
+fn viewport_is_a_render_control_with_the_shell_viewport_bounds() {
+    let layer = GuiLayer::new(1280, 800);
+    let viewport = layer.shell.viewport_control();
+    assert_eq!(
+        layer.ui.control_type(viewport),
+        Some(cbl_uifw::ControlType::Render)
+    );
+    assert_eq!(layer.viewport_rect(), layer.shell().viewport);
+}
+
+#[test]
 fn content_physical_covers_the_logical_content_rect() {
     let layer = GuiLayer::with_scale_factor(801, 601, 2.0);
     let content = layer.shell().content;

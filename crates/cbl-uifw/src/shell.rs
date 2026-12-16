@@ -1,11 +1,11 @@
-//! 窗口外壳：菜单栏、工具栏、状态栏、左右可调宽度的侧栏，中间是世界视口。
+//! 窗口外壳：菜单栏、工具栏、状态栏、左右可调宽度的侧栏，中间的世界视口是 Render 控件。
 //!
 //! 外壳声明并维护这些区域的控件，按窗口尺寸与侧栏宽度重排；外壳内容整体内缩
 //! [`WINDOW_RESIZE_BORDER`]，让出的边缘带是窗口的调整区，[`Shell::draw_chrome`] 在其中
 //! 绘制半透明阴影，并绘制底色、分隔线与侧栏手柄，[`Shell::draw_window_controls`] 绘制
 //! 菜单栏右端的窗口按钮。
 
-use crate::{geometry::Rect, tree::ControlId, ui::Ui};
+use crate::{geometry::Rect, render::RenderPipeline, tree::ControlId, ui::Ui};
 
 pub const MENU_BAR_HEIGHT: f32 = 30.0;
 const TOOLBAR_HEIGHT: f32 = 40.0;
@@ -239,8 +239,8 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// 在 `ui` 的根控件下声明外壳区域并完成首次布局。
-    pub fn new(ui: &mut Ui) -> Self {
+    /// 在 `ui` 的根控件下声明外壳区域并完成首次布局；世界视口是携带 `viewport_pipeline` 的 Render 控件。
+    pub fn new(ui: &mut Ui, viewport_pipeline: impl RenderPipeline + 'static) -> Self {
         let root = ui.root();
         let tree = ui.tree_mut();
         // 窗口边缘的调整区属于窗口框而不是内容，指针落在其中时不交给世界层。
@@ -255,7 +255,7 @@ impl Shell {
             let handle = tree.add_control(root, None, true);
             SidebarRegions { panel, handle }
         });
-        let viewport = tree.add_control(root, None, false);
+        let viewport = tree.add_render_control(root, None, false, Box::new(viewport_pipeline));
         let mut shell = Self {
             layout: ShellLayout::default(),
             sidebar_widths: [SIDEBAR_DEFAULT_WIDTH; 2],

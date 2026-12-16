@@ -2,11 +2,18 @@ use winit::event::{ElementState, MouseButton};
 
 use super::*;
 use crate::paint::Vertex;
+use crate::render::{RenderFrame, RenderPipeline};
 use crate::shell::{Shell, SidebarSide};
+
+struct NoopPipeline;
+
+impl RenderPipeline for NoopPipeline {
+    fn render(&mut self, _frame: &mut RenderFrame<'_>, _region: [u32; 4]) {}
+}
 
 fn setup(width: u32, height: u32) -> (Ui, Shell, TreeView) {
     let mut ui = Ui::new(width, height);
-    let shell = Shell::new(&mut ui);
+    let shell = Shell::new(&mut ui, NoopPipeline);
     let panel = shell.sidebar_panel(SidebarSide::Left);
     let view = TreeView::new(&mut ui, panel, "Entities");
     (ui, shell, view)

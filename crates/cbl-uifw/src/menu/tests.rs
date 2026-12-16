@@ -1,11 +1,18 @@
 use winit::event::{ElementState, MouseButton};
 
 use super::*;
+use crate::render::{RenderFrame, RenderPipeline};
 use crate::shell::{MENU_BAR_HEIGHT, Shell, WINDOW_RESIZE_BORDER};
+
+struct NoopPipeline;
+
+impl RenderPipeline for NoopPipeline {
+    fn render(&mut self, _frame: &mut RenderFrame<'_>, _region: [u32; 4]) {}
+}
 
 fn setup() -> (Ui, MenuBar) {
     let mut ui = Ui::new(800, 600);
-    let shell = Shell::new(&mut ui);
+    let shell = Shell::new(&mut ui, NoopPipeline);
     let menus = MenuBar::new(
         &mut ui,
         [MenuSpec::new("Camera", 2), MenuSpec::new("Path Tracing", 6)],

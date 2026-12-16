@@ -2,10 +2,11 @@
 //!
 //! 框架不包含业务语义，提供：
 //!
-//! - [`tree`]：保留式控件树。指针事件按命中结果在根与目标之间捕获、冒泡，键盘事件沿焦点路径传播；
-//!   焦点、悬停与指针捕获都由控件树维护。
+//! - [`tree`]：保留式控件树。控件类型分为普通控件与 Render 控件；Render 控件的内容由宿主
+//!   实现的 [`RenderPipeline`] 直接绘制到目标。指针事件按命中结果在根与目标之间捕获、冒泡，
+//!   键盘事件沿焦点路径传播；焦点、悬停与指针捕获都由控件树维护。
 //! - [`paint`]：以控件左上角为原点的矩形、线段、三角形、圆盘与文字绘制，累积为 [`paint::Vertex`]。
-//! - [`render`]：把顶点绘制并合成到窗口表面的 wgpu 渲染器。
+//! - [`render`]：把顶点绘制并合成到窗口表面的 wgpu 渲染器，以及 Render 控件的渲染管线接口。
 //! - [`shell`]：菜单栏、工具栏、状态栏、左右侧栏与视口的窗口外壳布局和绘制。
 //! - [`menu`]：菜单栏与弹出参数面板。
 //! - [`tree_view`]：带缩进、折叠箭头与选中高亮的树形列表。
@@ -13,7 +14,8 @@
 //!
 //! 典型流程：用 [`Ui`] 建立控件树与画笔，声明界面控件；把窗口指针/键盘输入交给
 //! [`Ui::pointer_event`]、[`Ui::key_event`]；每帧调用 [`Ui::begin_frame`]，
-//! 用 [`Ui::paint`] 提交绘制，最后把 [`Ui::vertices`] 交给 [`render::GuiRenderer`]。
+//! 用 [`Ui::paint`] 为控件提交图元，最后把 [`Ui`] 交给 [`render::GuiRenderer::render`]
+//! 按控件树先序绘制。
 //!
 //! ```
 //! use cbl_uifw::{Event, Rect, Ui};
@@ -56,10 +58,11 @@ pub use event::Event;
 pub use geometry::Rect;
 pub use menu::{MenuBar, MenuEvent, MenuSpec};
 pub use paint::{Icon, Painter, Vertex};
+pub use render::{RenderFrame, RenderPipeline};
 pub use shell::{
     Shell, ShellLayout, SidebarSide, WINDOW_RESIZE_BORDER, WindowControl, WindowControlState,
 };
-pub use tree::{Action, ControlId, Response, Tree};
+pub use tree::{Action, ControlId, ControlType, Response, Tree};
 pub use tree_view::{TreeRow, TreeView};
 pub use ui::{DISABLED_OPACITY, Ui};
 

@@ -5,6 +5,10 @@
 //! 每个控件有可选的矩形、可见与启用状态，以及是否阻断事件。阻断事件的控件会接收指针事件，
 //! 并让调用方把同一次指针输入交给世界层；未阻断事件的控件只参与绘制。
 //!
+//! 控件类型分为普通控件与 Render 控件：Render 控件携带宿主提供的 [`RenderPipeline`]；
+//! 两类控件地位相同，绘制顺序都由控件树先序决定，Render 管线在控件所在位置执行，
+//! 传入控件矩形在目标上的物理像素区域。
+//!
 //! # 事件传播
 //!
 //! 指针事件命中指针下最上层的可见控件，然后沿根到目标的路径执行捕获阶段，
@@ -32,6 +36,7 @@ use winit::{
 
 use crate::event::Event;
 use crate::geometry::Rect;
+use crate::render::RenderPipeline;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ControlId(usize);
@@ -42,6 +47,15 @@ impl ControlId {
     pub fn index(self) -> usize {
         self.0
     }
+}
+
+/// 控件类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlType {
+    /// 普通控件，内容由 GUI 图元绘制。
+    Generic,
+    /// Render 控件，内容由自定义 [`RenderPipeline`] 直接绘制到目标。
+    Render,
 }
 
 /// 事件处理器请求控件树执行的操作。
@@ -118,6 +132,8 @@ struct Control {
     enabled: bool,
     blocks_events: bool,
     focusable: bool,
+    control_type: ControlType,
+    render_pipeline: Option<Box<dyn RenderPipeline>>,
     events: Vec<Event>,
     capture_handlers: Vec<EventHandler>,
     bubble_handlers: Vec<EventHandler>,
@@ -135,6 +151,8 @@ impl Control {
             enabled: true,
             blocks_events,
             focusable: blocks_events,
+            control_type: ControlType::Generic,
+            render_pipeline: None,
             events: Vec::new(),
             capture_handlers: Vec::new(),
             bubble_handlers: Vec::new(),
@@ -176,7 +194,7 @@ impl Tree {
         self.root
     }
 
-    /// 在 `parent` 下新增控件；`parent` 不存在或已被删除时 panic。
+    /// 在 `parent` 下新增普通控件；`parent` 不存在或已被删除时 panic。
     ///
     /// 阻断事件的控件默认可聚焦。
     pub fn add_control(
@@ -185,8 +203,25 @@ impl Tree {
         bounds: Option<Rect>,
         blocks_events: bool,
     ) -> ControlId {
+        self.insert_control(parent, Control::new(Some(parent), bounds, blocks_events))
+    }
+
+    /// 在 `parent` 下新增 Render 控件；`parent` 不存在或已被删除时 panic。
+    pub fn add_render_control(
+        &mut self,
+        parent: ControlId,
+        bounds: Option<Rect>,
+        blocks_events: bool,
+        pipeline: Box<dyn RenderPipeline>,
+    ) -> ControlId {
+        let mut control = Control::new(Some(parent), bounds, blocks_events);
+        control.control_type = ControlType::Render;
+        control.render_pipeline = Some(pipeline);
+        self.insert_control(parent, control)
+    }
+
+    fn insert_control(&mut self, parent: ControlId, control: Control) -> ControlId {
         assert!(self.control(parent).is_some(), "父控件必须已经存在");
-        let control = Control::new(Some(parent), bounds, blocks_events);
         let id = match self.free.pop() {
             Some(index) => {
                 self.controls[index] = Some(control);
@@ -252,6 +287,10 @@ impl Tree {
 
     pub fn bounds(&self, id: ControlId) -> Option<Rect> {
         self.control(id).and_then(|control| control.bounds)
+    }
+
+    pub fn control_type(&self, id: ControlId) -> Option<ControlType> {
+        self.control(id).map(|control| control.control_type)
     }
 
     pub fn set_bounds(&mut self, id: ControlId, bounds: Option<Rect>) -> bool {
@@ -364,6 +403,17 @@ impl Tree {
             self.clear_hover_within(id);
         }
         true
+    }
+
+    pub(crate) fn render_pipeline_mut(
+        &mut self,
+        id: ControlId,
+    ) -> Option<&mut (dyn RenderPipeline + 'static)> {
+        let control = self.control_mut(id)?;
+        control
+            .render_pipeline
+            .as_mut()
+            .map(|pipeline| pipeline.as_mut())
     }
 
     pub fn parent(&self, id: ControlId) -> Option<ControlId> {

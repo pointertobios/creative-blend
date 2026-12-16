@@ -2,12 +2,33 @@ use winit::event::{ElementState, MouseButton};
 
 use super::*;
 use crate::event::Event;
+use crate::render::{RenderFrame, RenderPipeline};
+use crate::tree::ControlType;
 use crate::ui::Ui;
+
+struct NoopPipeline;
+
+impl RenderPipeline for NoopPipeline {
+    fn render(&mut self, _frame: &mut RenderFrame<'_>, _region: [u32; 4]) {}
+}
 
 fn ui_with_shell(width: u32, height: u32) -> (Ui, Shell) {
     let mut ui = Ui::new(width, height);
-    let shell = Shell::new(&mut ui);
+    let shell = Shell::new(&mut ui, NoopPipeline);
     (ui, shell)
+}
+
+#[test]
+fn viewport_is_a_render_control() {
+    let (ui, shell) = ui_with_shell(800, 600);
+    assert_eq!(
+        ui.control_type(shell.viewport_control()),
+        Some(ControlType::Render)
+    );
+    assert_eq!(
+        ui.bounds(shell.viewport_control()),
+        Some(shell.layout().viewport)
+    );
 }
 
 fn click() -> Event {

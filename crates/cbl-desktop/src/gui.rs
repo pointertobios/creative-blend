@@ -4,7 +4,8 @@
 //! 本模块只描述界面里的业务内容：菜单项标签与参数行、实体树的行。
 //!
 //! 窗口外壳由顶部菜单栏与工具栏、底部状态栏、左右可调宽度的侧栏组成，中间区域是世界视口；
-//! 窗口边缘是缩放热区，外壳内容整体内缩，内容向右下投出硬阴影。
+//! 世界视口是控件树中的 Render 控件，由调用方提供的渲染管线绘制。窗口边缘是缩放热区，
+//! 外壳内容整体内缩，内容向右下投出硬阴影。
 //! 工具栏左端是播放按钮，中间是编辑模式复选组；视口右上角的世界三向轴由光栅层绘制。
 //!
 //! 菜单栏同时是自绘标题栏：左端依次是摄像机与路径追踪参数菜单，
@@ -13,8 +14,8 @@
 //! 超出的行不显示。
 
 use cbl_uifw::{
-    CheckGroup, ControlId, MenuBar, MenuEvent as BarMenuEvent, MenuSpec, Painter, Shell, TreeRow,
-    TreeView, Ui,
+    CheckGroup, ControlId, MenuBar, MenuEvent as BarMenuEvent, MenuSpec, Painter, RenderPipeline,
+    Shell, TreeRow, TreeView, Ui,
 };
 
 use crate::edit_mode::EditMode;
@@ -94,19 +95,35 @@ pub struct GuiLayer {
     play_button_region: GuiRegionId,
 }
 
+#[cfg(test)]
+struct TestRenderPipeline;
+
+#[cfg(test)]
+impl RenderPipeline for TestRenderPipeline {
+    fn render(&mut self, _frame: &mut cbl_uifw::RenderFrame<'_>, _region: [u32; 4]) {}
+}
+
 impl GuiLayer {
+    #[cfg(test)]
     pub fn new(width: u32, height: u32) -> Self {
         Self::with_scale_factor(width, height, 1.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_scale_factor(width: u32, height: u32, scale_factor: f64) -> Self {
-        Self::with_painter(Painter::new(width, height, scale_factor))
+        Self::with_painter(
+            Painter::new(width, height, scale_factor),
+            TestRenderPipeline,
+        )
     }
 
-    /// 用后台构建好的画笔建立界面。
-    pub(crate) fn with_painter(painter: Painter) -> Self {
+    /// 用后台构建好的画笔与视口 Render 控件的渲染管线建立界面。
+    pub(crate) fn with_painter(
+        painter: Painter,
+        viewport_pipeline: impl RenderPipeline + 'static,
+    ) -> Self {
         let mut ui = profile_scope!("gui.init.ui", { Ui::with_painter(painter) });
-        let shell = profile_scope!("gui.init.shell", { Shell::new(&mut ui) });
+        let shell = profile_scope!("gui.init.shell", { Shell::new(&mut ui, viewport_pipeline) });
         let play_button_region = ui.declare_region(GuiRect::ZERO, true);
         let menus = profile_scope!("gui.init.menus", {
             MenuBar::new(
@@ -216,9 +233,11 @@ impl GuiLayer {
         self.shell.set_resizing_sidebar(side);
     }
 
-    /// 世界视口的逻辑矩形。
+    /// 世界视口的逻辑矩形，即 Render 控件在控件树中的矩形。
     pub(crate) fn viewport_rect(&self) -> GuiRect {
-        self.shell.layout().viewport
+        self.ui
+            .bounds(self.shell.viewport_control())
+            .expect("视口控件排布后必有矩形")
     }
 
     /// 世界视口的物理像素矩形 `[x, y, width, height]`，宽高至少为 1。
@@ -393,11 +412,17 @@ impl GuiLayer {
         self.ui.take_events(region)
     }
 
+    /// 界面控件树与画笔，供界面渲染器按控件树顺序绘制。
+    pub(crate) fn ui_mut(&mut self) -> &mut Ui {
+        &mut self.ui
+    }
+
     /// 清空当前帧的图元。
     pub fn begin_frame(&mut self) {
         self.ui.begin_frame();
     }
 
+    #[cfg(test)]
     pub(crate) fn vertices(&self) -> &[cbl_uifw::Vertex] {
         self.ui.vertices()
     }

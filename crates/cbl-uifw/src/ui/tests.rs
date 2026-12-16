@@ -4,6 +4,13 @@ use winit::{
 };
 
 use super::*;
+use crate::render::{RenderFrame, RenderPipeline};
+
+struct RecordingPipeline;
+
+impl RenderPipeline for RecordingPipeline {
+    fn render(&mut self, _frame: &mut RenderFrame<'_>, _region: [u32; 4]) {}
+}
 
 fn click() -> Event {
     Event::PointerButton {
@@ -140,4 +147,93 @@ fn primitives_outside_the_control_rect_are_dropped() {
     });
 
     assert!(ui.vertices().is_empty());
+}
+
+#[test]
+fn render_controls_are_visited_in_tree_order_with_clipped_physical_regions() {
+    let mut ui = Ui::with_scale_factor(200, 100, 2.0);
+    let first =
+        ui.declare_render_control(Rect::new(10.0, 5.0, 20.0, 10.0), false, RecordingPipeline);
+    let parent = ui.declare_region(Rect::new(0.0, 0.0, 100.0, 50.0), false);
+    let child = ui.declare_child_render_control(
+        parent,
+        Rect::new(5.0, 6.0, 10.0, 10.0),
+        false,
+        RecordingPipeline,
+    );
+    let hidden =
+        ui.declare_render_control(Rect::new(40.0, 5.0, 20.0, 10.0), false, RecordingPipeline);
+    let clipped =
+        ui.declare_render_control(Rect::new(90.0, 40.0, 20.0, 20.0), false, RecordingPipeline);
+    assert_eq!(ui.control_type(first), Some(ControlType::Render));
+    assert_eq!(ui.control_type(child), Some(ControlType::Render));
+    assert_eq!(ui.control_type(parent), Some(ControlType::Generic));
+    assert_eq!(ui.control_type(hidden), Some(ControlType::Render));
+    ui.set_visible(hidden, false);
+
+    let draw_list = ui.build_draw_list();
+    let slots: Vec<(ControlId, usize, [u32; 4])> = draw_list
+        .render_slots
+        .iter()
+        .map(|slot| (slot.control, slot.vertex_end, slot.region))
+        .collect();
+
+    assert_eq!(
+        slots,
+        vec![
+            (first, 0, [20, 10, 40, 20]),
+            (child, 0, [10, 12, 20, 20]),
+            (clipped, 0, [180, 80, 20, 20]),
+        ],
+        "只访问可见控件，先序访问父子，并按缩放因子裁剪到目标范围"
+    );
+}
+
+#[test]
+fn draw_list_follows_control_tree_order_instead_of_paint_call_order() {
+    let mut ui = Ui::new(100, 100);
+    let back = ui.declare_region(Rect::new(0.0, 0.0, 40.0, 40.0), false);
+    let render =
+        ui.declare_render_control(Rect::new(10.0, 10.0, 20.0, 20.0), false, RecordingPipeline);
+    let front = ui.declare_region(Rect::new(20.0, 20.0, 40.0, 40.0), false);
+
+    ui.begin_frame();
+    ui.paint(front, |painter| {
+        painter.rect(Rect::from_size(40.0, 40.0), [0.0, 0.0, 1.0, 1.0]);
+    });
+    ui.paint(back, |painter| {
+        painter.rect(Rect::from_size(40.0, 40.0), [0.0, 1.0, 0.0, 1.0]);
+    });
+
+    let draw_list = ui.build_draw_list();
+    assert_eq!(draw_list.vertices.len(), 12);
+    assert_eq!(draw_list.vertices[0].color, [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(draw_list.vertices[6].color, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(draw_list.render_slots.len(), 1);
+    assert_eq!(draw_list.render_slots[0].control, render);
+    assert_eq!(
+        draw_list.render_slots[0].vertex_end, 6,
+        "Render 控件位于先序中它之前的控件与之后控件之间"
+    );
+}
+
+#[test]
+fn hiding_a_parent_removes_its_render_descendant_from_the_draw_list() {
+    let mut ui = Ui::new(100, 100);
+    let parent = ui.declare_region(Rect::new(0.0, 0.0, 100.0, 100.0), false);
+    let child = ui.declare_child_render_control(
+        parent,
+        Rect::new(10.0, 10.0, 20.0, 20.0),
+        false,
+        RecordingPipeline,
+    );
+    assert_eq!(ui.build_draw_list().render_slots.len(), 1);
+
+    ui.set_visible(parent, false);
+    assert!(
+        ui.build_draw_list()
+            .render_slots
+            .iter()
+            .all(|slot| slot.control != child)
+    );
 }

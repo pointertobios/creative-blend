@@ -1,12 +1,13 @@
 //! 呈现层的 wgpu 资源：把世界任务产出的最新帧绘制到窗口表面。
 //!
-//! 世界画面由三层叠加而成：底层是路径追踪结果，中间是空间引导线覆盖层，最上层是与路径追踪
-//! 完全独立的光栅层（编辑把手与世界三向轴）。三层都取自同一个已发布世界帧的相机快照，
-//! 相机移动时不会相对画面滑动。引导线与光栅层共用多重采样离屏缓冲，解析后按预乘 alpha 叠到
-//! 一张线性 HDR 场景缓冲，再由输出管线编码成表面色彩空间要求的信号：HDR10（PQ）、scRGB 或
-//! SDR，按硬件能力选择。
+//! 世界视口是 GUI 控件树中的 Render 控件，它的渲染管线由 [`world::WorldRenderer`] 实现：
+//! 底层是路径追踪结果，中间是空间引导线覆盖层，最上层是与路径追踪完全独立的光栅层（编辑把手
+//! 与世界三向轴）。三层都取自同一个已发布世界帧的相机快照，相机移动时不会相对画面滑动。
+//! 引导线与光栅层共用多重采样离屏缓冲，解析后按预乘 alpha 叠到一张线性 HDR 场景缓冲，再由
+//! 输出管线编码成表面色彩空间要求的信号：HDR10（PQ）、scRGB 或 SDR，按硬件能力选择。
 //!
-//! GPU 预热与设备枚举在 [`gpu`]，表面与 HDR 目标的选择在 [`scene`]，逐层合成在 [`presenter`]。
+//! 呈现器不感知世界视口：它把完整的控件树交给界面渲染器，由界面渲染器按控件树顺序调用普通
+//! 图元与 Render 控件管线。GPU 预热与设备枚举在 [`gpu`]，表面与 HDR 目标的选择在 [`scene`]。
 
 mod gpu;
 mod layers;
@@ -14,12 +15,14 @@ mod overlay;
 mod presenter;
 pub(crate) mod raster;
 mod scene;
+mod world;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use gpu::{ComputeGpu, GpuPrewarm, PresentedGpu};
 pub use presenter::Presenter;
+pub(crate) use world::{WorldRenderInputs, WorldRenderer};
 
 use wgpu::{BlendState, CurrentSurfaceTexture};
 

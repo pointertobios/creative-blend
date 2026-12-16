@@ -9,7 +9,8 @@
 //! - 视口像素行在各显卡间的分工由路径追踪器按实测吞吐自动平衡，并记住上次标定的比例；
 //!   界面不提供手动调整。
 //! - Play 模式禁用整个 GUI：界面继续绘制但统一降低不透明度，且不接收指针与键盘输入；Esc 退出。
-//! - 世界画在视口中：顶部是菜单栏与工具栏，底部是状态栏，左右是可通过手柄拖拽调整宽度的侧栏。
+//! - 世界视口是 GUI 控件树中的 Render 控件，顶部是菜单栏与工具栏，底部是状态栏，
+//!   左右是可通过手柄拖拽调整宽度的侧栏；视口大小与位置取自该控件的矩形。
 //! - 工具栏中间的编辑模式复选组切换叠加层：普通显示轮廓，顶点显示完整网格线，
 //!   位置/旋转/缩放在选中实体上显示三维把手；按住把手轴拖动会把平移、旋转或缩放增量
 //!   作为世界命令发给世界任务，实体几何与场景快照随之更新。
@@ -28,8 +29,8 @@
 //! 取到后重绘一次，只取世界任务最近发布完成的一整帧。
 //!
 //! 呈现 GPU 的实例、适配器与设备在创建事件循环之前就交给阻塞任务准备，与事件循环和窗口
-//! 创建并行；GUI 的字体系统同样在后台构建。窗口与呈现层就绪后立即出帧，GUI 就绪前的帧把
-//! 整个窗口作为视口。
+//! 创建并行；GUI 的字体系统同样在后台构建。GUI 就绪前只呈现内容底色：世界视口是控件树中
+//! 的 Render 控件，世界任务也在该控件创建后才启动。
 
 mod interface;
 mod path_tracing;
@@ -58,7 +59,7 @@ use crate::{
     gui::{GuiInputEvent, GuiLayer, GuiMenu, MenuEvent, WindowControl},
     gui_state::GuiStateSection,
     profile::{self, profile_scope, profile_span},
-    renderer::{GpuPrewarm, Presenter, UserEvent, Viewport},
+    renderer::{GpuPrewarm, Presenter, UserEvent, Viewport, WorldRenderer},
     world::{WorldCommand, WorldTaskSetup, spawn_world_task},
 };
 
@@ -103,47 +104,98 @@ impl App {
         }
     }
 
-    /// 世界只按视口尺寸渲染；呈现层把画面画进视口，GUI 占据其余区域。
-    ///
-    /// GUI 尚未构建时整个世界窗口都作为视口，先让路径追踪按全窗口尺寸开始出帧。
+    /// 世界只按 Render 控件的视口尺寸渲染；控件不存在时不更新世界视图。
     fn apply_viewport(&mut self) {
         profile_scope!("app.apply_viewport");
-        let (content, viewport) = match self.interface.layer.as_ref() {
-            Some(gui) => (gui.content_physical(), {
-                let [x, y, width, height] = gui.viewport_physical();
-                Viewport {
-                    x,
-                    y,
-                    width,
-                    height,
-                }
-            }),
-            None => {
-                let Some(presenter) = self.surface.presenter.as_ref() else {
-                    return;
-                };
-                let (width, height) = presenter.window_size();
-                (
-                    [0, 0, width, height],
-                    Viewport {
-                        x: 0,
-                        y: 0,
-                        width,
-                        height,
-                    },
-                )
+        let viewport = self.interface.layer.as_ref().map(|gui| {
+            let [x, y, width, height] = gui.viewport_physical();
+            Viewport {
+                x,
+                y,
+                width,
+                height,
             }
-        };
-        {
+        });
+        if let Some(viewport) = viewport {
             let mut view = self.world.view.write().unwrap();
             view.camera.resize(viewport.width, viewport.height);
             view.width = viewport.width;
             view.height = viewport.height;
         }
+        let content = self
+            .interface
+            .layer
+            .as_ref()
+            .map(GuiLayer::content_physical);
         if let Some(presenter) = &mut self.surface.presenter {
-            presenter.set_viewport(viewport);
+            let content = match content {
+                Some(content) => content,
+                None => {
+                    let (width, height) = presenter.window_size();
+                    [0, 0, width, height]
+                }
+            };
             presenter.set_content(content);
         }
+    }
+
+    /// 用呈现器资源与世界输入创建视口 Render 控件的渲染管线。
+    fn create_world_pipeline(&self) -> WorldRenderer {
+        let resources = self
+            .surface
+            .presenter
+            .as_ref()
+            .expect("创建 GUI 前呈现器已经就绪")
+            .pipeline_resources();
+        WorldRenderer::new(
+            resources.device.as_ref(),
+            resources.scene_format,
+            resources.msaa_samples,
+            resources.profiler,
+            self.world.render_inputs.clone(),
+        )
+    }
+
+    /// 视口控件存在后启动世界任务；在 GUI 就绪前不创建世界任务。
+    fn start_world_task(&mut self) {
+        if self.world.task.handle.is_some() || self.interface.layer.is_none() {
+            return;
+        }
+        let Some(gpu) = self.world.pending_gpu.take() else {
+            return;
+        };
+        let handle = self.runtime_handle();
+        let (world_commands, world_command_receiver) = profile_scope!("app.world_channel", {
+            tokio::sync::mpsc::unbounded_channel()
+        });
+        self.world.task.commands = Some(world_commands);
+        let initial_commands = profile_scope!("app.initial_commands", {
+            world::initial_world_commands().to_vec()
+        });
+        let tone_map_peak = gpu.tone_map_peak;
+        let world_task = profile_scope!("app.spawn_world_task", {
+            spawn_world_task(
+                &handle,
+                WorldTaskSetup {
+                    gpu,
+                    view: self.world.view.clone(),
+                    scene: self.world.scene.clone(),
+                    settings: self.path_tracing.shared.clone(),
+                    present_pacing: self.surface.pacing.clone(),
+                    latest_frame: self.world.frame.clone(),
+                    initial_commands,
+                    remembered_balance: self.persistence.state.gpu_balance.clone(),
+                    balance_result: self.world.balance_result.clone(),
+                    remembered_chunk_model: self.persistence.state.chunk_model.clone(),
+                    chunk_model_result: self.world.chunk_model_result.clone(),
+                    tone_map_peak,
+                },
+                world_command_receiver,
+            )
+        });
+        self.world.editor.pending =
+            profile_scope!("app.pending_entities", { world::pending_entities() });
+        self.world.task.handle = Some(world_task);
     }
 
     /// 通知世界任务停止并等待其结束；runtime 随 [`App`] 析构。
@@ -229,23 +281,13 @@ impl ApplicationHandler<UserEvent> for App {
                 .clone()
                 .map(|store| persistence::GuiStateWriter::spawn(&handle, store))
         });
-        // 字体系统要查询字体配置并解析字体文件，放到阻塞线程构建；GUI 就绪前先用全窗口视口出帧。
+        // 字体系统要查询字体配置并解析字体文件，放到阻塞线程构建。
         if let Some(proxy) = self.surface.proxy.clone() {
             handle.spawn_blocking(move || {
                 profile_scope!("app.painter_init");
                 let painter = Painter::new(size.width, size.height, scale_factor);
                 let _ = proxy.send_event(UserEvent::GuiReady(Box::new(painter)));
             });
-        } else {
-            let gui = profile_scope!("app.gui_init", {
-                let mut gui = GuiLayer::with_scale_factor(size.width, size.height, scale_factor);
-                gui.set_menu_open(
-                    GuiMenu::Camera,
-                    self.persistence.state.interface.camera_settings_menu.open,
-                );
-                gui
-            });
-            self.interface.layer = Some(gui);
         }
         let prewarm = profile_scope!("app.gpu_prewarm_wait", { self.surface.take_prewarm() });
         let (presenter, gpu) = profile_scope!("renderer.init", {
@@ -257,41 +299,26 @@ impl ApplicationHandler<UserEvent> for App {
             )
         });
         self.surface.presenter = Some(presenter);
-        self.apply_viewport();
-        self.restore_view_settings();
-
-        let (world_commands, world_command_receiver) = profile_scope!("app.world_channel", {
-            tokio::sync::mpsc::unbounded_channel()
-        });
-        self.world.task.commands = Some(world_commands);
-        let initial_commands = profile_scope!("app.initial_commands", {
-            world::initial_world_commands().to_vec()
-        });
-        let tone_map_peak = gpu.tone_map_peak;
-        let world_task = profile_scope!("app.spawn_world_task", {
-            spawn_world_task(
-                &handle,
-                WorldTaskSetup {
-                    gpu,
-                    view: self.world.view.clone(),
-                    scene: self.world.scene.clone(),
-                    settings: self.path_tracing.shared.clone(),
-                    present_pacing: self.surface.pacing.clone(),
-                    latest_frame: self.world.frame.clone(),
-                    initial_commands,
-                    remembered_balance: self.persistence.state.gpu_balance.clone(),
-                    balance_result: self.world.balance_result.clone(),
-                    remembered_chunk_model: self.persistence.state.chunk_model.clone(),
-                    chunk_model_result: self.world.chunk_model_result.clone(),
-                    tone_map_peak,
-                },
-                world_command_receiver,
-            )
-        });
-        self.world.editor.pending =
-            profile_scope!("app.pending_entities", { world::pending_entities() });
+        self.world.pending_gpu = Some(gpu);
+        if self.surface.proxy.is_none() {
+            let gui = profile_scope!("app.gui_init", {
+                let pipeline = self.create_world_pipeline();
+                let painter = Painter::new(size.width, size.height, scale_factor);
+                let mut gui = GuiLayer::with_painter(painter, pipeline);
+                gui.set_menu_open(
+                    GuiMenu::Camera,
+                    self.persistence.state.interface.camera_settings_menu.open,
+                );
+                gui
+            });
+            self.interface.layer = Some(gui);
+            self.apply_viewport();
+            self.restore_view_settings();
+            self.start_world_task();
+        } else {
+            self.apply_viewport();
+        }
         profile_scope!("app.install", {
-            self.world.task.handle = Some(world_task);
             self.window.handle = Some(window);
         });
         self.request_surface_frame();
@@ -306,7 +333,8 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let gui = profile_scope!("app.gui_build", {
-                    let mut gui = GuiLayer::with_painter(*painter);
+                    let pipeline = self.create_world_pipeline();
+                    let mut gui = GuiLayer::with_painter(*painter, pipeline);
                     if let Some(window) = &self.window.handle {
                         gui.set_scale_factor(window.scale_factor());
                         let size = window.inner_size();
@@ -322,6 +350,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.apply_viewport();
                 // 视口高度变了，按保存的 FOV 重新换算像素基准倍率。
                 self.restore_view_settings();
+                self.start_world_task();
                 self.request_redraw();
             }
             UserEvent::SurfaceFrame(frame) => {
@@ -500,14 +529,14 @@ impl ApplicationHandler<UserEvent> for App {
                             let raster_frame = profile_scope!("app.raster_frame", {
                                 self.raster_frame(world_frame.as_ref(), raster_hover)
                             });
+                            {
+                                let mut inputs = self.world.render_inputs.write().unwrap();
+                                inputs.latest = world_frame;
+                                inputs.raster = raster_frame;
+                            }
                             if let Some(presenter) = &mut self.surface.presenter {
                                 profile_scope!("present", {
-                                    presenter.render(
-                                        self.interface.layer.as_ref(),
-                                        &raster_frame,
-                                        world_frame.as_ref(),
-                                        frame,
-                                    );
+                                    presenter.render(self.interface.layer.as_mut(), frame);
                                 });
                             }
                         });

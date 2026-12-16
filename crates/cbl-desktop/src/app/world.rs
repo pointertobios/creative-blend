@@ -17,7 +17,10 @@ use crate::{
     gizmo::{self, GizmoDrag, GuideView},
     gui::{EntityTreeRow, GuiMenu},
     gui_state::{GpuBalanceState, GuiStateSection},
-    renderer::raster::{RasterFrame, RasterPass},
+    renderer::{
+        PresentedGpu, WorldRenderInputs,
+        raster::{RasterFrame, RasterPass},
+    },
     selection::{Selection, pick_entity},
     world::{
         EntityId, MeshModel, Model, NormalSource, Reflection, ReflectionSource, SceneSnapshot,
@@ -110,6 +113,10 @@ pub(super) struct WorldState {
     pub(super) scene: SharedScene,
     /// 世界任务最近发布完成的一整帧。
     pub(super) frame: Arc<RwLock<Option<LatestFrame>>>,
+    /// 世界 Render 控件管线每帧读取的画面输入。
+    pub(super) render_inputs: Arc<RwLock<WorldRenderInputs>>,
+    /// 世界视口控件创建后要交给世界任务的呈现 GPU 资源。
+    pub(super) pending_gpu: Option<PresentedGpu>,
     pub(super) task: WorldTask,
     pub(super) camera: CameraMotion,
     pub(super) editor: Editor,
@@ -125,6 +132,8 @@ impl Default for WorldState {
             view: Arc::new(RwLock::new(ViewState::default())),
             scene: Arc::new(RwLock::new(Arc::new(SceneSnapshot::default()))),
             frame: Arc::new(RwLock::new(None)),
+            render_inputs: Arc::new(RwLock::new(WorldRenderInputs::default())),
+            pending_gpu: None,
             task: WorldTask::default(),
             camera: CameraMotion::default(),
             editor: Editor::default(),

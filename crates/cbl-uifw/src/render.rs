@@ -1,18 +1,24 @@
-//! 把 [`Vertex`] 绘制并合成到窗口表面的 wgpu 渲染器。
+//! 把 [`Vertex`] 绘制并合成到窗口表面的 wgpu 渲染器，以及 Render 控件的渲染管线接口。
 //!
 //! 图元先画到指定采样数的透明目标（适配器不支持多重采样时由调用方传入 `1`），
 //! 再以预乘 alpha 合成到表面；表面格式由构造时传入，目标尺寸变化时调用
-//! [`GuiRenderer::resize`]。
+//! [`GuiRenderer::resize`]。[`GuiRenderer::render`] 按控件树先序绘制，GUI 图元与 Render
+//! 控件管线在树中的相对位置决定叠放顺序。
 
+mod control;
+
+pub use control::{RenderFrame, RenderPipeline};
+
+use crate::ui::Ui;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingType, BlendState, Buffer, BufferDescriptor, BufferUsages, Color,
     ColorTargetState, ColorWrites, CommandEncoder, Device, FragmentState, LoadOp, Operations,
     PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState, Queue,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, Texture, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor, VertexState,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline as WgpuRenderPipeline,
+    RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, Texture,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, VertexState,
 };
 
 use crate::paint::Vertex;
@@ -100,10 +106,11 @@ impl Targets {
 }
 
 pub struct GuiRenderer {
-    draw_pipeline: RenderPipeline,
-    composite_pipeline: RenderPipeline,
+    draw_pipeline: WgpuRenderPipeline,
+    composite_pipeline: WgpuRenderPipeline,
     composite_bind_group_layout: BindGroupLayout,
     targets: Targets,
+    target_format: TextureFormat,
     sample_count: u32,
     vertex_buffer: Buffer,
 }
@@ -229,6 +236,7 @@ impl GuiRenderer {
             composite_pipeline,
             composite_bind_group_layout,
             targets,
+            target_format: surface_format,
             sample_count,
             vertex_buffer: create_vertex_buffer(device, INITIAL_VERTEX_BYTES),
         }
@@ -249,21 +257,51 @@ impl GuiRenderer {
         });
     }
 
-    /// 绘制图元并合成到表面；顶点为空时不启动任何渲染通道。
+    /// 按控件树先序绘制界面图元与 Render 控件。
     ///
-    /// 顶点数据写入可增长复用的顶点缓冲，缓冲只增不减；顶点过多时重新分配
-    /// 并保留 25% 余量，避免连续帧之间反复分配。
-    pub fn draw(
+    /// 连续的 GUI 图元合成一批画到 `target_view`；遇到 Render 控件时先画完此前累积的图元，
+    /// 再在控件矩形内调用其管线，之后继续绘制后续控件。
+    pub fn render(
         &mut self,
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-        surface_view: &TextureView,
-        vertices: &[Vertex],
+        target_view: &TextureView,
+        ui: &mut Ui,
     ) {
-        if vertices.is_empty() {
-            return;
+        let draw_list = ui.build_draw_list();
+        let size = ui.physical_size();
+        if !draw_list.vertices.is_empty() {
+            self.upload_vertices(device, queue, &draw_list.vertices);
         }
+        let mut drawn = 0;
+        for slot in &draw_list.render_slots {
+            if slot.vertex_end > drawn {
+                self.draw_vertex_range(encoder, target_view, drawn, slot.vertex_end);
+                drawn = slot.vertex_end;
+            }
+            if let Some(pipeline) = ui.render_pipeline_mut(slot.control) {
+                let mut frame = RenderFrame {
+                    device,
+                    queue,
+                    encoder,
+                    target: target_view,
+                    format: self.target_format,
+                    size,
+                };
+                pipeline.render(&mut frame, slot.region);
+            }
+        }
+        if drawn < draw_list.vertices.len() {
+            self.draw_vertex_range(encoder, target_view, drawn, draw_list.vertices.len());
+        }
+    }
+
+    /// 写入可增长复用的顶点缓冲，缓冲只增不减；顶点过多时重新分配并保留 25% 余量。
+    ///
+    /// 一帧内所有 GUI 图元只在开始时上传一次，各批绘制通过顶点区间取用，
+    /// 避免同一缓冲在提交前被多次 `write_buffer` 覆盖。
+    fn upload_vertices(&mut self, device: &Device, queue: &Queue, vertices: &[Vertex]) {
         let bytes = bytemuck::cast_slice(vertices);
         profile_scope!("gui.upload_vertices", {
             if bytes.len() as u64 > self.vertex_buffer.size() {
@@ -272,6 +310,19 @@ impl GuiRenderer {
             }
             queue.write_buffer(&self.vertex_buffer, 0, bytes);
         });
+    }
+
+    /// 绘制顶点缓冲的一段并合成到表面。
+    fn draw_vertex_range(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        surface_view: &TextureView,
+        first_vertex: usize,
+        vertex_end: usize,
+    ) {
+        if vertex_end <= first_vertex {
+            return;
+        }
         profile_scope!("gui.msaa_pass", {
             let (draw_view, resolve_target) = match &self.targets.multisampled_view {
                 Some(view) => (view, Some(&self.targets.resolve_view)),
@@ -298,8 +349,8 @@ impl GuiRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.draw_pipeline);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..bytes.len() as u64));
-            pass.draw(0..vertices.len() as u32, 0..1);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.draw(first_vertex as u32..vertex_end as u32, 0..1);
         });
         profile_scope!("gui.composite_pass", {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
